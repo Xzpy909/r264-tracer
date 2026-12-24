@@ -2,7 +2,7 @@
 //! weighting (8.4.2.3).
 
 use crate::sample::{BitDepths, Planes, Sample, with_planes};
-use crate::shared::SharedPicture;
+use crate::shared::View;
 
 /// A motion vector in quarter luma samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,6 +19,11 @@ pub(crate) struct Area {
     pub width: usize,
     pub height: usize,
 }
+
+/// A reference picture with a motion vector and what to add to the vertical
+/// part of it for chroma. Lines of chroma in the two fields of a frame are not
+/// where those of luma are, so vectors between them need that.
+pub(crate) type Prediction<'a> = (&'a View, MotionVector, i16);
 
 /// Samples that the interpolation filter needs before and after a block.
 const BEFORE: usize = 2;
@@ -42,7 +47,7 @@ pub(crate) fn predict(
     depths: BitDepths,
     luma_stride: usize,
     area: Area,
-    sources: [Option<(&SharedPicture, MotionVector)>; 2],
+    sources: [Option<Prediction>; 2],
     weights: Option<&Weights>,
 ) {
     with_planes!(planes, planes => {
@@ -55,7 +60,7 @@ fn predict_planes<S: Sample>(
     depths: BitDepths,
     luma_stride: usize,
     area: Area,
-    sources: [Option<(&SharedPicture, MotionVector)>; 2],
+    sources: [Option<Prediction>; 2],
     weights: Option<&Weights>,
 ) {
     for (plane, samples) in planes.iter_mut().enumerate() {
@@ -81,7 +86,14 @@ fn predict_planes<S: Sample>(
             plane,
             depth,
         };
-        let sources = sources.map(|s| s.map(|(picture, vector)| (plane_of(picture), vector)));
+        let sources = sources.map(|s| {
+            s.map(|(picture, mut vector, chroma_offset)| {
+                if plane > 0 {
+                    vector.y = vector.y.wrapping_add(chroma_offset);
+                }
+                (plane_of(picture), vector)
+            })
+        });
         let target = &mut samples[area.y * stride + area.x..];
         match (area.width, plane) {
             (16, 0) => {
@@ -99,7 +111,7 @@ fn predict_planes<S: Sample>(
 /// A plane of a reference picture.
 #[derive(Clone, Copy)]
 struct PlaneOf<'a> {
-    picture: &'a SharedPicture,
+    picture: &'a View,
     plane: usize,
     depth: u8,
 }
@@ -213,11 +225,11 @@ impl<'a, S: Sample> Source<'a, S> {
         (width, height): (usize, usize),
         buffer: &'a mut [S; BUFFER_STRIDE * BUFFER_STRIDE],
     ) -> Source<'a, S> {
-        let (stride, lines) = (picture.stride(plane), picture.lines(plane));
-        if x >= 0 && y >= 0 && x as usize + width <= stride && y as usize + height <= lines {
+        let (columns, lines) = (picture.width(plane), picture.lines(plane));
+        if x >= 0 && y >= 0 && x as usize + width <= columns && y as usize + height <= lines {
             return Source {
                 samples: &picture.samples(plane, y as usize)[x as usize..],
-                stride,
+                stride: picture.stride(plane),
             };
         }
         for (row, out) in buffer
@@ -226,9 +238,9 @@ impl<'a, S: Sample> Source<'a, S> {
             .enumerate()
         {
             let y = (y + row as i32).clamp(0, lines as i32 - 1);
-            let line = &picture.samples::<S>(plane, y as usize)[..stride];
+            let line = &picture.samples::<S>(plane, y as usize)[..columns];
             for (i, sample) in out[..width].iter_mut().enumerate() {
-                *sample = line[(x + i as i32).clamp(0, stride as i32 - 1) as usize];
+                *sample = line[(x + i as i32).clamp(0, columns as i32 - 1) as usize];
             }
         }
         Source {

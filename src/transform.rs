@@ -4,7 +4,7 @@ use crate::sample::{Sample, qp_offset};
 use crate::scaling::{Scale4x4, Scale8x8};
 
 /// The zig-zag scan for 4x4 blocks: raster position of each coefficient
-/// (Table 8-2, frame macroblocks).
+/// (Table 8-13, frame macroblocks).
 pub(crate) const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 
 /// The same for 8x8 blocks (Table 8-14).
@@ -15,6 +15,41 @@ pub(crate) const ZIGZAG_8X8: [usize; 64] = [
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+/// The field scan for 4x4 blocks, which goes down first (Table 8-13).
+const FIELD_4X4: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+/// The same for 8x8 blocks (Table 8-14).
+#[rustfmt::skip]
+const FIELD_8X8: [usize; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3,
+    18, 41, 49, 57, 26, 11, 4, 19, 34, 42, 50, 58, 27, 12, 5, 20,
+    35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37,
+    45, 53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
+];
+
+/// The order in which the levels of a block are coded.
+pub(crate) struct Scan {
+    pub blocks_4x4: [usize; 16],
+    pub blocks_8x8: [usize; 64],
+}
+
+impl Scan {
+    /// The one for field macroblocks or for frame macroblocks.
+    pub fn new(is_field: bool) -> &'static Scan {
+        static SCANS: [Scan; 2] = [
+            Scan {
+                blocks_4x4: ZIGZAG_4X4,
+                blocks_8x8: ZIGZAG_8X8,
+            },
+            Scan {
+                blocks_4x4: FIELD_4X4,
+                blocks_8x8: FIELD_8X8,
+            },
+        ];
+        &SCANS[usize::from(is_field)]
+    }
+}
 
 /// `QPC` for a luma `QPY` and a chroma offset (Table 8-15).
 pub(crate) fn chroma_qp(qp_y: i8, offset: i8, depth: u8) -> i8 {
@@ -53,12 +88,13 @@ fn scale_level(level: i32, scale: i32, shift: u8, fraction_bits: u8) -> i32 {
 pub(crate) fn scale_4x4(
     levels: &[i32],
     first: usize,
+    scan: &Scan,
     scale: &Scale4x4,
     qp: u8,
     block: &mut [i32; 16],
 ) {
     let scale = &scale[usize::from(qp % 6)];
-    for (&level, &at) in levels.iter().zip(&ZIGZAG_4X4[first..]) {
+    for (&level, &at) in levels.iter().zip(&scan.blocks_4x4[first..]) {
         if level != 0 {
             block[at] = scale_level(level, scale[at], qp / 6, 4);
         }
@@ -66,9 +102,15 @@ pub(crate) fn scale_4x4(
 }
 
 /// Scales the coefficients of an 8x8 block and puts them in raster order.
-pub(crate) fn scale_8x8(levels: &[i32], scale: &Scale8x8, qp: u8, block: &mut [i32; 64]) {
+pub(crate) fn scale_8x8(
+    levels: &[i32],
+    scan: &Scan,
+    scale: &Scale8x8,
+    qp: u8,
+    block: &mut [i32; 64],
+) {
     let scale = &scale[usize::from(qp % 6)];
-    for (&level, &at) in levels.iter().zip(&ZIGZAG_8X8) {
+    for (&level, &at) in levels.iter().zip(&scan.blocks_8x8) {
         if level != 0 {
             block[at] = scale_level(level, scale[at], qp / 6, 6);
         }
@@ -78,9 +120,9 @@ pub(crate) fn scale_8x8(levels: &[i32], scale: &Scale8x8, qp: u8, block: &mut [i
 /// Transforms and scales the luma DC coefficients of an Intra_16x16
 /// macroblock (clause 8.5.10). `levels` are in scanning order; the result is
 /// in raster order of the 4x4 blocks.
-pub(crate) fn luma_dc(levels: &[i32; 16], scale: &Scale4x4, qp: u8) -> [i32; 16] {
+pub(crate) fn luma_dc(levels: &[i32; 16], scan: &Scan, scale: &Scale4x4, qp: u8) -> [i32; 16] {
     let mut c = [0; 16];
-    for (&level, &at) in levels.iter().zip(&ZIGZAG_4X4) {
+    for (&level, &at) in levels.iter().zip(&scan.blocks_4x4) {
         c[at] = level;
     }
     let mut hadamard = |at: usize, step: usize| {
@@ -209,7 +251,7 @@ thread_local! {
 
 #[cfg(test)]
 fn note_magnitude(value: i32) {
-    LARGEST_MAGNITUDE.set(LARGEST_MAGNITUDE.get().max(value.abs()));
+    LARGEST_MAGNITUDE.set(LARGEST_MAGNITUDE.get().max(value.saturating_abs()));
 }
 
 #[cfg(test)]
@@ -227,15 +269,16 @@ mod tests {
 
     #[test]
     fn extreme_levels_do_not_overflow() {
+        let scan = Scan::new(false);
         for level in [-1 << 18, 1 << 18] {
             for qp in 0..=63 {
                 let mut block = [0; 16];
-                scale_4x4(&[level; 16], 0, &[[255 * 29; 16]; 6], qp, &mut block);
+                scale_4x4(&[level; 16], 0, scan, &[[255 * 29; 16]; 6], qp, &mut block);
                 add_residual_4x4(&mut block, &mut [0u16; 16], 0, 4, 10);
                 let mut block = [0; 64];
-                scale_8x8(&[level; 64], &[[255 * 58; 64]; 6], qp, &mut block);
+                scale_8x8(&[level; 64], scan, &[[255 * 58; 64]; 6], qp, &mut block);
                 add_residual_8x8(&mut block, &mut [0u16; 64], 0, 8, 10);
-                luma_dc(&[level; 16], &[[255 * 29; 16]; 6], qp);
+                luma_dc(&[level; 16], scan, &[[255 * 29; 16]; 6], qp);
                 chroma_dc(&[level; 4], &[[255 * 29; 16]; 6], qp);
             }
         }

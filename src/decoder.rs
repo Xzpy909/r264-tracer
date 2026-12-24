@@ -1,15 +1,15 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::dpb::Dpb;
+use crate::dpb::{Decoded, Dpb};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
-use crate::job::{Job, Pool, Slice};
+use crate::job::{HalfFrame, Job, Pool, Slice, Task};
 use crate::nal::{self, AvcConfig, NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::sample::MAX_BIT_DEPTH;
-use crate::shared::SharedPicture;
+use crate::shared::{Publisher, SharedPicture};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::sps::Sps;
@@ -22,6 +22,8 @@ pub struct Decoder {
     /// Slices of that picture which wait for it to be complete, because it
     /// will be decoded on another thread.
     slices: Vec<Slice>,
+    /// A frame that waits for its second field, and its parameters.
+    half: Option<(HalfFrame, Arc<Sps>)>,
     pub(crate) dpb: Dpb,
     /// For the next picture.
     timestamp: Option<i64>,
@@ -46,6 +48,7 @@ impl Decoder {
             pps: vec![None; 256],
             picture: None,
             slices: Vec::new(),
+            half: None,
             dpb: Dpb::default(),
             timestamp: None,
             length_size: 4,
@@ -151,6 +154,7 @@ impl Decoder {
     pub fn reset(&mut self) {
         self.picture = None;
         self.slices.clear();
+        self.half = None;
         self.dpb = Dpb::default();
         self.timestamp = None;
     }
@@ -168,6 +172,7 @@ impl Decoder {
     /// stream.
     pub fn flush(&mut self) {
         self.finish_picture();
+        self.close_frame();
         self.dpb.output_all();
         for picture in self.in_progress.drain(..) {
             picture.outcome();
@@ -183,35 +188,71 @@ impl Decoder {
         let order_count = picture.order_count;
         let timestamp = picture.timestamp;
         let shared = picture.shared();
-        let references: Vec<_> = self
-            .dpb
-            .nearest(&header, order_count)
-            .into_iter()
-            .cloned()
-            .collect();
+        let references = self.dpb.nearest(&header, order_count);
         let can_conceal = !references.is_empty();
+        // The first field starts a frame, and the second one completes it.
+        let half = self.half.take().map(|(half, _)| half);
+        let is_first_field = header.field_pic_flag && half.is_none();
+        let mut frame = half.as_ref().map(|half| half.frame.picture().clone());
+        let mut next_half = None;
+        if let (Some(parity), true) = (header.parity(), is_first_field) {
+            let size = (shared.width, shared.height * 2);
+            let joined = SharedPicture::new(size, shared.bit_depths, false, true);
+            let half = HalfFrame {
+                frame: Publisher::new(Arc::new(joined)),
+                field: shared.clone(),
+                parity,
+            };
+            frame = Some(half.frame.picture().clone());
+            next_half = Some((half, sps.clone()));
+        }
+        let latest = match is_first_field {
+            true => shared.clone(),
+            false => frame.clone().unwrap_or_else(|| shared.clone()),
+        };
         let job = Job {
             picture,
             slices: std::mem::take(&mut self.slices),
             references,
+            frame: half,
         };
-        if let Some(pool) = &self.pool {
-            while self.in_progress.len() >= pool.size() {
-                if let Some(oldest) = self.in_progress.pop_front() {
-                    oldest.outcome();
-                }
-            }
-            self.in_progress.push_back(shared.clone());
-            pool.submit(job);
-        } else {
-            job.run();
-        }
+        self.run(Task::Decode(Box::new(job)), latest);
         // If nothing was decoded and there is nothing to conceal that with,
         // the picture is all grey.
         let macroblocks = shared.width * shared.height / 256;
         let show = can_conceal || shared.outcome().missing_macroblocks < macroblocks;
-        self.dpb
-            .finish_picture(&sps, &header, order_count, shared, show, timestamp);
+        let decoded = Decoded {
+            field: frame.is_some().then(|| shared.clone()),
+            frame: frame.unwrap_or(shared),
+            show,
+            timestamp,
+        };
+        self.dpb.finish_picture(&sps, &header, order_count, decoded);
+        self.half = next_half;
+    }
+
+    /// Completes a frame whose second field did not come.
+    fn close_frame(&mut self) {
+        if let Some((half, sps)) = self.half.take() {
+            let frame = half.frame.picture().clone();
+            self.run(Task::Complete(half), frame);
+            self.dpb.close_frame(&sps);
+        }
+    }
+
+    /// Runs a task, on another thread if there are any. `result` is the
+    /// picture that is complete at the end of it.
+    fn run(&mut self, task: Task, result: Arc<SharedPicture>) {
+        let Some(pool) = &self.pool else {
+            return task.run();
+        };
+        while self.in_progress.len() >= pool.size() {
+            if let Some(oldest) = self.in_progress.pop_front() {
+                oldest.outcome();
+            }
+        }
+        self.in_progress.push_back(result);
+        pool.submit(task);
     }
 
     fn slice(&mut self, nal: NalUnit) -> Result<()> {
@@ -237,6 +278,9 @@ impl Decoder {
         }
         if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
             return Err(Error::Unsupported("SP and SI slices"));
+        }
+        if self.picture.is_none() && !self.dpb.completes_frame(&sps, &header) {
+            self.close_frame();
         }
         let picture = self.picture.get_or_insert_with(|| {
             let order_count = self.dpb.start_picture(&sps, &header);
@@ -269,7 +313,10 @@ impl Decoder {
 /// Whether the decoder has every feature the parameter sets ask for.
 fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
     let missing = [
-        (!sps.frame_mbs_only_flag, "interlaced video"),
+        (
+            sps.mb_adaptive_frame_field_flag,
+            "macroblock-adaptive frame/field coding",
+        ),
         (sps.chroma_format_idc > 1, "chroma formats besides 4:2:0"),
         (
             sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,

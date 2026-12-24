@@ -1,4 +1,5 @@
-//! The deblocking filter (clause 8.7) for progressive pictures.
+//! The deblocking filter (clause 8.7) for frames without field
+//! macroblocks, and for fields.
 
 use crate::picture::{Macroblock, Picture};
 use crate::sample::{Sample, with_planes};
@@ -75,6 +76,7 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
     if info.disable_deblocking_filter_idc == 1 {
         return;
     }
+    let is_field = picture.first_header.field_pic_flag;
     let qp = current.qp;
     // The macroblock across an outer edge, if that edge is to be filtered.
     let across = |exists: bool, distance: usize| {
@@ -101,7 +103,7 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                 outer[direction]
             };
             if let Some(other) = other {
-                *strengths = edge_strengths(other, current, direction, edge);
+                *strengths = edge_strengths(other, current, direction, edge, is_field);
             }
         }
     }
@@ -150,15 +152,24 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
 /// Derives bS for each quarter of an edge of `q` (clause 8.7.2.1). `p` is the
 /// macroblock on the other side, which is `q` itself for inner edges.
 /// Direction 0 stands for vertical edges and 1 for horizontal ones.
-fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize) -> [u8; 4] {
+fn edge_strengths(
+    p: &Macroblock,
+    q: &Macroblock,
+    direction: usize,
+    edge: usize,
+    is_field: bool,
+) -> [u8; 4] {
     if p.is_intra() || q.is_intra() {
-        return [if edge == 0 { 4 } else { 3 }; 4];
+        let is_strong = edge == 0 && !(is_field && direction == 1);
+        return [if is_strong { 4 } else { 3 }; 4];
     }
+    // A whole sample of a frame.
+    let limits = [4, if is_field { 2 } else { 4 }];
     // Most macroblocks need no look at each block.
     let is_coded = |mb: &Macroblock| mb.coded_block_pattern & 15 != 0;
     let is_coded = is_coded(p) || is_coded(q);
     let is_uniform = p.is_uniform && q.is_uniform;
-    let motion = is_uniform && edge == 0 && motion_differs(p, 0, q, 0);
+    let motion = is_uniform && edge == 0 && motion_differs(p, 0, q, 0, limits);
     if is_uniform && !is_coded {
         return [motion.into(); 4];
     }
@@ -176,7 +187,7 @@ fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize)
         }
         let differs = match is_uniform {
             true => motion,
-            false => motion_differs(p, p_block, q, q_block),
+            false => motion_differs(p, p_block, q, q_block, limits),
         };
         differs.into()
     })
@@ -193,8 +204,14 @@ fn has_levels(mb: &Macroblock, block: usize) -> bool {
 }
 
 /// Whether two inter blocks are predicted from different pictures or with
-/// vectors at least a whole sample apart.
-fn motion_differs(p: &Macroblock, p_block: usize, q: &Macroblock, q_block: usize) -> bool {
+/// vectors that are at least `limits` apart, in quarters of a sample.
+fn motion_differs(
+    p: &Macroblock,
+    p_block: usize,
+    q: &Macroblock,
+    q_block: usize,
+    limits: [u16; 2],
+) -> bool {
     let pictures = |mb: &Macroblock, block: usize| {
         let block = block / 8 * 2 + block % 4 / 2;
         [0, 1].map(|list| (mb.ref_idx[list][block] >= 0).then_some(mb.ref_ids[list][block]))
@@ -205,7 +222,9 @@ fn motion_differs(p: &Macroblock, p_block: usize, q: &Macroblock, q_block: usize
     let differs = |other: usize| {
         [(0, other), (1, 1 - other)].into_iter().any(|(a, b)| {
             let (v, w) = (p.vectors[a][p_block], q.vectors[b][q_block]);
-            p_pictures[a] != q_pictures[b] || v.x.abs_diff(w.x) >= 4 || v.y.abs_diff(w.y) >= 4
+            p_pictures[a] != q_pictures[b]
+                || v.x.abs_diff(w.x) >= limits[0]
+                || v.y.abs_diff(w.y) >= limits[1]
         })
     };
     differs(0) && differs(1)

@@ -2,7 +2,8 @@
 
 mod common;
 
-use r264_tracer::{Decoder, Frame, nal};
+use r264_tracer::nal::{self, NalType, NalUnit};
+use r264_tracer::{Decoder, Frame, pps::Pps, slice::SliceHeader, sps::Sps};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -14,7 +15,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 17] = [
+const STREAMS: [(&str, &[u8], &str); 19] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -38,6 +39,9 @@ const STREAMS: [(&str, &[u8], &str); 17] = [
     stream!("random-high10"),
     // No chroma.
     stream!("random-grey"),
+    // Frames and pairs of fields.
+    stream!("random-fields"),
+    stream!("random-fields-high10"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {
@@ -273,6 +277,39 @@ fn lost_slices_are_concealed() {
 }
 
 #[test]
+fn a_missing_field_is_filled_in() {
+    let (_, stream, _) = STREAMS
+        .into_iter()
+        .find(|s| s.0 == "random-fields")
+        .unwrap();
+    // The stream ends before the second field of its last such frame. Each
+    // picture has its own picture parameter set.
+    let mut units: Vec<_> = nal::annex_b_units(stream).collect();
+    let sps = Sps::parse(&NalUnit::parse(units[0]).unwrap().rbsp).unwrap();
+    let is_field = |pair: &[&[u8]]| {
+        let [pps, slice] = [0, 1].map(|i| NalUnit::parse(pair[i]).unwrap());
+        pps.kind == NalType::Pps && {
+            let pps = Pps::parse(&pps.rbsp, |_| 1).unwrap();
+            let (header, _) = SliceHeader::parse(&slice, &sps, &pps).unwrap();
+            header.field_pic_flag
+        }
+    };
+    let last = units.windows(2).rposition(is_field).unwrap();
+    units.truncate(last);
+    for threads in [0, 2] {
+        let damaged = decode_with_threads(units.iter().copied(), threads);
+        let is_incomplete = |frame: &&Frame| frame.missing_macroblocks() > 0;
+        let incomplete: Vec<_> = damaged.iter().filter(is_incomplete).collect();
+        let [half] = incomplete[..] else {
+            panic!("{} frames are incomplete", incomplete.len());
+        };
+        assert_eq!(half.missing_macroblocks(), 6 * 6 / 2);
+        let rows: Vec<_> = luma(half).collect();
+        assert!(rows.chunks(2).all(|pair| pair[0] == pair[1]));
+    }
+}
+
+#[test]
 fn repeated_slices_change_nothing() {
     for (name, stream, _) in STREAMS {
         let units = nal::annex_b_units(stream);
@@ -326,8 +363,6 @@ fn damaged_streams_do_not_panic() {
 
 #[test]
 fn headers_of_random_bytes_do_not_panic() {
-    use r264_tracer::{nal::NalUnit, pps::Pps, slice::SliceHeader, sps::Sps};
-
     let mut state = 7u32;
     let mut valid = [0; 3];
     for _ in 0..20_000 {

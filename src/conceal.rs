@@ -4,7 +4,7 @@ use crate::dpb::Reference;
 use crate::inter::{self, Area, MotionVector};
 use crate::picture::{Macroblock, Picture};
 use crate::sample::{Sample, with_planes};
-use crate::shared::SharedPicture;
+use crate::shared::View;
 
 /// Mean difference per sample above which a picture without inter prediction
 /// is taken for a new scene.
@@ -22,7 +22,7 @@ pub(crate) fn conceal(picture: &mut Picture, references: &[Reference]) {
         return;
     }
     let references = match references.first() {
-        Some(nearest) if !is_new_scene(picture, &nearest.picture) => references,
+        Some(nearest) if !is_new_scene(picture, &nearest.view) => references,
         _ => &[],
     };
     let mut is_known: Vec<_> = picture
@@ -67,7 +67,7 @@ impl Around {
 
 /// Whether a picture that has only intra macroblocks shows something else
 /// than the one before it.
-fn is_new_scene(picture: &Picture, before: &SharedPicture) -> bool {
+fn is_new_scene(picture: &Picture, before: &View) -> bool {
     let mut difference = 0;
     let mut count = 0;
     for (address, mb) in picture.macroblocks.iter().enumerate() {
@@ -88,7 +88,7 @@ fn is_new_scene(picture: &Picture, before: &SharedPicture) -> bool {
 
 /// The sum of the differences between the luma samples of a macroblock, which
 /// starts at index `at`, and those in another picture.
-fn difference_to<S: Sample>(plane: &[S], stride: usize, at: usize, before: &SharedPicture) -> u64 {
+fn difference_to<S: Sample>(plane: &[S], stride: usize, at: usize, before: &View) -> u64 {
     let (x, y) = (at % stride, at / stride);
     let row = |row: usize| {
         let samples = &plane[at + row * stride..][..16];
@@ -139,7 +139,7 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[Re
     };
     let stride = picture.stride(0);
     let mut predict = |(reference, vector): (&Reference, MotionVector)| {
-        let sources = [Some((&*reference.picture, vector)), None];
+        let sources = [Some((&reference.view, vector, 0)), None];
         let planes = &mut picture.planes;
         inter::predict(planes, picture.bit_depths, stride, area, sources, None);
         with_planes!(planes, planes => mismatch(&planes[0], stride, area, around))

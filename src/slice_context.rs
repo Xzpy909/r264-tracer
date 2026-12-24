@@ -7,6 +7,7 @@ use crate::pps::Pps;
 use crate::scaling::LevelScale;
 use crate::slice::{PredWeightTable, SliceHeader, SliceType};
 use crate::sps::Sps;
+use crate::transform::Scan;
 
 /// Reference lists 0 and 1. Entries without a picture are `None`.
 pub(crate) type ReferenceLists = [Vec<Option<Reference>>; 2];
@@ -17,6 +18,9 @@ pub(crate) struct SliceContext {
     pub references: ReferenceLists,
     /// Picture order count of the current picture.
     pub poc: i32,
+    /// Which field of the frame it is, or `None` for a whole frame.
+    pub parity: Option<usize>,
+    pub scan: &'static Scan,
     pub direct_spatial: bool,
     pub direct_8x8_inference: bool,
     pub chroma_qp_index_offset: [i8; 2],
@@ -54,6 +58,8 @@ impl SliceContext {
             slice_type: header.slice_type,
             references,
             poc,
+            parity: header.parity(),
+            scan: Scan::new(header.field_pic_flag),
             direct_spatial: header.direct_spatial_mv_pred_flag,
             direct_8x8_inference: sps.direct_8x8_inference_flag,
             chroma_qp_index_offset: pps.chroma_qp_index_offset,

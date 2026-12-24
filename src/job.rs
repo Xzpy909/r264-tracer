@@ -11,6 +11,7 @@ use crate::error::Result;
 use crate::macroblock;
 use crate::picture::Picture;
 use crate::pps::Pps;
+use crate::shared::{Publisher, SharedPicture, join_fields};
 use crate::slice::SliceHeader;
 use crate::slice_context::SliceContext;
 
@@ -39,14 +40,53 @@ pub(crate) struct Job {
     pub slices: Vec<Slice>,
     /// Pictures that can help to conceal losses, the best one first.
     pub references: Vec<Reference>,
+    /// If the picture is the second field of a frame: the frame and the first
+    /// field.
+    pub frame: Option<HalfFrame>,
+}
+
+/// A frame of which only one field has arrived.
+pub(crate) struct HalfFrame {
+    pub frame: Publisher,
+    pub field: Arc<SharedPicture>,
+    /// Which one it is.
+    pub parity: usize,
+}
+
+impl HalfFrame {
+    /// Completes the frame with the other field, if there is one.
+    pub fn complete(self, other: Option<Arc<SharedPicture>>) {
+        let mut fields = [Some(self.field), other];
+        if self.parity == 1 {
+            fields.swap(0, 1);
+        }
+        join_fields(self.frame, fields);
+    }
+}
+
+/// Work for a thread.
+pub(crate) enum Task {
+    Decode(Box<Job>),
+    /// For a frame whose other field never came.
+    Complete(HalfFrame),
+}
+
+impl Task {
+    pub fn run(self) {
+        match self {
+            Task::Decode(job) => job.run(),
+            Task::Complete(half) => half.complete(None),
+        }
+    }
 }
 
 impl Job {
-    pub fn run(self) {
+    fn run(self) {
         let Job {
             mut picture,
             slices,
             references,
+            frame,
         } = self;
         let first = |slice: &Slice| slice.header.first_mb_in_slice as usize;
         if slices
@@ -60,29 +100,33 @@ impl Job {
             // Errors show in the frame, as missing macroblocks.
             let _ = slice.decode(&mut picture);
         }
+        let shared = picture.shared();
         picture.finish(&references);
+        if let Some(half) = frame {
+            half.complete(Some(shared));
+        }
     }
 }
 
 /// Threads that decode pictures.
 pub(crate) struct Pool {
     /// `None` only while the pool is being dropped.
-    sender: Option<Sender<Job>>,
+    sender: Option<Sender<Task>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Pool {
     pub fn new(count: usize) -> Pool {
-        let (sender, receiver) = mpsc::channel::<Job>();
+        let (sender, receiver) = mpsc::channel::<Task>();
         let receiver = Arc::new(Mutex::new(receiver));
-        let work = |receiver: Arc<Mutex<mpsc::Receiver<Job>>>| {
+        let work = |receiver: Arc<Mutex<mpsc::Receiver<Task>>>| {
             move || loop {
                 let next = receiver.lock().unwrap_or_else(PoisonError::into_inner);
-                let Ok(job) = next.recv() else { return };
+                let Ok(task) = next.recv() else { return };
                 drop(next);
                 // After a panic, which would be a bug, the picture is grey.
                 // The thread goes on with the next one.
-                let _ = panic::catch_unwind(AssertUnwindSafe(|| job.run()));
+                let _ = panic::catch_unwind(AssertUnwindSafe(|| task.run()));
             }
         };
         Pool {
@@ -97,12 +141,12 @@ impl Pool {
         self.threads.len()
     }
 
-    /// Jobs start in the order they come in. Each depends on earlier ones only,
+    /// Tasks start in the order they come in. Each depends on earlier ones only,
     /// so the threads can never all wait for each other.
-    pub fn submit(&self, job: Job) {
+    pub fn submit(&self, task: Task) {
         if let Some(sender) = &self.sender {
-            // Without a thread left, the job is dropped and its picture grey.
-            let _ = sender.send(job);
+            // Without a thread left, the task is dropped and its picture grey.
+            let _ = sender.send(task);
         }
     }
 }

@@ -1,11 +1,12 @@
 //! Motion data of P and B macroblocks: reading it (clause 7.3.5.1 and
 //! 7.3.5.2) and deriving motion vectors (clause 8.4.1).
 
-use crate::dpb::distance_scale;
+use crate::dpb::{Field, Reference, distance_scale, frame_of, reference_id};
 use crate::error::Result;
 use crate::inter::{self, Area, MotionVector};
 use crate::macroblock::{Neighbours, SliceDecoder};
 use crate::picture::{Kind, Macroblock};
+use crate::slice_context::SliceContext;
 
 /// A partition of a macroblock, in units of 4x4 blocks.
 #[derive(Debug, Clone, Copy)]
@@ -351,9 +352,9 @@ impl SliceDecoder<'_> {
     ) -> Result<()> {
         current.direct_blocks = blocks;
         let context = self.context;
+        let width_in_mbs = self.picture.width_in_mbs;
         let second = context.reference(1, 0)?;
         self.picture.use_reference(second);
-        let colocated = second.picture.macroblock(address);
 
         // Spatial prediction uses the same references and vectors for the
         // whole macroblock, apart from vectors that are set to zero.
@@ -378,12 +379,14 @@ impl SliceDecoder<'_> {
 
         for block in (0..16).filter(|b| blocks >> (b / 8 * 2 + b % 4 / 2) & 1 == 1) {
             let block_8x8 = block / 8 * 2 + block % 4 / 2;
-            let colocated_block = if self.context.direct_8x8_inference {
+            let inferred = if self.context.direct_8x8_inference {
                 // The corner of the macroblock that is in the same 8x8 block.
                 [0, 3, 12, 15][block_8x8]
             } else {
                 block
             };
+            let (colocated, colocated_block, change) =
+                context.colocated(second, address, width_in_mbs, inferred);
             // Motion there: from list 0 if used, or else from list 1.
             let (col_list, (col_index, col_vector)) = match colocated.motion(0, colocated_block) {
                 (..0, _) => (1, colocated.motion(1, colocated_block)),
@@ -400,10 +403,15 @@ impl SliceDecoder<'_> {
                     _ => (index, vector),
                 })
             } else {
+                let col_vector = MotionVector {
+                    y: change.vertical(col_vector.y),
+                    ..col_vector
+                };
                 let index = if col_index < 0 {
                     0
                 } else {
-                    let id = colocated.ref_ids[col_list][block_8x8];
+                    let id = colocated.ref_ids[col_list][block_8x8_of(colocated_block)];
+                    let id = change.reference(id, self.context.parity);
                     let found = self.context.references[0]
                         .iter()
                         .position(|r| r.as_ref().is_some_and(|r| r.id == id));
@@ -488,7 +496,12 @@ impl SliceDecoder<'_> {
             if index >= 0 {
                 let reference = context.reference(list, index as usize)?;
                 self.picture.use_reference(reference);
-                *source = Some((&*reference.picture, vector));
+                let offset = match (context.parity, reference.parity) {
+                    (Some(1), Some(0)) => 2,
+                    (Some(0), Some(1)) => -2,
+                    _ => 0,
+                };
+                *source = Some((&reference.view, vector, offset));
             }
         }
         let indices = [0, 1].map(|list| current.ref_idx[list][part.block_8x8()]);
@@ -503,6 +516,75 @@ impl SliceDecoder<'_> {
             weights.as_ref(),
         );
         Ok(())
+    }
+}
+
+/// The 8x8 block that a 4x4 block belongs to.
+fn block_8x8_of(block: usize) -> usize {
+    block / 8 * 2 + block % 4 / 2
+}
+
+/// How direct prediction has to change motion data that comes from a field when
+/// the current picture is a frame, or the other way round (`vertMvScale`).
+#[derive(Clone, Copy)]
+enum Change {
+    None,
+    FrameToField,
+    FieldToFrame,
+}
+
+impl Change {
+    fn vertical(self, y: i16) -> i16 {
+        match self {
+            Change::None => y,
+            Change::FrameToField => y / 2,
+            Change::FieldToFrame => y.wrapping_mul(2),
+        }
+    }
+
+    /// The picture to look for in list 0 instead of the one with this id.
+    fn reference(self, id: u32, parity: Option<usize>) -> u32 {
+        match self {
+            Change::None => id,
+            Change::FrameToField => reference_id(frame_of(id), parity),
+            Change::FieldToFrame => reference_id(frame_of(id), None),
+        }
+    }
+}
+
+impl SliceContext {
+    /// The macroblock in the first picture of list 1 whose motion data direct
+    /// prediction starts from, and the 4x4 block in it (clause 8.4.1.2.1).
+    fn colocated<'a>(
+        &self,
+        second: &'a Reference,
+        address: usize,
+        width_in_mbs: usize,
+        block: usize,
+    ) -> (&'a Macroblock, usize, Change) {
+        let picture = &second.view.picture;
+        let (x, y) = (address % width_in_mbs, address / width_in_mbs);
+        // Only the outer rows of blocks matter, because streams with fields
+        // always have `direct_8x8_inference_flag`.
+        let half = block / 8;
+        if second.view.is_field_of_frame() {
+            let address = (2 * y + half) * width_in_mbs + x;
+            let block = half * 8 + block % 4;
+            (picture.macroblock(address), block, Change::FrameToField)
+        } else if let Some([top, bottom]) = &second.fields {
+            let distance = |field: &Field| field.poc.abs_diff(self.poc);
+            let field = if distance(top) < distance(bottom) {
+                top
+            } else {
+                bottom
+            };
+            let address = y / 2 * width_in_mbs + x;
+            let block = (y % 2 * 2 + half) * 4 + block % 4;
+            let macroblock = field.picture.macroblock(address);
+            (macroblock, block, Change::FieldToFrame)
+        } else {
+            (picture.macroblock(address), block, Change::None)
+        }
     }
 }
 

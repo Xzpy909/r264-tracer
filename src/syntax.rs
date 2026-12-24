@@ -504,7 +504,9 @@ impl<'a> SliceDecoder<'a> {
                     ResidualBlock::ChromaAc(..) => 4,
                     ResidualBlock::Luma8x8(_) => 5,
                 };
-                self.cabac().residual_block(category, increment, coeffs)?
+                let is_field = self.context.parity.is_some();
+                self.cabac()
+                    .residual_block(category, increment, is_field, coeffs)?
             }
         };
         match (dc_bit, block) {

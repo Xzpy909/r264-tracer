@@ -11,13 +11,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use crate::cabac::{Cabac, Contexts, next_context, range_lps};
-use crate::dpb::Dpb;
+use crate::dpb::{Dpb, picture_number};
 use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalUnit};
 use crate::picture::{Kind, Macroblock, Picture, SliceInfo};
 use crate::pps::Pps;
 use crate::sample::qp_offset;
-use crate::slice::{SliceHeader, SliceType};
+use crate::slice::{MarkingOperation, SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::sps::{PicOrderCntType, Sps};
 use crate::syntax::Entropy;
@@ -26,6 +26,8 @@ use crate::{BitReader, Decoder};
 
 const WIDTH_IN_MBS: u32 = 6;
 const HEIGHT_IN_MBS: u32 = 5;
+/// The height of interlaced video in units of two macroblock rows.
+const HEIGHT_IN_PAIRS: u32 = 3;
 const PICTURES: u32 = 150;
 
 /// A small xorshift generator.
@@ -200,7 +202,7 @@ impl Encoder<'_> {
 }
 
 /// Collects bits as '0' and '1' characters.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Bits(String);
 
 impl Bits {
@@ -280,10 +282,17 @@ struct Generator<'a> {
     /// Whether the previous picture had operation 5.
     after_restart: bool,
     restarted_since_idr: bool,
+    /// The first field of a frame, until the second one follows.
+    first_field: Option<PictureKind>,
+    /// Whether the previous picture was a field.
+    after_field: bool,
 }
 
 /// How a picture is to be coded.
+#[derive(Clone, Default)]
 struct PictureKind {
+    /// Which field it is, or `None` for a frame.
+    parity: Option<usize>,
     idr: Option<u32>,
     is_reference: bool,
     frame_num: u32,
@@ -375,9 +384,16 @@ impl<'a> Generator<'a> {
         }
         bits.ue(1 + random.below(5) as u32); // max_num_ref_frames
         bits.u(1, random.below(2) as u32); // gaps allowed
-        bits.ue(WIDTH_IN_MBS - 1).ue(HEIGHT_IN_MBS - 1).u(1, 1);
-        // direct_8x8_inference_flag
-        bits.u(1, random.below(2) as u32).u(1, 0);
+        bits.ue(WIDTH_IN_MBS - 1);
+        let is_interlaced = is_main && random.below(2) == 1;
+        if is_interlaced {
+            bits.ue(HEIGHT_IN_PAIRS - 1).u(1, 0).u(1, 0);
+        } else {
+            bits.ue(HEIGHT_IN_MBS - 1).u(1, 1);
+        }
+        // direct_8x8_inference_flag, which interlaced video needs.
+        bits.u(1, u32::from(is_interlaced) | random.below(2) as u32)
+            .u(1, 0);
         // VUI with nothing but the bitstream restriction.
         bits.u(1, 1).u(8, 0).u(1, 1).u(1, 1);
         bits.ue(0).ue(0).ue(16).ue(16);
@@ -398,6 +414,8 @@ impl<'a> Generator<'a> {
             after_non_reference: false,
             after_restart: false,
             restarted_since_idr: false,
+            first_field: None,
+            after_field: false,
         };
         assert!(generator.sps.vui.is_some());
         generator.nal(0x67, &bits);
@@ -416,7 +434,28 @@ impl<'a> Generator<'a> {
         self.random.below(one_in) == 0
     }
 
-    fn picture(&mut self, number: u32) {
+    /// A frame, coded as one picture or as two fields.
+    fn frame(&mut self, number: u32) {
+        let is_interlaced = !self.sps.frame_mbs_only_flag;
+        // When only one field of a frame is left as a reference, the marking
+        // of a frame cannot remove it any more.
+        let frame_num = self.ref_frame_num;
+        let is_stuck = |(other, marks): (u32, [Option<i32>; 2])| {
+            marks[0].is_some() != marks[1].is_some()
+                && (frame_num.wrapping_sub(other)) % (1 << LOG2_MAX_FRAME_NUM) > 6
+        };
+        let needs_fields = self.decoder.dpb.marks().into_iter().any(is_stuck);
+        if is_interlaced && (needs_fields || self.chance(2)) {
+            let first = self.random.below(2) as usize;
+            self.picture(number, Some(first));
+            self.picture(number, Some(1 - first));
+        } else {
+            self.picture(number, None);
+        }
+    }
+
+    fn picture(&mut self, number: u32, parity: Option<usize>) {
+        let first_field = self.first_field.take();
         let mut bits = Bits::default();
         let mut below = |n: u64| {
             if self.is_main {
@@ -441,31 +480,44 @@ impl<'a> Generator<'a> {
         let pps = Pps::parse(&bits.pack(true), |_| self.sps.chroma_format_idc).unwrap();
 
         let by_order = matches!(self.sps.pic_order_cnt, PicOrderCntType::Lsb { .. });
-        let idr = number == 0 || (self.orders.is_empty() && self.chance(12));
-        let is_reference = idr
+        let idr =
+            first_field.is_none() && (number == 0 || (self.orders.is_empty() && self.chance(12)));
+        let mut is_reference = idr
             || (self.after_non_reference && !by_order)
             // FFmpeg outputs the picture with operation 5 too late otherwise.
             || self.after_restart
             || !self.chance(4);
         let mut frame_num = 0;
-        if !idr {
+        if let Some(first) = &first_field {
+            frame_num = first.frame_num;
+            is_reference = first.is_reference;
+        } else if !idr {
             frame_num = self.ref_frame_num + 1;
             // Filling a gap slides the window, see `marking`.
-            let [_, long_term] = self.decoder.dpb.numbers(&self.sps, 0);
-            let can_slide = long_term.len() < usize::from(self.sps.max_num_ref_frames);
+            let marks = self.decoder.dpb.marks();
+            let long_term = marks
+                .iter()
+                .filter(|(_, m)| m.iter().any(|m| *m >= Some(0)));
+            let can_slide = long_term.count() < usize::from(self.sps.max_num_ref_frames);
             if self.sps.gaps_in_frame_num_value_allowed_flag && can_slide && self.chance(8) {
                 let end = frame_num + self.random.below(4) as u32;
                 // FFmpeg goes wrong when a gap follows operation 5 or a
                 // picture that is not a reference, and when it contains the
                 // wrap to 0 unless picture order counts have type 0.
-                let safe = !self.after_restart && !self.after_non_reference;
+                // It also slides the window by single fields next to them.
+                let safe = !self.after_restart
+                    && !self.after_non_reference
+                    && !self.after_field
+                    && parity.is_none();
                 if safe && (by_order || end < 1 << LOG2_MAX_FRAME_NUM) {
                     frame_num = end;
                 }
             }
             frame_num %= 1 << LOG2_MAX_FRAME_NUM;
         }
-        if idr {
+        if first_field.is_some() {
+            // It goes with the first one.
+        } else if idr {
             self.order_end = 1;
             self.orders = vec![0];
         } else if self.orders.is_empty() {
@@ -478,12 +530,16 @@ impl<'a> Generator<'a> {
             }
             self.order_end += count;
         }
-        self.newest_order = self.orders.pop().unwrap();
+        if first_field.is_none() {
+            self.newest_order = self.orders.pop().unwrap();
+        }
+        let order = self.newest_order * 2 + u32::from(first_field.is_some());
         let mut kind = PictureKind {
+            parity,
             idr: idr.then_some(number % 2),
             is_reference,
             frame_num,
-            order: self.newest_order * 2 % (1 << LOG2_MAX_ORDER),
+            order: order % (1 << LOG2_MAX_ORDER),
             marking: Bits::default(),
         };
 
@@ -494,13 +550,19 @@ impl<'a> Generator<'a> {
         intra.0.push_str("1111111111111111");
         let (header, _) = self.parse(&kind, &intra, &pps);
         let order_count = dpb.start_picture(&self.sps, &header);
-        let numbers = dpb.numbers(&self.sps, frame_num);
+        let numbers = dpb.numbers(&self.sps, &header);
 
         let mut restarted = false;
         if idr {
-            let long_term = self.random.below(2) as u32;
+            // For fields see `interlaced_marking`.
+            let long_term = match parity {
+                None => self.random.below(2) as u32,
+                Some(_) => 0,
+            };
             kind.marking.u(1, 0).u(1, long_term);
             self.long_term_limit = long_term;
+        } else if is_reference && !self.sps.frame_mbs_only_flag {
+            restarted = self.interlaced_marking(&mut kind, &dpb, &header);
         } else if is_reference {
             restarted = self.marking(&mut kind, numbers.clone());
         }
@@ -514,11 +576,13 @@ impl<'a> Generator<'a> {
             self.order_end = 1;
         }
         self.after_non_reference = !is_reference;
+        self.after_field = parity.is_some();
         self.after_restart = restarted;
         self.restarted_since_idr = !idr && (self.restarted_since_idr || restarted);
 
         // One to three slices.
-        let total = (WIDTH_IN_MBS * HEIGHT_IN_MBS) as usize;
+        let height_in_mbs = self.sps.frame_height_in_mbs() >> u32::from(parity.is_some());
+        let total = (WIDTH_IN_MBS * height_in_mbs) as usize;
         let mut starts = vec![0, total];
         for _ in 0..self.random.below(3) {
             starts.push(self.random.below(total as u64) as usize);
@@ -533,7 +597,11 @@ impl<'a> Generator<'a> {
         // For direct prediction, FFmpeg remembers the reference lists of only
         // one slice of each picture.
         let mut lists = None;
-        let can_be_inter = !idr && numbers.iter().any(|n| !n.is_empty());
+        // It offers a frame as a reference for frames when only one of its
+        // fields is one.
+        let has_half = |(_, marks): &(u32, [Option<i32>; 2])| marks.contains(&None);
+        let is_wrong = parity.is_none() && dpb.marks().iter().any(has_half);
+        let can_be_inter = !idr && !is_wrong && numbers.iter().any(|n| !n.is_empty());
         let mut inter = can_be_inter && !self.chance(6);
         // Above 8 bits, FFmpeg deblocks I_PCM macroblocks with the lowest
         // quantizer and not with 0. They only occur without deblocking then.
@@ -551,7 +619,7 @@ impl<'a> Generator<'a> {
             let mut bits = self.header_start(&kind, range[0] as u32, slice_type);
             if inter {
                 let lists = lists.get_or_insert_with(|| {
-                    self.reference_lists(slice_type, frame_num, &numbers, &pps)
+                    self.reference_lists(slice_type, &header, &numbers, &pps)
                 });
                 bits.0.push_str(&lists.0);
             }
@@ -561,10 +629,13 @@ impl<'a> Generator<'a> {
             }
             let lowest = 26 + i32::from(qp_offset(self.sps.bit_depth_luma));
             bits.se(self.random.below(lowest as u64 + 14) as i32 - lowest);
+            // With filtering only inside of slices, FFmpeg takes the sample
+            // above and to the left from after the filter in some fields.
+            let within_slices = 2 * u32::from(parity.is_none());
             let filter = match unfiltered {
                 true => 1,
-                false if self.sps.bit_depth_luma > 8 => 2 * self.random.below(2) as u32,
-                false => self.random.below(3) as u32,
+                false if self.sps.bit_depth_luma > 8 => self.random.below(2) as u32 * within_slices,
+                false => [0, 1, within_slices][self.random.below(3) as usize],
             };
             bits.ue(filter);
             if filter != 1 {
@@ -577,6 +648,9 @@ impl<'a> Generator<'a> {
             let context = SliceContext::new(&self.sps, &pps, &header, references, poc);
             self.macroblocks(&header, &pps, &context, range[0]..range[1], &mut bits);
             self.nal(kind.nal_header(), &bits);
+        }
+        if parity.is_some() && first_field.is_none() {
+            self.first_field = Some(kind);
         }
     }
 
@@ -591,6 +665,12 @@ impl<'a> Generator<'a> {
         });
         bits.ue(0);
         bits.u(LOG2_MAX_FRAME_NUM, kind.frame_num);
+        if !self.sps.frame_mbs_only_flag {
+            bits.u(1, kind.parity.is_some().into());
+            if let Some(parity) = kind.parity {
+                bits.u(1, parity as u32);
+            }
+        }
         if let Some(id) = kind.idr {
             bits.ue(id);
         }
@@ -613,8 +693,8 @@ impl<'a> Generator<'a> {
     fn reference_lists(
         &mut self,
         slice_type: SliceType,
-        frame_num: u32,
-        numbers: &[Vec<(i32, bool)>; 2],
+        header: &SliceHeader,
+        numbers: &[Vec<(i64, bool)>; 2],
         pps: &Pps,
     ) -> Bits {
         let mut bits = Bits::default();
@@ -629,11 +709,11 @@ impl<'a> Generator<'a> {
         let mut active = Vec::new();
         bits.u(1, 1);
         for _ in 0..if is_b { 2 } else { 1 } {
-            active.push(1 + self.random.below(count as u64) as u32);
+            active.push(1 + self.random.below(count.min(32) as u64) as u32);
             bits.ue(active.last().unwrap() - 1);
         }
         for &active in &active {
-            self.list_modification(&mut bits, active, frame_num, numbers);
+            self.list_modification(&mut bits, active, header, numbers);
         }
         let is_weighted = if is_b {
             pps.weighted_bipred_idc == 1
@@ -670,16 +750,16 @@ impl<'a> Generator<'a> {
         &mut self,
         bits: &mut Bits,
         active: u32,
-        frame_num: u32,
-        numbers: &[Vec<(i32, bool)>; 2],
+        header: &SliceHeader,
+        numbers: &[Vec<(i64, bool)>; 2],
     ) {
         if self.chance(2) {
             bits.u(1, 0);
             return;
         }
         bits.u(1, 1);
-        let max = 1 << LOG2_MAX_FRAME_NUM;
-        let mut predicted = frame_num as i32;
+        let (current, max) = picture_number(&self.sps, header);
+        let mut predicted = current;
         for _ in 0..1 + self.random.below(active.into()) {
             let long_term = self.random.below(2) as usize;
             let choices: Vec<_> = numbers[long_term].iter().filter(|(_, e)| *e).collect();
@@ -708,13 +788,13 @@ impl<'a> Generator<'a> {
 
     /// `dec_ref_pic_marking()` of a non-IDR picture. Returns whether it has
     /// operation 5, after which numbering starts again.
-    fn marking(&mut self, kind: &mut PictureKind, numbers: [Vec<(i32, bool)>; 2]) -> bool {
+    fn marking(&mut self, kind: &mut PictureKind, numbers: [Vec<(i64, bool)>; 2]) -> bool {
         let capacity = usize::from(self.sps.max_num_ref_frames);
         // The sliding window needs a short-term picture to drop.
         let only_long_term = numbers[1].len() >= capacity;
         // A short-term picture must be gone before `frame_num` comes round.
-        let frame_num = kind.frame_num as i32;
-        let is_old = |number: i32| frame_num - number > 8;
+        let frame_num = i64::from(kind.frame_num);
+        let is_old = |number: i64| frame_num - number > 8;
         let has_old = numbers[0].iter().any(|(number, _)| is_old(*number));
         if !only_long_term && !has_old && self.chance(2) {
             kind.marking.u(1, 0);
@@ -735,9 +815,9 @@ impl<'a> Generator<'a> {
         if self.random.below(2) == 0 {
             self.long_term_limit = self.random.below(capacity as u64 + 1) as u32;
             bits.ue(4).ue(self.long_term_limit);
-            long.retain(|(index, _)| *index < self.long_term_limit as i32);
+            long.retain(|(index, _)| *index < i64::from(self.long_term_limit));
         }
-        let difference = |number: i32| (frame_num - number) as u32 - 1;
+        let difference = |number: i64| (frame_num - number) as u32 - 1;
         // Long-term indices are used without holes, because FFmpeg takes
         // pictures with higher ones for the same when it deblocks.
         short.retain(|(number, _)| {
@@ -750,7 +830,7 @@ impl<'a> Generator<'a> {
             let (number, exists) = short[self.random.below(short.len() as u64) as usize];
             if exists {
                 let end = self.long_term_limit.min(long.len() as u32 + 1);
-                let index = self.random.below(end.into()) as i32;
+                let index = self.random.below(end.into()) as i64;
                 bits.ue(3).ue(difference(number)).ue(index as u32);
                 short.retain(|(n, _)| *n != number);
                 long.retain(|(i, _)| *i != index);
@@ -778,6 +858,157 @@ impl<'a> Generator<'a> {
         }
         bits.ue(0);
         restart
+    }
+
+    /// The same for interlaced video, where fields are marked one by one. `dpb`
+    /// is the state at the start of the picture.
+    fn interlaced_marking(
+        &mut self,
+        kind: &mut PictureKind,
+        dpb: &Dpb,
+        header: &SliceHeader,
+    ) -> bool {
+        let capacity = usize::from(self.sps.max_num_ref_frames);
+        let is_second = dpb.is_open();
+        let split = |dpb: &Dpb| {
+            let mut marks = dpb.marks();
+            let first = is_second.then(|| marks.pop().unwrap().1[1 - kind.parity.unwrap()]);
+            (first, marks)
+        };
+        let (first, before) = split(dpb);
+        // The long-term index of the first field.
+        let index = first.flatten().filter(|&index| index >= 0);
+        // Short-term pictures must be gone before `frame_num` comes round.
+        let is_old = |(other, marks): &(u32, [Option<i32>; 2])| {
+            marks.contains(&Some(-1))
+                && header.frame_num.wrapping_sub(*other) % (1 << LOG2_MAX_FRAME_NUM) > 8
+        };
+        let has_short = before.iter().any(|(_, marks)| marks.contains(&Some(-1)));
+        let can_slide = match first {
+            Some(_) => index.is_none(),
+            None => before.len() < capacity || has_short,
+        } && !before.iter().any(is_old);
+        if can_slide && self.chance(2) {
+            kind.marking.u(1, 0);
+            return false;
+        }
+        // Pictures shown later must not come before one with operation 5.
+        let is_last = self.orders.is_empty() && self.newest_order + 1 == self.order_end;
+        if kind.parity.is_none() && is_last && self.chance(8) {
+            self.long_term_limit = 0;
+            kind.marking.u(1, 1).ue(5).ue(0);
+            return true;
+        }
+        let (current, _) = picture_number(&self.sps, header);
+        for attempt in 0..200 {
+            let mut dpb = dpb.clone();
+            let mut limit = self.long_term_limit;
+            let mut operations = Vec::new();
+            let mut apply = |dpb: &mut Dpb, operation: MarkingOperation| {
+                dpb.apply(&self.sps, header, operation);
+                operations.push(operation);
+            };
+            let unmark = |number: i64| MarkingOperation::UnmarkShortTerm {
+                difference_of_pic_nums: (current - number) as u32,
+            };
+            // Of a frame, the first field is not to be touched by the second.
+            let others = |dpb: &Dpb| {
+                let mut numbers = dpb.numbers(&self.sps, header);
+                numbers[0].retain(|(number, _)| (number ^ current) > 1 || !is_second);
+                numbers
+            };
+            for _ in 0..self.random.below(4 + attempt / 20) {
+                let [short, long] = others(&dpb);
+                let mut pick = |from: &[(i64, bool)]| match from {
+                    [] => None,
+                    _ => Some(from[self.random.below(from.len() as u64) as usize]),
+                };
+                let (short_pick, long_pick) = (pick(&short), pick(&long));
+                match (self.random.below(4), short_pick, long_pick) {
+                    (0, Some((number, _)), _) => apply(&mut dpb, unmark(number)),
+                    (1, _, Some((number, _))) => {
+                        let long_term_pic_num = number as u32;
+                        apply(
+                            &mut dpb,
+                            MarkingOperation::UnmarkLongTerm { long_term_pic_num },
+                        );
+                    }
+                    (2, Some((number, true)), _) if limit > 0 => {
+                        let long_term_frame_idx = self.random.below(limit.into()) as u32;
+                        // Both fields, if they are still there.
+                        let numbers = match kind.parity {
+                            None => vec![number],
+                            Some(_) => vec![number, number ^ 1],
+                        };
+                        for number in numbers {
+                            if short.contains(&(number, true)) {
+                                apply(
+                                    &mut dpb,
+                                    MarkingOperation::ShortTermToLongTerm {
+                                        difference_of_pic_nums: (current - number) as u32,
+                                        long_term_frame_idx,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    (3, ..) => {
+                        limit = self.random.below(capacity as u64 + 1) as u32;
+                        let max = limit.checked_sub(1);
+                        apply(&mut dpb, MarkingOperation::SetMaxLongTermIndex(max));
+                    }
+                    _ => {}
+                }
+            }
+            let wanted = match (first, index) {
+                (Some(_), index) => index.map(|index| index as u32),
+                // FFmpeg loses the first field when both are marked this way.
+                (None, _) if limit > 0 && kind.parity.is_none() && self.random.below(3) == 0 => {
+                    Some(self.random.below(limit.into()) as u32)
+                }
+                _ => None,
+            };
+            if let Some(long_term_frame_idx) = wanted {
+                apply(
+                    &mut dpb,
+                    MarkingOperation::CurrentToLongTerm {
+                        long_term_frame_idx,
+                    },
+                );
+            }
+            // See if all of that is allowed.
+            let (first_now, after) = split(&dpb);
+            let is_long = |mark: &Option<i32>| *mark >= Some(0);
+            let is_mixed =
+                |marks: &[Option<i32>; 2]| marks.contains(&Some(-1)) && marks.iter().any(is_long);
+            // Long-term indices are used without holes, because FFmpeg takes
+            // pictures with higher ones for the same when it deblocks.
+            let mut indices: Vec<_> = after
+                .iter()
+                .filter_map(|(_, marks)| marks.iter().copied().max()?)
+                .filter(|&index| index >= 0)
+                .chain(wanted.map(|index| index as i32))
+                .collect();
+            indices.sort();
+            let has_holes = indices.iter().enumerate().any(|(i, &at)| i as i32 != at);
+            if first_now != first
+                || after.len() >= capacity
+                || after.iter().any(is_old)
+                || after.iter().any(|(_, marks)| is_mixed(marks))
+                || has_holes
+            {
+                continue;
+            }
+            self.long_term_limit = limit;
+            let bits = &mut kind.marking;
+            bits.u(1, 1);
+            for operation in operations {
+                write_operation(bits, operation);
+            }
+            bits.ue(0);
+            return false;
+        }
+        panic!("no valid marking found");
     }
 
     /// Appends random macroblocks to a slice header.
@@ -825,7 +1056,7 @@ impl<'a> Generator<'a> {
             loop {
                 script(&mut decoder).ones_in_16 = 5 + self.random.below(8);
                 let result = decoder.decode_at(address, SliceDecoder::cabac_macroblock);
-                if is_usable(decoder.picture, address, result.is_ok()) {
+                if is_usable(decoder.picture, context, address, result.is_ok()) {
                     break;
                 }
                 (decoder.qp, decoder.previous_qp_changed) = before;
@@ -854,7 +1085,7 @@ impl<'a> Generator<'a> {
                     let entropy = Entropy::Cavlc(BitReader::new(&[]));
                     let result = SliceDecoder::new(picture, number, context, entropy, qp)
                         .decode_at(address, SliceDecoder::skipped_macroblock);
-                    if !is_usable(picture, address, result.is_ok()) {
+                    if !is_usable(picture, context, address, result.is_ok()) {
                         break;
                     }
                     address += 1;
@@ -884,7 +1115,7 @@ impl<'a> Generator<'a> {
                 };
                 let (end, new_qp) = (reader.position(), decoder.qp);
                 slice.0.truncate(start);
-                if is_usable(picture, address, result.is_ok()) {
+                if is_usable(picture, context, address, result.is_ok()) {
                     for i in start..end {
                         let bit = data[i / 8] >> (7 - i % 8) & 1;
                         slice.0.push(char::from(b'0' + bit));
@@ -905,9 +1136,30 @@ fn script<'a>(decoder: &'a mut SliceDecoder) -> &'a mut Script {
     }
 }
 
+fn write_operation(bits: &mut Bits, operation: MarkingOperation) {
+    match operation {
+        MarkingOperation::UnmarkShortTerm {
+            difference_of_pic_nums,
+        } => bits.ue(1).ue(difference_of_pic_nums - 1),
+        MarkingOperation::UnmarkLongTerm { long_term_pic_num } => bits.ue(2).ue(long_term_pic_num),
+        MarkingOperation::ShortTermToLongTerm {
+            difference_of_pic_nums,
+            long_term_frame_idx,
+        } => bits
+            .ue(3)
+            .ue(difference_of_pic_nums - 1)
+            .ue(long_term_frame_idx),
+        MarkingOperation::SetMaxLongTermIndex(max) => bits.ue(4).ue(max.map_or(0, |max| max + 1)),
+        MarkingOperation::UnmarkAll => bits.ue(5),
+        MarkingOperation::CurrentToLongTerm {
+            long_term_frame_idx,
+        } => bits.ue(6).ue(long_term_frame_idx),
+    };
+}
+
 /// Whether a macroblock can stay in the stream. Takes it out of the picture
 /// if not.
-fn is_usable(picture: &mut Picture, address: usize, is_ok: bool) -> bool {
+fn is_usable(picture: &mut Picture, context: &SliceContext, address: usize, is_ok: bool) -> bool {
     let in_range = picture.macroblocks[address]
         .vectors
         .iter()
@@ -921,8 +1173,20 @@ fn is_usable(picture: &mut Picture, address: usize, is_ok: bool) -> bool {
     let is_filtered = |slice: &SliceInfo| slice.disable_deblocking_filter_idc != 1;
     let deblocks = picture.slices.last().is_some_and(is_filtered);
     let is_pcm_wrong = is_pcm && deblocks && depths.luma > 8;
-    let is_usable =
-        LARGEST_MAGNITUDE.take() < limit && is_ok && in_range && !damaged && !is_pcm_wrong;
+    // When direct prediction in a second field starts from the first field of
+    // the same frame, FFmpeg looks at macroblocks that are not there yet.
+    let starts_from_first_field = match context.references[1].first() {
+        Some(Some(r)) => r.parity.is_some() && r.poc.abs_diff(context.poc) <= 1,
+        _ => false,
+    };
+    let is_direct_wrong =
+        starts_from_first_field && picture.macroblocks[address].direct_blocks != 0;
+    let is_usable = LARGEST_MAGNITUDE.take() < limit
+        && is_ok
+        && in_range
+        && !damaged
+        && !is_pcm_wrong
+        && !is_direct_wrong;
     if !is_usable {
         picture.blank(address);
         picture.macroblocks[address] = Macroblock::new(None);
@@ -943,7 +1207,7 @@ impl PictureKind {
 fn random_stream(random: &mut Random, pictures: u32) -> Vec<u8> {
     let mut generator = Generator::new(random);
     for number in 0..pictures {
-        generator.picture(number);
+        generator.frame(number);
     }
     generator.stream
 }
@@ -974,13 +1238,26 @@ fn compare(seed: u64, path: &Path) {
     std::fs::write(path, &stream).unwrap();
     let output = Command::new("ffmpeg")
         // Its assembly code rounds large scaling factors differently.
-        .args(["-v", "error", "-cpuflags", "0", "-threads", "1", "-i"])
+        .args([
+            "-v",
+            "repeat+error",
+            "-cpuflags",
+            "0",
+            "-threads",
+            "1",
+            "-i",
+        ])
         .arg(path)
         .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-"])
         .output()
         .expect("ffmpeg should be installed");
-    let messages = String::from_utf8_lossy(&output.stderr);
-    assert!(messages.is_empty(), "seed {seed}: {messages}");
+    // The sliding window complains when a frame has only one field left.
+    let mut messages: Vec<_> = std::str::from_utf8(&output.stderr)
+        .unwrap()
+        .lines()
+        .collect();
+    messages.retain(|line| !line.ends_with("mmco: unref short failure"));
+    assert!(messages.is_empty(), "seed {seed}: {messages:?}");
 
     let mut decoder = Decoder::new();
     for unit in nal::annex_b_units(&stream) {
@@ -990,7 +1267,7 @@ fn compare(seed: u64, path: &Path) {
     // Without chroma, FFmpeg leaves some values in the chroma planes.
     let sps = decoder.sps[0].as_ref().unwrap();
     let compared = if sps.chroma_format_idc == 0 { 256 } else { 384 };
-    let mb_count = (WIDTH_IN_MBS * HEIGHT_IN_MBS) as usize;
+    let mb_count = (WIDTH_IN_MBS * sps.frame_height_in_mbs()) as usize;
     let is_eight_bit = sps.bit_depth_luma == 8;
     let sample_size = if is_eight_bit { 1 } else { 2 };
     let mut expected = output.stdout.chunks(mb_count * 384 * sample_size);

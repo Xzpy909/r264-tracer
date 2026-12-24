@@ -5,7 +5,7 @@
 //!
 //! # Status
 //!
-//! Decodes progressive video of the Baseline, Main, High and High 10 profiles.
+//! Decodes video of the Baseline, Main, High and High 10 profiles.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!

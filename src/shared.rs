@@ -14,6 +14,9 @@ const CHUNK_LINES: usize = 64;
 /// Each chunk goes on for this many luma lines into the next one, so that any
 /// block with its margin for interpolation lies within a single chunk.
 const OVERLAP: usize = 24;
+/// The same where single fields of the picture can be read, which takes twice
+/// as many of its lines.
+const FIELD_OVERLAP: usize = 48;
 
 struct Chunk {
     planes: Planes,
@@ -39,6 +42,7 @@ pub(crate) struct SharedPicture {
     pub height: usize,
     pub bit_depths: BitDepths,
     chunk_lines: usize,
+    overlap: usize,
     chunks: Vec<OnceLock<Chunk>>,
     outcome: OnceLock<Outcome>,
     /// For waiting until one of these is there.
@@ -47,11 +51,13 @@ pub(crate) struct SharedPicture {
 }
 
 impl SharedPicture {
-    /// `in_chunks` is needed to read from the picture before it is complete.
+    /// `in_chunks` is needed to read from the picture before it is complete,
+    /// and `has_fields` to read from single fields of it.
     pub fn new(
         (width, height): (usize, usize),
         bit_depths: BitDepths,
         in_chunks: bool,
+        has_fields: bool,
     ) -> SharedPicture {
         let chunk_lines = if in_chunks { CHUNK_LINES } else { height };
         SharedPicture {
@@ -59,6 +65,7 @@ impl SharedPicture {
             height,
             bit_depths,
             chunk_lines,
+            overlap: if has_fields { FIELD_OVERLAP } else { OVERLAP },
             chunks: (0..height.div_ceil(chunk_lines))
                 .map(|_| OnceLock::new())
                 .collect(),
@@ -133,6 +140,107 @@ impl SharedPicture {
     }
 }
 
+/// What inter prediction reads from: a picture, or one field of a frame.
+#[derive(Clone)]
+pub(crate) struct View {
+    pub picture: Arc<SharedPicture>,
+    /// The first line and the distance between lines.
+    first: usize,
+    step: usize,
+}
+
+impl View {
+    /// All of a picture, which can be a field that was coded on its own.
+    pub fn whole(picture: Arc<SharedPicture>) -> View {
+        View {
+            picture,
+            first: 0,
+            step: 1,
+        }
+    }
+
+    /// The top (0) or bottom (1) field of a frame.
+    pub fn field(picture: Arc<SharedPicture>, parity: usize) -> View {
+        View {
+            picture,
+            first: parity,
+            step: 2,
+        }
+    }
+
+    /// Whether it is a field that was coded as a part of a frame.
+    pub fn is_field_of_frame(&self) -> bool {
+        self.step == 2
+    }
+
+    /// Width of a plane in samples.
+    pub fn width(&self, plane: usize) -> usize {
+        self.picture.stride(plane)
+    }
+
+    /// Number of lines in a plane.
+    pub fn lines(&self, plane: usize) -> usize {
+        self.picture.lines(plane) / self.step
+    }
+
+    pub fn stride(&self, plane: usize) -> usize {
+        self.picture.stride(plane) * self.step
+    }
+
+    /// Like [`SharedPicture::samples`].
+    #[inline]
+    pub fn samples<S: Sample>(&self, plane: usize, y: usize) -> &[S] {
+        self.picture.samples(plane, y * self.step + self.first)
+    }
+}
+
+/// Makes a frame available that was coded as two fields, the top field first
+/// here. If only one of them was in the stream, its lines are doubled.
+pub(crate) fn join_fields(mut frame: Publisher, fields: [Option<Arc<SharedPicture>>; 2]) {
+    let size = frame.picture.width * frame.picture.height;
+    let mut outcome = Outcome {
+        missing_macroblocks: 0,
+        uses_damaged_reference: false,
+    };
+    for field in &fields {
+        match field.as_ref().map(|field| field.outcome()) {
+            Some(field) => {
+                outcome.missing_macroblocks += field.missing_macroblocks;
+                outcome.uses_damaged_reference |= field.uses_damaged_reference;
+            }
+            None => outcome.missing_macroblocks += size / 512,
+        }
+    }
+    let [top, bottom] = &fields;
+    if let (Some(top), Some(bottom)) = (
+        top.as_ref().or(bottom.as_ref()),
+        bottom.as_ref().or(top.as_ref()),
+    ) {
+        let depths = frame.picture.bit_depths;
+        let planes = if depths.is_eight() {
+            Planes::Eight(join_planes(top, bottom))
+        } else {
+            Planes::Sixteen(join_planes(top, bottom))
+        };
+        // Whoever needs these gets them from the fields.
+        frame.publish_rest(planes, Vec::new());
+        frame.finish(outcome);
+    }
+}
+
+fn join_planes<S: Sample>(top: &SharedPicture, bottom: &SharedPicture) -> [Vec<S>; 3] {
+    [0, 1, 2].map(|plane| {
+        let (width, lines) = (top.stride(plane), top.lines(plane));
+        let mut out = Vec::with_capacity(2 * width * lines);
+        for y in 0..lines {
+            for field in [top, bottom] {
+                out.extend_from_slice(&field.samples(plane, y)[..width]);
+            }
+        }
+        out
+    })
+}
+
 /// The side that makes a [`SharedPicture`] available. If it goes away early,
 /// because of a panic, the rest of the picture is grey and nobody waits for it
 /// forever.
@@ -160,7 +268,7 @@ impl Publisher {
         while let Some(chunk) = picture.chunks.get(self.published) {
             let start = self.published * picture.chunk_lines;
             let next = (start + picture.chunk_lines).min(picture.height);
-            let end = (next + OVERLAP).min(picture.height);
+            let end = (next + picture.overlap).min(picture.height);
             if end > lines {
                 break;
             }
