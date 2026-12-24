@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/r264-tracer-logo-dark.svg">
+    <img src="assets/r264-tracer-logo-light.svg" alt="r264-tracer" width="480">
+  </picture>
+</p>
+
 # r264-tracer
 
 An H.264/AVC video decoder in safe Rust, with no dependencies. It is written
