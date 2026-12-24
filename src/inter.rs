@@ -1,7 +1,8 @@
 //! Inter prediction: fractional sample interpolation (clause 8.4.2.2) and
 //! weighting (8.4.2.3).
 
-use crate::shared::{Planes, SharedPicture};
+use crate::sample::{BitDepths, Planes, Sample, with_planes};
+use crate::shared::SharedPicture;
 
 /// A motion vector in quarter luma samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,6 +39,20 @@ pub(crate) struct Weights {
 /// Without `weights` two predictions are averaged.
 pub(crate) fn predict(
     planes: &mut Planes,
+    depths: BitDepths,
+    luma_stride: usize,
+    area: Area,
+    sources: [Option<(&SharedPicture, MotionVector)>; 2],
+    weights: Option<&Weights>,
+) {
+    with_planes!(planes, planes => {
+        predict_planes(planes, depths, luma_stride, area, sources, weights);
+    });
+}
+
+fn predict_planes<S: Sample>(
+    planes: &mut [Vec<S>; 3],
+    depths: BitDepths,
     luma_stride: usize,
     area: Area,
     sources: [Option<(&SharedPicture, MotionVector)>; 2],
@@ -52,20 +67,31 @@ pub(crate) fn predict(
             height: area.height >> shift,
         };
         let stride = luma_stride >> shift;
+        let depth = depths.of_plane(plane);
         let weights = weights.map(|w| PlaneWeights {
             log2_denominator: w.log2_denominators[shift],
-            factors: [0, 1].map(|list| w.factors[list][plane]),
+            factors: [0, 1].map(|list| {
+                let (weight, offset) = w.factors[list][plane];
+                // Offsets are in units of 8-bit samples.
+                (weight.into(), i32::from(offset) << (depth - 8))
+            }),
         });
-        let sources =
-            sources.map(|s| s.map(|(picture, vector)| (PlaneOf { picture, plane }, vector)));
+        let plane_of = |picture| PlaneOf {
+            picture,
+            plane,
+            depth,
+        };
+        let sources = sources.map(|s| s.map(|(picture, vector)| (plane_of(picture), vector)));
         let target = &mut samples[area.y * stride + area.x..];
         match (area.width, plane) {
-            (16, 0) => predict_plane::<16>(target, stride, area, sources, weights, luma::<16>),
-            (8, 0) => predict_plane::<8>(target, stride, area, sources, weights, luma::<8>),
-            (_, 0) => predict_plane::<4>(target, stride, area, sources, weights, luma::<4>),
-            (8, _) => predict_plane::<8>(target, stride, area, sources, weights, chroma::<8>),
-            (4, _) => predict_plane::<4>(target, stride, area, sources, weights, chroma::<4>),
-            _ => predict_plane::<2>(target, stride, area, sources, weights, chroma::<2>),
+            (16, 0) => {
+                predict_plane::<S, 16>(target, stride, area, sources, weights, luma::<S, 16>)
+            }
+            (8, 0) => predict_plane::<S, 8>(target, stride, area, sources, weights, luma::<S, 8>),
+            (_, 0) => predict_plane::<S, 4>(target, stride, area, sources, weights, luma::<S, 4>),
+            (8, _) => predict_plane::<S, 8>(target, stride, area, sources, weights, chroma::<S, 8>),
+            (4, _) => predict_plane::<S, 4>(target, stride, area, sources, weights, chroma::<S, 4>),
+            _ => predict_plane::<S, 2>(target, stride, area, sources, weights, chroma::<S, 2>),
         }
     }
 }
@@ -75,109 +101,118 @@ pub(crate) fn predict(
 struct PlaneOf<'a> {
     picture: &'a SharedPicture,
     plane: usize,
+    depth: u8,
 }
 
 /// The weights for one plane.
 struct PlaneWeights {
     log2_denominator: u8,
-    factors: [(i16, i8); 2],
+    factors: [(i32, i32); 2],
 }
 
 /// Predicts a block of `W` columns in one plane. `target` starts at its first
 /// sample. Fixed widths let the compiler use vector instructions.
-fn predict_plane<const W: usize>(
-    target: &mut [u8],
+fn predict_plane<S: Sample, const W: usize>(
+    target: &mut [S],
     stride: usize,
     area: Area,
     sources: [Option<(PlaneOf, MotionVector)>; 2],
     weights: Option<PlaneWeights>,
-    interpolate: fn(PlaneOf, Area, MotionVector, &mut [u8], usize),
+    interpolate: fn(PlaneOf, Area, MotionVector, &mut [S], usize),
 ) {
     let (list, first, second) = match sources {
         [Some(first), second] => (0, first, second),
         [None, Some(second)] => (1, second, None),
         [None, None] => return,
     };
+    let depth = first.0.depth;
     interpolate(first.0, area, first.1, target, stride);
     let rows = target.chunks_mut(stride).take(area.height);
     let Some(second) = second else {
         if let Some(weights) = weights {
             let (weight, offset) = weights.factors[list];
             for row in rows {
-                weight_one::<W>(row, weights.log2_denominator, weight, offset);
+                weight_one::<S, W>(row, weights.log2_denominator, weight, offset, depth);
             }
         }
         return;
     };
-    let mut other = [0; 256];
+    let mut other = [S::default(); 256];
     interpolate(second.0, area, second.1, &mut other, 16);
     for (row, other) in rows.zip(other.chunks_exact(16)) {
-        let (row, other) = (row_mut::<W>(row), row_of::<W>(other));
+        let (row, other) = (row_mut::<S, W>(row), row_of::<S, W>(other));
         *row = match &weights {
             None => average(row, other),
-            Some(weights) => weight_two(row, other, weights),
+            Some(weights) => weight_two(row, other, weights, depth),
         };
     }
 }
 
-fn row_of<const W: usize>(samples: &[u8]) -> &[u8; W] {
+fn row_of<S, const W: usize>(samples: &[S]) -> &[S; W] {
     samples.first_chunk().expect("a whole row")
 }
 
-fn row_mut<const W: usize>(samples: &mut [u8]) -> &mut [u8; W] {
+fn row_mut<S, const W: usize>(samples: &mut [S]) -> &mut [S; W] {
     samples.first_chunk_mut().expect("a whole row")
 }
 
-fn average<const W: usize>(a: &[u8; W], b: &[u8; W]) -> [u8; W] {
-    let mut out = [0; W];
+fn average<S: Sample, const W: usize>(a: &[S; W], b: &[S; W]) -> [S; W] {
+    let mut out = [S::default(); W];
     for i in 0..W {
-        out[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
+        out[i] = S::average(a[i], b[i]);
     }
     out
 }
 
-fn weight_one<const W: usize>(row: &mut [u8], log2_denominator: u8, weight: i16, offset: i8) {
+fn weight_one<S: Sample, const W: usize>(
+    row: &mut [S],
+    log2_denominator: u8,
+    weight: i32,
+    offset: i32,
+    depth: u8,
+) {
     let rounding = (1 << log2_denominator) >> 1;
-    for sample in row_mut::<W>(row) {
-        let weighted = (i32::from(*sample) * i32::from(weight) + rounding) >> log2_denominator;
-        *sample = clip(weighted + i32::from(offset));
+    for sample in row_mut::<S, W>(row) {
+        let value: i32 = (*sample).into();
+        let weighted = (value * weight + rounding) >> log2_denominator;
+        *sample = S::clip(weighted + offset, depth);
     }
 }
 
-fn weight_two<const W: usize>(a: &[u8; W], b: &[u8; W], weights: &PlaneWeights) -> [u8; W] {
-    let [(weight_0, offset_0), (weight_1, offset_1)] = weights
-        .factors
-        .map(|(weight, offset)| (i32::from(weight), i32::from(offset)));
+fn weight_two<S: Sample, const W: usize>(
+    a: &[S; W],
+    b: &[S; W],
+    weights: &PlaneWeights,
+    depth: u8,
+) -> [S; W] {
+    let [(weight_0, offset_0), (weight_1, offset_1)] = weights.factors;
     let offset = (offset_0 + offset_1 + 1) >> 1;
     let shift = weights.log2_denominator + 1;
     let rounding = 1 << weights.log2_denominator;
-    let mut out = [0; W];
+    let mut out = [S::default(); W];
     for i in 0..W {
-        let sum = i32::from(a[i]) * weight_0 + i32::from(b[i]) * weight_1;
-        out[i] = clip(((sum + rounding) >> shift) + offset);
+        let (a, b): (i32, i32) = (a[i].into(), b[i].into());
+        let sum = a * weight_0 + b * weight_1;
+        out[i] = S::clip(((sum + rounding) >> shift) + offset, depth);
     }
     out
 }
 
-fn clip(value: i32) -> u8 {
-    value.clamp(0, 255) as u8
-}
-
 /// The samples that a block is interpolated from.
-struct Source<'a> {
-    samples: &'a [u8],
+struct Source<'a, S> {
+    samples: &'a [S],
     stride: usize,
 }
 
-impl<'a> Source<'a> {
+impl<'a, S: Sample> Source<'a, S> {
     /// Finds a block in a plane. If parts of it are outside the plane, it is
     /// put together in `buffer`, with the edge samples of the plane repeated.
     fn new(
-        PlaneOf { picture, plane }: PlaneOf<'a>,
+        PlaneOf { picture, plane, .. }: PlaneOf<'a>,
         (x, y): (i32, i32),
         (width, height): (usize, usize),
-        buffer: &'a mut [u8; BUFFER_STRIDE * BUFFER_STRIDE],
-    ) -> Source<'a> {
+        buffer: &'a mut [S; BUFFER_STRIDE * BUFFER_STRIDE],
+    ) -> Source<'a, S> {
         let (stride, lines) = (picture.stride(plane), picture.lines(plane));
         if x >= 0 && y >= 0 && x as usize + width <= stride && y as usize + height <= lines {
             return Source {
@@ -191,7 +226,7 @@ impl<'a> Source<'a> {
             .enumerate()
         {
             let y = (y + row as i32).clamp(0, lines as i32 - 1);
-            let line = &picture.samples(plane, y as usize)[..stride];
+            let line = &picture.samples::<S>(plane, y as usize)[..stride];
             for (i, sample) in out[..width].iter_mut().enumerate() {
                 *sample = line[(x + i as i32).clamp(0, stride as i32 - 1) as usize];
             }
@@ -203,18 +238,18 @@ impl<'a> Source<'a> {
     }
 
     #[inline(always)]
-    fn row<const W: usize>(&self, x: usize, y: usize) -> &[u8; W] {
+    fn row<const W: usize>(&self, x: usize, y: usize) -> &[S; W] {
         row_of(&self.samples[y * self.stride + x..])
     }
 }
 
 /// Puts the rows of a block of `W` columns into `out`.
 #[inline(always)]
-fn fill<const W: usize>(
-    out: &mut [u8],
+fn fill<S: Sample, const W: usize>(
+    out: &mut [S],
     stride: usize,
     height: usize,
-    row: impl Fn(usize) -> [u8; W],
+    row: impl Fn(usize) -> [S; W],
 ) {
     for (y, out) in out.chunks_mut(stride).take(height).enumerate() {
         *row_mut(out) = row(y);
@@ -225,36 +260,36 @@ fn fill<const W: usize>(
 /// the given rows. For horizontal filtering these are one row six times, each
 /// a sample further to the right.
 #[inline(always)]
-fn six_tap<const W: usize>(s: [&[u8; W]; 6]) -> [i16; W] {
-    let mut out = [0; W];
+fn six_tap<S: Sample, const W: usize>(s: [&[S; W]; 6]) -> [S::Sum; W] {
+    let mut out = [S::Sum::default(); W];
     for i in 0..W {
-        let s = |row: usize| i16::from(s[row][i]);
-        out[i] = s(0) + s(5) - 5 * (s(1) + s(4)) + 20 * (s(2) + s(3));
+        out[i] = S::six_tap([s[0][i], s[1][i], s[2][i], s[3][i], s[4][i], s[5][i]]);
     }
     out
 }
 
 /// Rounds what [`six_tap`] returns.
 #[inline(always)]
-fn round<const W: usize>(sums: [i16; W]) -> [u8; W] {
-    let mut out = [0; W];
+fn round<S: Sample, const W: usize>(sums: [S::Sum; W], depth: u8) -> [S; W] {
+    let mut out = [S::default(); W];
     for i in 0..W {
-        out[i] = ((sums[i] + 16) >> 5).clamp(0, 255) as u8;
+        out[i] = S::round(sums[i], depth);
     }
     out
 }
 
 /// Luma interpolation.
-fn luma<const W: usize>(
+fn luma<S: Sample, const W: usize>(
     plane: PlaneOf,
     area: Area,
     vector: MotionVector,
-    out: &mut [u8],
+    out: &mut [S],
     out_stride: usize,
 ) {
     let (mv_x, mv_y) = (i32::from(vector.x), i32::from(vector.y));
-    let mut buffer = [0; BUFFER_STRIDE * BUFFER_STRIDE];
-    let source = Source::new(
+    let mut buffer = [S::default(); BUFFER_STRIDE * BUFFER_STRIDE];
+    let depth = plane.depth;
+    let source = Source::<S>::new(
         plane,
         (
             area.x as i32 + (mv_x >> 2) - BEFORE as i32,
@@ -267,7 +302,7 @@ fn luma<const W: usize>(
 
     // Rows of whole positions, and of half positions to the right of and below
     // them. A 1 as `x` or `y` stands for the next position.
-    let whole = |x: usize, y: usize| *source.row::<W>(BEFORE + x, BEFORE + y);
+    let whole = |x: usize, y: usize| *source.row(BEFORE + x, BEFORE + y);
     let sums_x = |y: usize| {
         six_tap([
             source.row(0, y),
@@ -278,10 +313,13 @@ fn luma<const W: usize>(
             source.row(5, y),
         ])
     };
-    let half_x = |y: usize| round(sums_x(BEFORE + y));
+    let half_x = |y: usize| round(sums_x(BEFORE + y), depth);
     let half_y = |x: usize, y: usize| {
         let row = |i: usize| source.row(BEFORE + x, y + i);
-        round(six_tap([row(0), row(1), row(2), row(3), row(4), row(5)]))
+        round(
+            six_tap([row(0), row(1), row(2), row(3), row(4), row(5)]),
+            depth,
+        )
     };
 
     // Quarter positions average the two nearest whole or half positions.
@@ -301,15 +339,15 @@ fn luma<const W: usize>(
         }),
         (fx, fy) => {
             // The centre, filtered in both directions without rounding between.
-            let mut sums = [[0; W]; BUFFER_STRIDE];
+            let mut sums = [[S::Sum::default(); W]; BUFFER_STRIDE];
             for (y, sums) in sums.iter_mut().take(height + MARGIN).enumerate() {
                 *sums = sums_x(y);
             }
-            let centre = |y: usize| centre(sums[y..].first_chunk().expect("six rows"));
+            let centre = |y: usize| centre(sums[y..].first_chunk().expect("six rows"), depth);
             match (fx, fy) {
                 (2, 2) => fill(out, out_stride, height, centre),
                 (2, fy) => fill(out, out_stride, height, |y| {
-                    average(&centre(y), &round(sums[BEFORE + y + fy / 2]))
+                    average(&centre(y), &round(sums[BEFORE + y + fy / 2], depth))
                 }),
                 (fx, _) => fill(out, out_stride, height, |y| {
                     average(&centre(y), &half_y(fx / 2, y))
@@ -321,26 +359,27 @@ fn luma<const W: usize>(
 
 /// The 6-tap filter over sums from the same filter in the other direction.
 #[inline(always)]
-fn centre<const W: usize>(s: &[[i16; W]; 6]) -> [u8; W] {
-    let mut out = [0; W];
+fn centre<S: Sample, const W: usize>(s: &[[S::Sum; W]; 6], depth: u8) -> [S; W] {
+    let mut out = [S::default(); W];
     for i in 0..W {
-        let s = |row: usize| i32::from(s[row][i]);
-        out[i] = clip((s(0) + s(5) - 5 * (s(1) + s(4)) + 20 * (s(2) + s(3)) + 512) >> 10);
+        let s = |row: usize| -> i32 { s[row][i].into() };
+        let sum = s(0) + s(5) - 5 * (s(1) + s(4)) + 20 * (s(2) + s(3));
+        out[i] = S::clip((sum + 512) >> 10, depth);
     }
     out
 }
 
 /// Bilinear chroma interpolation in eighths of a sample.
-fn chroma<const W: usize>(
+fn chroma<S: Sample, const W: usize>(
     plane: PlaneOf,
     area: Area,
     vector: MotionVector,
-    out: &mut [u8],
+    out: &mut [S],
     out_stride: usize,
 ) {
     let (mv_x, mv_y) = (i32::from(vector.x), i32::from(vector.y));
-    let mut buffer = [0; BUFFER_STRIDE * BUFFER_STRIDE];
-    let source = Source::new(
+    let mut buffer = [S::default(); BUFFER_STRIDE * BUFFER_STRIDE];
+    let source = Source::<S>::new(
         plane,
         (area.x as i32 + (mv_x >> 3), area.y as i32 + (mv_y >> 3)),
         (W + 1, area.height + 1),
@@ -355,13 +394,12 @@ fn chroma<const W: usize>(
     fill(out, out_stride, area.height, |y| {
         let (a, b) = (source.row::<W>(0, y), source.row::<W>(1, y));
         let (c, d) = (source.row::<W>(0, y + 1), source.row::<W>(1, y + 1));
-        let mut row = [0; W];
+        let mut row = [S::default(); W];
         for i in 0..W {
-            let sum = u16::from(a[i]) * weights[0]
-                + u16::from(b[i]) * weights[1]
-                + u16::from(c[i]) * weights[2]
-                + u16::from(d[i]) * weights[3];
-            row[i] = ((sum + 32) >> 6) as u8;
+            let [a, b, c, d]: [u16; 4] = [a[i], b[i], c[i], d[i]].map(Into::into);
+            // This has just enough room for 10 bits.
+            let sum = a * weights[0] + b * weights[1] + c * weights[2] + d * weights[3];
+            row[i] = S::truncate(((sum + 32) >> 6).into());
         }
         row
     });

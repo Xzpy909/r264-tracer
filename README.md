@@ -15,7 +15,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), or single NAL units |
-| Pictures | Progressive, 8-bit 4:2:0 or black-and-white, with I, P and B slices |
+| Pictures | Progressive 4:2:0 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
 | Transform | 4x4 and 8x8, with scaling matrices |
@@ -25,9 +25,9 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Slices | Several per picture, in any order |
 | Deblocking | Complete for the above |
 
-That covers ordinary Baseline video and progressive Main and High video, which
-is what **most video files** contain. Everything else is reported as
-`Error::Unsupported`. All parameter sets and slice headers are parsed already,
+That covers ordinary Baseline video and progressive Main, High and High 10
+video, which is what **most video files** contain. Everything else is reported
+as `Error::Unsupported`. All parameter sets and slice headers are parsed already,
 also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
@@ -45,8 +45,8 @@ frames that were predicted from damaged ones say so too.
 5. **Robustness** (done): conformance streams, long fuzzing runs, concealing lost
    macroblocks.
 6. **Speed** (done): benchmarks and tuning, threads.
-7. **Later**: interlaced video, 10-bit, MP4 and MKV, and the Baseline features
-   that are rare in practice (slice groups, redundant slices).
+7. **Later**: 10-bit video (done), interlaced video, MP4 and MKV, and the Baseline
+   features that are rare in practice (slice groups, redundant slices).
 
 ## Use
 
@@ -67,6 +67,9 @@ for unit in nal::annex_b_units(&stream) {
 decoder.flush();
 // Take the last frame with `next_frame()`.
 ```
+
+`to_i420` always gives 8 bits per sample. Video with 9 or 10 bits is rounded to
+that; `Frame::to_i420_16` and `Frame::rows_16` give all of them.
 
 From the command line, to a raw I420 file:
 
@@ -95,7 +98,7 @@ Larger tests run on request. Two compare with FFmpeg:
 cargo test --release matches_ffmpeg -- --ignored
 ```
 
-- `tests/ffmpeg_sweep.rs` encodes 1584 small streams with x264 at different
+- `tests/ffmpeg_sweep.rs` encodes 1892 small streams with x264 at different
   quantizers, slice layouts, prediction and filter settings.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures
@@ -103,8 +106,9 @@ cargo test --release matches_ffmpeg -- --ignored
 
 `tests/conformance.rs` checks the official conformance streams, which have to be
 downloaded first. All that use only supported features match: 78 of the 135 in
-the main set and 25 of the 51 tested in the High profile set. Most of the others
-are interlaced.
+the main set and 25 of the 51 tested in the High profile set. Five High 10
+streams come without decoded frames, and match FFmpeg. Most of the others are
+interlaced.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:

@@ -115,6 +115,22 @@ const HIGH: [(u32, &str); 12] = [
     ),
 ];
 
+/// The same for the High 10 profile, with 10 bits per sample.
+const HIGH_10: [(u32, &str); 9] = [
+    (3, "keyint=1:partitions=all"),
+    (3, "keyint=1:cabac=0:slices=3:chroma-qp-offset=-12"),
+    (3, "keyint=1:cqm=jvt:deblock=6,6:chroma-qp-offset=12"),
+    (8, "bframes=0:ref=3:partitions=all:cabac=0:weightp=2"),
+    (8, "bframes=3:b-adapt=0:ref=3:partitions=all:direct=spatial"),
+    (8, "bframes=3:b-adapt=0:ref=3:direct=temporal:weightb=1"),
+    (8, "bframes=2:b-adapt=0:cqm=jvt:slice-max-mbs=7:deblock=3,3"),
+    (8, "bframes=2:b-adapt=0:sliced-threads=1:threads=3:subme=9"),
+    (
+        8,
+        "bframes=1:b-adapt=0:aq-mode=2:aq-strength=3:no-dct-decimate=1",
+    ),
+];
+
 #[test]
 #[ignore = "needs ffmpeg with libx264"]
 fn matches_ffmpeg() {
@@ -134,6 +150,13 @@ fn matches_ffmpeg() {
                     for (frames, options) in HIGH {
                         compare(source, frames, qp, "high", options, &path);
                     }
+                    for (frames, options) in HIGH_10 {
+                        if qp < 9 && options.contains("cqm") {
+                            // x264 does not allow it.
+                            continue;
+                        }
+                        compare(source, frames, qp, "high10", options, &path);
+                    }
                 }
             });
         }
@@ -144,13 +167,17 @@ fn matches_ffmpeg() {
 /// Encodes some frames and compares both decoders' output.
 fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path: &Path) {
     let case = format!("{source} qp={qp} {profile} {options}");
+    let format = match profile {
+        "high10" => "yuv420p10le",
+        _ => "yuv420p",
+    };
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
         .args([
             "-frames:v",
             &frames.to_string(),
             "-pix_fmt",
-            "yuv420p",
+            format,
             "-c:v",
             "libx264",
         ])
@@ -163,13 +190,13 @@ fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
-        .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+        .args(["-f", "rawvideo", "-pix_fmt", format, "-"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{case}");
 
     let decoded = common::decode(&std::fs::read(path).unwrap());
-    let ours: Vec<u8> = decoded.iter().flat_map(|f| f.to_i420()).collect();
+    let ours: Vec<u8> = decoded.iter().flat_map(common::raw).collect();
     assert_eq!(decoded.len(), frames as usize, "{case}");
     if let Some(at) = ours.iter().zip(&output.stdout).position(|(a, b)| a != b) {
         panic!("{case}: first difference at byte {at}");

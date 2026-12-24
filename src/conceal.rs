@@ -3,6 +3,7 @@
 use crate::dpb::Reference;
 use crate::inter::{self, Area, MotionVector};
 use crate::picture::{Macroblock, Picture};
+use crate::sample::{Sample, with_planes};
 use crate::shared::SharedPicture;
 
 /// Mean difference per sample above which a picture without inter prediction
@@ -77,15 +78,29 @@ fn is_new_scene(picture: &Picture, before: &SharedPicture) -> bool {
             return false;
         }
         let (at, stride) = picture.origin(address, 0);
-        let (x, y) = (at % stride, at / stride);
-        for row in 0..16 {
-            let samples = &picture.planes[0][at + row * stride..][..16];
-            let pairs = samples.iter().zip(&before.samples(0, y + row)[x..]);
-            difference += pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
-        }
+        with_planes!(&picture.planes, planes => {
+            difference += difference_to(&planes[0], stride, at, before);
+        });
         count += 256;
     }
-    difference > NEW_SCENE * count
+    difference > (NEW_SCENE << (picture.bit_depths.luma - 8)) * count
+}
+
+/// The sum of the differences between the luma samples of a macroblock, which
+/// starts at index `at`, and those in another picture.
+fn difference_to<S: Sample>(plane: &[S], stride: usize, at: usize, before: &SharedPicture) -> u64 {
+    let (x, y) = (at % stride, at / stride);
+    let row = |row: usize| {
+        let samples = &plane[at + row * stride..][..16];
+        let pairs = samples.iter().zip(&before.samples::<S>(0, y + row)[x..]);
+        pairs.map(|(a, b)| u64::from(distance(*a, *b))).sum::<u64>()
+    };
+    (0..16).map(row).sum()
+}
+
+fn distance<S: Sample>(a: S, b: S) -> u32 {
+    let (a, b): (u32, u32) = (a.into(), b.into());
+    a.abs_diff(b)
 }
 
 /// Predicts a macroblock from the reference and vector that fit best to the
@@ -125,8 +140,9 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[Re
     let stride = picture.stride(0);
     let mut predict = |(reference, vector): (&Reference, MotionVector)| {
         let sources = [Some((&*reference.picture, vector)), None];
-        inter::predict(&mut picture.planes, stride, area, sources, None);
-        mismatch(&picture.planes[0], stride, area, around)
+        let planes = &mut picture.planes;
+        inter::predict(planes, picture.bit_depths, stride, area, sources, None);
+        with_planes!(planes, planes => mismatch(&planes[0], stride, area, around))
     };
     let mut best = candidates[0];
     if candidates.len() > 1 {
@@ -145,17 +161,17 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[Re
 
 /// How much the luma samples along the edges of a macroblock differ from
 /// those across.
-fn mismatch(plane: &[u8], stride: usize, area: Area, around: &Around) -> u32 {
+fn mismatch<S: Sample>(plane: &[S], stride: usize, area: Area, around: &Around) -> u32 {
     let at = area.y * stride + area.x;
-    let edge = |is_there: bool, inside: usize, distance: isize, step: usize| -> u32 {
+    let edge = |is_there: bool, inside: usize, across: isize, step: usize| -> u32 {
         if !is_there {
             return 0;
         }
         let pair = |i: usize| {
             let inside = inside + i * step;
-            plane[inside].abs_diff(plane[inside.wrapping_add_signed(distance)])
+            distance(plane[inside], plane[inside.wrapping_add_signed(across)])
         };
-        (0..16).map(|i| u32::from(pair(i))).sum()
+        (0..16).map(pair).sum()
     };
     let row = stride as isize;
     edge(around.left.is_some(), at, -1, stride)
@@ -170,26 +186,38 @@ fn spread(picture: &mut Picture, address: usize, around: &Around) {
     for plane in 0..3 {
         let size = if plane == 0 { 16 } else { 8 };
         let (at, stride) = picture.origin(address, plane);
-        let samples = &mut picture.planes[plane];
-        for y in 0..size {
-            for x in 0..size {
-                let here = at + y * stride + x;
-                let sides = [
-                    around.left.map(|_| (here - x - 1, x)),
-                    around.right.map(|_| (here - x + size, size - 1 - x)),
-                    around.above.map(|_| (at + x - stride, y)),
-                    around.below.map(|_| (at + x + size * stride, size - 1 - y)),
-                ];
-                let (mut sum, mut weights) = (0, 0);
-                for (other, distance) in sides.into_iter().flatten() {
-                    let weight = (size - distance) as u32;
-                    sum += u32::from(samples[other]) * weight;
-                    weights += weight;
-                }
-                // Without anything around it stays grey.
-                if let Some(mean) = (sum + weights / 2).checked_div(weights) {
-                    samples[here] = mean as u8;
-                }
+        with_planes!(&mut picture.planes, planes => {
+            spread_plane(&mut planes[plane], stride, at, size, around);
+        });
+    }
+}
+
+fn spread_plane<S: Sample>(
+    samples: &mut [S],
+    stride: usize,
+    at: usize,
+    size: usize,
+    around: &Around,
+) {
+    for y in 0..size {
+        for x in 0..size {
+            let here = at + y * stride + x;
+            let sides = [
+                around.left.map(|_| (here - x - 1, x)),
+                around.right.map(|_| (here - x + size, size - 1 - x)),
+                around.above.map(|_| (at + x - stride, y)),
+                around.below.map(|_| (at + x + size * stride, size - 1 - y)),
+            ];
+            let (mut sum, mut weights) = (0u32, 0);
+            for (other, distance) in sides.into_iter().flatten() {
+                let weight = (size - distance) as u32;
+                let sample: u32 = samples[other].into();
+                sum += sample * weight;
+                weights += weight;
+            }
+            // Without anything around it stays grey.
+            if let Some(mean) = (sum + weights / 2).checked_div(weights) {
+                samples[here] = S::truncate(mean as i32);
             }
         }
     }

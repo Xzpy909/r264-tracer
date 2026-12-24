@@ -7,9 +7,7 @@
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::picture::Macroblock;
-
-/// Samples of a coded picture or a part of it, before cropping: Y, Cb, Cr.
-pub(crate) type Planes = [Vec<u8>; 3];
+use crate::sample::{BitDepths, Planes, Sample};
 
 /// Height of a chunk in luma lines when there are several.
 const CHUNK_LINES: usize = 64;
@@ -39,6 +37,7 @@ pub(crate) struct SharedPicture {
     /// Coded size in luma samples.
     pub width: usize,
     pub height: usize,
+    pub bit_depths: BitDepths,
     chunk_lines: usize,
     chunks: Vec<OnceLock<Chunk>>,
     outcome: OnceLock<Outcome>,
@@ -49,11 +48,16 @@ pub(crate) struct SharedPicture {
 
 impl SharedPicture {
     /// `in_chunks` is needed to read from the picture before it is complete.
-    pub fn new(width: usize, height: usize, in_chunks: bool) -> SharedPicture {
+    pub fn new(
+        (width, height): (usize, usize),
+        bit_depths: BitDepths,
+        in_chunks: bool,
+    ) -> SharedPicture {
         let chunk_lines = if in_chunks { CHUNK_LINES } else { height };
         SharedPicture {
             width,
             height,
+            bit_depths,
             chunk_lines,
             chunks: (0..height.div_ceil(chunk_lines))
                 .map(|_| OnceLock::new())
@@ -76,10 +80,10 @@ impl SharedPicture {
     /// The samples of a plane from the start of line `y` on. At least as many
     /// lines follow as the interpolation of a block needs.
     #[inline]
-    pub fn samples(&self, plane: usize, y: usize) -> &[u8] {
+    pub fn samples<S: Sample>(&self, plane: usize, y: usize) -> &[S] {
         let chunk_lines = self.chunk_lines >> usize::from(plane > 0);
         let chunk = self.wait_for(&self.chunks[y / chunk_lines]);
-        &chunk.planes[plane][y % chunk_lines * self.stride(plane)..]
+        &S::planes(&chunk.planes)[plane][y % chunk_lines * self.stride(plane)..]
     }
 
     pub fn macroblock(&self, address: usize) -> &Macroblock {
@@ -160,16 +164,20 @@ impl Publisher {
             if end > lines {
                 break;
             }
-            let part = |plane: usize| {
+            let range = |plane: usize| {
                 let shift = usize::from(plane > 0);
                 let stride = picture.stride(plane);
-                planes[plane][(start >> shift) * stride..(end >> shift) * stride].to_vec()
+                (start >> shift) * stride..(end >> shift) * stride
+            };
+            let part = match planes {
+                Planes::Eight(p) => Planes::Eight([0, 1, 2].map(|i| p[i][range(i)].to_vec())),
+                Planes::Sixteen(p) => Planes::Sixteen([0, 1, 2].map(|i| p[i][range(i)].to_vec())),
             };
             let width_in_mbs = picture.width / 16;
             let chunk_macroblocks =
                 &macroblocks[start / 16 * width_in_mbs..next / 16 * width_in_mbs];
             let value = Chunk {
-                planes: [part(0), part(1), part(2)],
+                planes: part,
                 macroblocks: chunk_macroblocks.to_vec(),
             };
             picture.set(chunk, value);
@@ -205,7 +213,7 @@ impl Drop for Publisher {
         let size = self.picture.width * self.picture.height;
         let count = size / 256;
         if self.published < self.picture.chunks.len() {
-            let planes = [size, size / 4, size / 4].map(|size| vec![128; size]);
+            let planes = Planes::grey(size, self.picture.bit_depths);
             self.publish_rest(planes, vec![Macroblock::new(None); count]);
         }
         let outcome = Outcome {

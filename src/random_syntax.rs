@@ -14,13 +14,14 @@ use crate::cabac::{Cabac, Contexts, next_context, range_lps};
 use crate::dpb::Dpb;
 use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalUnit};
-use crate::picture::{Macroblock, Picture};
+use crate::picture::{Kind, Macroblock, Picture, SliceInfo};
 use crate::pps::Pps;
+use crate::sample::qp_offset;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::sps::{PicOrderCntType, Sps};
 use crate::syntax::Entropy;
-use crate::transform::LARGE_RESIDUAL;
+use crate::transform::LARGEST_MAGNITUDE;
 use crate::{BitReader, Decoder};
 
 const WIDTH_IN_MBS: u32 = 6;
@@ -49,8 +50,13 @@ enum Bin {
     Decision(usize, bool),
     Bypass(bool),
     Terminate(bool),
+    /// Zeros up to the next whole byte.
+    Align,
     /// A sample of an I_PCM macroblock.
-    Sample(u8),
+    Sample {
+        value: u16,
+        bits: u8,
+    },
 }
 
 /// Makes up the symbols that a CABAC decoder asks for, and records them.
@@ -84,10 +90,12 @@ impl Script {
         bin
     }
 
-    pub fn pcm_samples(&mut self, out: &mut [u8]) {
+    pub fn pcm_samples(&mut self, out: &mut [u16], bits: u8) {
+        self.bins.push(Bin::Align);
         for sample in out {
-            *sample = self.random.below(256) as u8;
-            self.bins.push(Bin::Sample(*sample));
+            *sample = self.random.below(1 << bits) as u16;
+            let value = *sample;
+            self.bins.push(Bin::Sample { value, bits });
         }
     }
 }
@@ -151,9 +159,9 @@ impl Encoder<'_> {
                 // In case samples follow.
                 (self.low, self.range, self.is_first) = (0, 510, true);
             }
-            Bin::Sample(sample) => {
-                self.bits.align('0');
-                self.bits.u(8, sample.into());
+            Bin::Align => self.bits.align('0'),
+            Bin::Sample { value, bits } => {
+                self.bits.u(bits.into(), value.into());
             }
         }
     }
@@ -329,7 +337,13 @@ impl<'a> Generator<'a> {
             2 => (true, false),
             _ => (true, true),
         };
+        // FFmpeg wants the same for luma and chroma.
+        let bit_depth = match random.below(4) {
+            n @ (1 | 2) if is_high => 8 + n as u32,
+            _ => 8,
+        };
         let profile = match (is_main, is_high) {
+            (_, true) if bit_depth > 8 => 110,
             (_, true) => 100,
             (true, _) => 77,
             _ => 66,
@@ -339,7 +353,8 @@ impl<'a> Generator<'a> {
         bits.u(8, profile).u(8, 0).u(8, 30).ue(0);
         if is_high {
             let chroma_format = random.below(5).min(1) as u32;
-            bits.ue(chroma_format).ue(0).ue(0).u(1, 0);
+            bits.ue(chroma_format);
+            bits.ue(bit_depth - 8).ue(bit_depth - 8).u(1, 0);
             scaling_matrix(random, &mut bits, 2);
         }
         bits.ue(LOG2_MAX_FRAME_NUM as u32 - 4);
@@ -520,6 +535,9 @@ impl<'a> Generator<'a> {
         let mut lists = None;
         let can_be_inter = !idr && numbers.iter().any(|n| !n.is_empty());
         let mut inter = can_be_inter && !self.chance(6);
+        // Above 8 bits, FFmpeg deblocks I_PCM macroblocks with the lowest
+        // quantizer and not with 0. They only occur without deblocking then.
+        let unfiltered = self.sps.bit_depth_luma > 8 && self.chance(3);
         for range in starts.windows(2) {
             if !self.is_main {
                 lists = None;
@@ -541,8 +559,13 @@ impl<'a> Generator<'a> {
             if pps.entropy_coding_mode_flag && inter {
                 bits.ue(self.random.below(3) as u32);
             }
-            bits.se(self.random.below(40) as i32 - 26);
-            let filter = self.random.below(3) as u32;
+            let lowest = 26 + i32::from(qp_offset(self.sps.bit_depth_luma));
+            bits.se(self.random.below(lowest as u64 + 14) as i32 - lowest);
+            let filter = match unfiltered {
+                true => 1,
+                false if self.sps.bit_depth_luma > 8 => 2 * self.random.below(2) as u32,
+                false => self.random.below(3) as u32,
+            };
             bits.ue(filter);
             if filter != 1 {
                 bits.se(self.random.below(13) as i32 - 6);
@@ -769,7 +792,7 @@ impl<'a> Generator<'a> {
         let order_count = Dpb::default().start_picture(&self.sps, header);
         let mut picture = Picture::new(self.sps.clone(), header.clone(), order_count, false);
         let number = picture.add_slice(header, pps);
-        let qp = header.slice_qp as u8;
+        let qp = header.slice_qp;
         if pps.entropy_coding_mode_flag {
             let contexts = slice_contexts(header);
             let bins = self.cabac_macroblocks(&mut picture, number, context, range, qp, contexts);
@@ -785,7 +808,7 @@ impl<'a> Generator<'a> {
         number: u32,
         context: &SliceContext,
         range: Range<usize>,
-        qp: u8,
+        qp: i8,
         contexts: Contexts,
     ) -> Vec<Bin> {
         let mut cabac = Cabac::new(BitReader::new(&[0; 2]), contexts).unwrap();
@@ -820,7 +843,7 @@ impl<'a> Generator<'a> {
         number: u32,
         context: &SliceContext,
         range: Range<usize>,
-        mut qp: u8,
+        mut qp: i8,
         slice: &mut Bits,
     ) {
         let mut address = range.start;
@@ -891,7 +914,15 @@ fn is_usable(picture: &mut Picture, address: usize, is_ok: bool) -> bool {
         .flatten()
         .all(|v| v.x.abs() < 8000 && v.y.abs() < 2000);
     let damaged = std::mem::take(&mut picture.uses_damaged_reference);
-    let is_usable = !LARGE_RESIDUAL.take() && is_ok && in_range && !damaged;
+    let depths = picture.bit_depths;
+    // The levels of both components count, so the lower depth decides.
+    let limit = 1 << (7 + depths.luma.min(depths.chroma));
+    let is_pcm = picture.macroblocks[address].kind == Kind::Pcm;
+    let is_filtered = |slice: &SliceInfo| slice.disable_deblocking_filter_idc != 1;
+    let deblocks = picture.slices.last().is_some_and(is_filtered);
+    let is_pcm_wrong = is_pcm && deblocks && depths.luma > 8;
+    let is_usable =
+        LARGEST_MAGNITUDE.take() < limit && is_ok && in_range && !damaged && !is_pcm_wrong;
     if !is_usable {
         picture.blank(address);
         picture.macroblocks[address] = Macroblock::new(None);
@@ -960,19 +991,28 @@ fn compare(seed: u64, path: &Path) {
     let sps = decoder.sps[0].as_ref().unwrap();
     let compared = if sps.chroma_format_idc == 0 { 256 } else { 384 };
     let mb_count = (WIDTH_IN_MBS * HEIGHT_IN_MBS) as usize;
-    let mut expected = output.stdout.chunks(mb_count * 384);
+    let is_eight_bit = sps.bit_depth_luma == 8;
+    let sample_size = if is_eight_bit { 1 } else { 2 };
+    let mut expected = output.stdout.chunks(mb_count * 384 * sample_size);
     for number in 0..PICTURES {
         let frame = decoder.next_frame().unwrap();
         assert!(!frame.is_damaged());
         let expected = expected.next().unwrap();
+        let expected: Vec<_> = expected
+            .chunks(sample_size)
+            .map(|bytes| match *bytes {
+                [low, high] => u16::from_le_bytes([low, high]),
+                _ => bytes[0].into(),
+            })
+            .collect();
         if let Some(at) = frame
-            .to_i420()
+            .to_i420_16()
             .iter()
-            .zip(expected)
+            .zip(&expected)
             .take(mb_count * compared)
             .position(|(a, b)| a != b)
         {
-            panic!("seed {seed}: picture {number} differs at byte {at}");
+            panic!("seed {seed}: picture {number} differs at sample {at}");
         }
     }
     assert!(decoder.next_frame().is_none() && expected.next().is_none());

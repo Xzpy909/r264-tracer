@@ -8,6 +8,7 @@ use crate::job::{Job, Pool, Slice};
 use crate::nal::{NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
+use crate::sample::MAX_BIT_DEPTH;
 use crate::shared::SharedPicture;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
@@ -218,8 +219,8 @@ fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
         (!sps.frame_mbs_only_flag, "interlaced video"),
         (sps.chroma_format_idc > 1, "chroma formats besides 4:2:0"),
         (
-            sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8,
-            "more than 8 bits per sample",
+            sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,
+            "more than 10 bits per sample",
         ),
         (
             sps.qpprime_y_zero_transform_bypass_flag,

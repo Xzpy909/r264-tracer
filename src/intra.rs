@@ -4,6 +4,7 @@
 //! which have been decoded but not deblocked yet.
 
 use crate::error::{Error, Result};
+use crate::sample::{Sample, grey};
 
 const UNAVAILABLE: Error = Error::Invalid("intra prediction from unavailable samples");
 
@@ -20,13 +21,15 @@ pub(crate) struct Available {
 }
 
 /// A block's place in its plane: the index of its top-left sample.
-pub(crate) struct Target<'a> {
-    pub plane: &'a mut [u8],
+pub(crate) struct Target<'a, S> {
+    pub plane: &'a mut [S],
     pub at: usize,
     pub stride: usize,
+    /// Bits per sample.
+    pub depth: u8,
 }
 
-impl Target<'_> {
+impl<S: Sample> Target<'_, S> {
     fn left(&self, y: usize) -> i32 {
         self.plane[self.at + y * self.stride - 1].into()
     }
@@ -60,14 +63,14 @@ impl Target<'_> {
         }
     }
 
-    fn row(&mut self, y: usize, x: usize, len: usize) -> &mut [u8] {
+    fn row(&mut self, y: usize, x: usize, len: usize) -> &mut [S] {
         let start = self.at + y * self.stride + x;
         &mut self.plane[start..start + len]
     }
 
     fn fill(&mut self, x: usize, y: usize, size: usize, value: i32) {
         for row in y..y + size {
-            self.row(row, x, size).fill(value as u8);
+            self.row(row, x, size).fill(S::truncate(value));
         }
     }
 
@@ -83,7 +86,7 @@ impl Target<'_> {
     /// Extends the column on the left into every column.
     fn horizontal(&mut self, size: usize) {
         for y in 0..size {
-            let value = self.left(y) as u8;
+            let value = S::truncate(self.left(y));
             self.row(y, 0, size).fill(value);
         }
     }
@@ -106,10 +109,11 @@ impl Target<'_> {
         let (b, c) = (slope(h), slope(v));
         let a = 16 * (self.left(size - 1) + self.top(size - 1));
         let centre = half as i32 - 1;
+        let depth = self.depth;
         for y in 0..size {
             let start = a + c * (y as i32 - centre) - b * centre + 16;
             for (x, sample) in self.row(y, 0, size).iter_mut().enumerate() {
-                *sample = ((start + b * x as i32) >> 5).clamp(0, 255) as u8;
+                *sample = S::clip((start + b * x as i32) >> 5, depth);
             }
         }
     }
@@ -127,8 +131,8 @@ fn is_allowed(mode: u8, available: Available) -> bool {
 
 /// Intra_4x4 prediction (clause 8.3.1.2). `top_right` tells whether the four
 /// samples above and to the right can be used.
-pub(crate) fn predict_4x4(
-    target: &mut Target,
+pub(crate) fn predict_4x4<S: Sample>(
+    target: &mut Target<S>,
     mode: u8,
     available: Available,
     top_right: bool,
@@ -161,8 +165,8 @@ pub(crate) fn predict_4x4(
 
 /// Intra_8x8 prediction (clause 8.3.2.2). `top_right` tells whether the eight
 /// samples above and to the right can be used.
-pub(crate) fn predict_8x8(
-    target: &mut Target,
+pub(crate) fn predict_8x8<S: Sample>(
+    target: &mut Target<S>,
     mode: u8,
     available: Available,
     top_right: bool,
@@ -191,13 +195,13 @@ pub(crate) fn predict_8x8(
         0 => {
             for y in 0..8 {
                 for (sample, &e) in target.row(y, 0, 8).iter_mut().zip(&edge[9..]) {
-                    *sample = e as u8;
+                    *sample = S::truncate(e);
                 }
             }
         }
         1 => {
             for y in 0..8 {
-                target.row(y, 0, 8).fill(edge[7 - y] as u8);
+                target.row(y, 0, 8).fill(S::truncate(edge[7 - y]));
             }
         }
         2 => {
@@ -207,7 +211,7 @@ pub(crate) fn predict_8x8(
                 (true, true) => (left + top + 8) >> 4,
                 // The other one is zero.
                 (true, false) | (false, true) => (left + top + 4) >> 3,
-                (false, false) => 128,
+                (false, false) => grey(target.depth).into(),
             };
             target.fill(0, 0, 8, value);
         }
@@ -218,7 +222,7 @@ pub(crate) fn predict_8x8(
 
 /// The modes from 3 on, for blocks of `n` by `n` samples. `e` is an edge as
 /// [`Target::edge`] makes it.
-fn directional(target: &mut Target, n: usize, mode: u8, e: &[i32; EDGE]) {
+fn directional<S: Sample>(target: &mut Target<S>, n: usize, mode: u8, e: &[i32; EDGE]) {
     let avg2 = |i: usize| (e[i] + e[i + 1] + 1) >> 1;
     // Centred on `i`; the samples past either end repeat the last one.
     let avg3 = |i: usize| (e[i.saturating_sub(1)] + 2 * e[i] + e[(i + 1).min(3 * n)] + 2) >> 2;
@@ -254,14 +258,21 @@ fn directional(target: &mut Target, n: usize, mode: u8, e: &[i32; EDGE]) {
                     z => avg3(n - 2 - z / 2),
                 },
             };
-            target.row(y, x, 1)[0] = value as u8;
+            target.row(y, x, 1)[0] = S::truncate(value);
         }
     }
 }
 
 /// The DC value for the block of `size` at (`x`, `y`) in the target, from the
 /// target's left column and top row.
-fn dc(target: &Target, x: usize, y: usize, size: usize, left: bool, top: bool) -> i32 {
+fn dc<S: Sample>(
+    target: &Target<S>,
+    x: usize,
+    y: usize,
+    size: usize,
+    left: bool,
+    top: bool,
+) -> i32 {
     let mut sum = 0;
     let mut count = 0;
     if left {
@@ -273,14 +284,18 @@ fn dc(target: &Target, x: usize, y: usize, size: usize, left: bool, top: bool) -
         count += size as i32;
     }
     if count == 0 {
-        128
+        grey(target.depth).into()
     } else {
         (sum + count / 2) / count
     }
 }
 
 /// Intra_16x16 prediction (clause 8.3.3).
-pub(crate) fn predict_16x16(target: &mut Target, mode: u8, available: Available) -> Result<()> {
+pub(crate) fn predict_16x16<S: Sample>(
+    target: &mut Target<S>,
+    mode: u8,
+    available: Available,
+) -> Result<()> {
     match mode {
         0 if available.top => target.vertical(16),
         1 if available.left => target.horizontal(16),
@@ -297,7 +312,11 @@ pub(crate) fn predict_16x16(target: &mut Target, mode: u8, available: Available)
 }
 
 /// Chroma prediction for 4:2:0 (clause 8.3.4).
-pub(crate) fn predict_chroma(target: &mut Target, mode: u8, available: Available) -> Result<()> {
+pub(crate) fn predict_chroma<S: Sample>(
+    target: &mut Target<S>,
+    mode: u8,
+    available: Available,
+) -> Result<()> {
     match mode {
         0 => {
             for (x, y) in [(0, 0), (4, 0), (0, 4), (4, 4)] {
@@ -334,7 +353,7 @@ mod tests {
 
     #[test]
     fn a_flat_surrounding_predicts_a_flat_block() {
-        let check = |size: usize, modes: u8, predict: &dyn Fn(&mut Target, u8)| {
+        let check = |size: usize, modes: u8, predict: &dyn Fn(&mut Target<u8>, u8)| {
             for mode in 0..modes {
                 let stride = 2 * size + 1;
                 let mut plane = vec![77; stride * (size + 1)];
@@ -345,6 +364,7 @@ mod tests {
                     plane: &mut plane,
                     at: stride + 1,
                     stride,
+                    depth: 8,
                 };
                 predict(&mut target, mode);
                 assert!(plane.iter().all(|&s| s == 77), "size {size} mode {mode}");
@@ -363,11 +383,12 @@ mod tests {
             top: false,
             top_left: false,
         };
-        let mut plane = [0; 256];
+        let mut plane = [0u16; 256];
         let mut target = Target {
             plane: &mut plane,
             at: 0,
             stride: 16,
+            depth: 10,
         };
         for mode in 0..9 {
             let result = predict_4x4(&mut target, mode, none, false);
@@ -379,6 +400,6 @@ mod tests {
             assert_eq!(predict_16x16(&mut target, mode, none).is_ok(), mode == 2);
             assert_eq!(predict_chroma(&mut target, mode, none).is_ok(), mode == 0);
         }
-        assert!(plane[..4].iter().all(|&s| s == 128));
+        assert!(plane[..4].iter().all(|&s| s == 512));
     }
 }

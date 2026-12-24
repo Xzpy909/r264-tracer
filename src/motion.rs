@@ -496,6 +496,7 @@ impl SliceDecoder<'_> {
         let stride = self.picture.stride(0);
         inter::predict(
             &mut self.picture.planes,
+            self.picture.bit_depths,
             stride,
             area,
             sources,

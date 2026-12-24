@@ -1,6 +1,7 @@
 //! The deblocking filter (clause 8.7) for progressive pictures.
 
 use crate::picture::{Macroblock, Picture};
+use crate::sample::{Sample, with_planes};
 use crate::transform::chroma_qp;
 
 /// Table 8-16, alpha, from indexA 16. Below that the filter is off.
@@ -109,9 +110,10 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
         let is_chroma = plane != 0;
         let size = if is_chroma { 8 } else { 16 };
         let (origin, stride) = picture.origin(address, plane);
-        let plane_qp = |qp: u8| match plane {
+        let depth = picture.bit_depths.of_plane(plane);
+        let plane_qp = |qp: i8| match plane {
             0 => qp,
-            _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1]),
+            _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1], depth),
         };
         // Vertical edges from left to right, then horizontal ones downwards.
         for direction in 0..2 {
@@ -124,7 +126,7 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                 }
                 let other_qp = if edge > 0 { qp } else { outer_qp[direction] };
                 let average = (plane_qp(qp) + plane_qp(other_qp) + 1) >> 1;
-                let Some(thresholds) = Thresholds::new(average, info.filter_offsets) else {
+                let Some(thresholds) = Thresholds::new(average, info.filter_offsets, depth) else {
                     continue;
                 };
                 let step = if direction == 0 { 1 } else { stride };
@@ -133,12 +135,13 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                     stride,
                     is_vertical: direction == 0,
                 };
-                let samples = &mut picture.planes[plane];
-                if is_chroma {
-                    edge.filter::<8, 4>(samples, &thresholds, strengths);
-                } else {
-                    edge.filter::<16, 8>(samples, &thresholds, strengths);
-                }
+                with_planes!(&mut picture.planes, planes => {
+                    if is_chroma {
+                        edge.filter::<_, 8, 4>(&mut planes[plane], &thresholds, strengths);
+                    } else {
+                        edge.filter::<_, 16, 8>(&mut planes[plane], &thresholds, strengths);
+                    }
+                });
             }
         }
     }
@@ -212,19 +215,24 @@ fn motion_differs(p: &Macroblock, p_block: usize, q: &Macroblock, q_block: usize
 struct Thresholds {
     alpha: i16,
     beta: i16,
-    tc0: [u8; 3],
+    tc0: [i16; 3],
+    /// Bits per sample.
+    depth: u8,
 }
 
 impl Thresholds {
     /// `None` when they are zero, which turns the filter off.
-    fn new(qp: u8, offsets: [i8; 2]) -> Option<Thresholds> {
+    fn new(qp: i8, offsets: [i8; 2], depth: u8) -> Option<Thresholds> {
         let [index_a, index_b] =
             offsets.map(|offset| (i32::from(qp) + i32::from(offset)).clamp(0, 51) as usize);
         let index_a = index_a.checked_sub(16)?;
+        // The tables are for 8 bits.
+        let scale = |threshold: u8| i16::from(threshold) << (depth - 8);
         Some(Thresholds {
-            alpha: ALPHA[index_a].into(),
-            beta: BETA[index_b.checked_sub(16)?].into(),
-            tc0: TC0[index_a],
+            alpha: scale(ALPHA[index_a]),
+            beta: scale(BETA[index_b.checked_sub(16)?]),
+            tc0: TC0[index_a].map(scale),
+            depth,
         })
     }
 }
@@ -242,14 +250,20 @@ impl Edge {
     /// Filters `N` lines of samples across the edge. Of each line, `DEPTH`
     /// samples matter: 8 for luma and 4 for chroma, half of them on each side.
     /// `strengths` is the bS of each quarter of the edge.
-    fn filter<const N: usize, const DEPTH: usize>(
+    fn filter<S: Sample, const N: usize, const DEPTH: usize>(
         &self,
-        plane: &mut [u8],
+        plane: &mut [S],
         thresholds: &Thresholds,
         strengths: [u8; 4],
     ) {
-        let &Thresholds { alpha, beta, tc0 } = thresholds;
-        let mut lines = self.load::<N, DEPTH>(plane);
+        let &Thresholds {
+            alpha,
+            beta,
+            tc0,
+            depth,
+        } = thresholds;
+        let max = (1 << S::depth(depth)) - 1;
+        let mut lines = self.load::<S, N, DEPTH>(plane);
         let edge = DEPTH / 2;
         let [p1, p0, q0, q1] = [edge - 2, edge - 1, edge, edge + 1].map(|n| lines[n]);
         // Which lines to filter: all bits are set for those.
@@ -275,10 +289,10 @@ impl Edge {
             let mut limits = [0; N];
             for (limits, strength) in limits.chunks_exact_mut(N / 4).zip(strengths) {
                 if strength > 0 {
-                    limits.fill(tc0[usize::from(strength) - 1].into());
+                    limits.fill(tc0[usize::from(strength) - 1]);
                 }
             }
-            weak(&lines, beta, &limits)
+            weak(&lines, beta, &limits, max)
         };
         for (line, new) in lines.iter_mut().zip(&filtered) {
             for i in 0..N {
@@ -291,21 +305,21 @@ impl Edge {
     /// The samples of `N` lines, with those of the same distance from the edge
     /// next to each other.
     #[inline(always)]
-    fn load<const N: usize, const DEPTH: usize>(&self, plane: &[u8]) -> Lines<N, DEPTH> {
+    fn load<S: Sample, const N: usize, const DEPTH: usize>(&self, plane: &[S]) -> Lines<N, DEPTH> {
         let mut lines = [[0; N]; DEPTH];
         if self.is_vertical {
             let rows = plane[self.start - DEPTH / 2..].chunks(self.stride);
             for (i, row) in rows.take(N).enumerate() {
-                let row: &[u8; DEPTH] = row.first_chunk().expect("samples on both sides");
+                let row: &[S; DEPTH] = row.first_chunk().expect("samples on both sides");
                 for n in 0..DEPTH {
-                    lines[n][i] = row[n].into();
+                    lines[n][i] = row[n].to_i16();
                 }
             }
         } else {
             let rows = plane[self.start - DEPTH / 2 * self.stride..].chunks(self.stride);
             for (line, row) in lines.iter_mut().zip(rows) {
-                let row: &[u8; N] = row.first_chunk().expect("a whole edge");
-                *line = row.map(i16::from);
+                let row: &[S; N] = row.first_chunk().expect("a whole edge");
+                *line = row.map(S::to_i16);
             }
         }
         lines
@@ -313,20 +327,24 @@ impl Edge {
 
     /// Writes back all but the outermost samples, which never change.
     #[inline(always)]
-    fn store<const N: usize, const DEPTH: usize>(&self, plane: &mut [u8], lines: &Lines<N, DEPTH>) {
+    fn store<S: Sample, const N: usize, const DEPTH: usize>(
+        &self,
+        plane: &mut [S],
+        lines: &Lines<N, DEPTH>,
+    ) {
         if self.is_vertical {
             let rows = plane[self.start - DEPTH / 2..].chunks_mut(self.stride);
             for (i, row) in rows.take(N).enumerate() {
-                let row: &mut [u8; DEPTH] = row.first_chunk_mut().expect("samples on both sides");
+                let row: &mut [S; DEPTH] = row.first_chunk_mut().expect("samples on both sides");
                 for n in 1..DEPTH - 1 {
-                    row[n] = lines[n][i] as u8;
+                    row[n] = S::from_i16(lines[n][i]);
                 }
             }
         } else {
             let rows = plane[self.start - DEPTH / 2 * self.stride..].chunks_mut(self.stride);
             for (line, row) in lines.iter().zip(rows).skip(1).take(DEPTH - 2) {
-                let row: &mut [u8; N] = row.first_chunk_mut().expect("a whole edge");
-                *row = line.map(|sample| sample as u8);
+                let row: &mut [S; N] = row.first_chunk_mut().expect("a whole edge");
+                *row = line.map(S::from_i16);
             }
         }
     }
@@ -337,12 +355,14 @@ impl Edge {
 /// branches, so that the compiler can use vector instructions.
 type Lines<const N: usize, const DEPTH: usize> = [[i16; N]; DEPTH];
 
-/// The filter for bS below 4 (clause 8.7.2.3), with tC0 for each line.
+/// The filter for bS below 4 (clause 8.7.2.3), with tC0 for each line
+/// and the largest sample value.
 #[inline(always)]
 fn weak<const N: usize, const DEPTH: usize>(
     lines: &Lines<N, DEPTH>,
     beta: i16,
     tc0: &[i16; N],
+    max: i16,
 ) -> Lines<N, DEPTH> {
     let edge = DEPTH / 2;
     let [p1, p0, q0, q1] = [edge - 2, edge - 1, edge, edge + 1].map(|n| lines[n]);
@@ -377,8 +397,8 @@ fn weak<const N: usize, const DEPTH: usize>(
     for i in 0..N {
         let delta = (4 * (q0[i] - p0[i]) + p1[i] - q1[i] + 4) >> 3;
         let delta = delta.max(-tc[i]).min(tc[i]);
-        out[edge - 1][i] = (p0[i] + delta).clamp(0, 255);
-        out[edge][i] = (q0[i] - delta).clamp(0, 255);
+        out[edge - 1][i] = (p0[i] + delta).clamp(0, max);
+        out[edge][i] = (q0[i] - delta).clamp(0, max);
     }
     out
 }

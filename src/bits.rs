@@ -139,17 +139,6 @@ impl<'a> BitReader<'a> {
         }
         Ok(())
     }
-
-    /// Takes `n` whole bytes. The reader must be byte aligned.
-    pub(crate) fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        debug_assert!(self.pos % 8 == 0);
-        if self.pos + n * 8 > self.end {
-            return Err(Error::UnexpectedEnd);
-        }
-        let start = self.pos / 8;
-        self.pos += n * 8;
-        Ok(&self.data[start..start + n])
-    }
 }
 
 #[cfg(test)]
