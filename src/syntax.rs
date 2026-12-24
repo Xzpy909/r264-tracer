@@ -7,6 +7,7 @@ use crate::cavlc::{self, Context};
 use crate::error::{Error, Result};
 use crate::macroblock::{Neighbours, SliceDecoder};
 use crate::picture::{Kind, Macroblock};
+use crate::sample::qp_offset;
 use crate::slice::SliceType;
 
 /// `coded_block_pattern` of Intra_4x4 macroblocks for each `codeNum`
@@ -380,6 +381,7 @@ impl<'a> SliceDecoder<'a> {
     /// `mb_qp_delta`.
     pub(crate) fn qp_delta(&mut self) -> Result<i32> {
         let increment = usize::from(self.previous_qp_changed);
+        let half_offset = i32::from(qp_offset(self.picture.bit_depths.luma)) / 2;
         let delta = match &mut self.entropy {
             Entropy::Cavlc(reader) => reader.se()?,
             Entropy::Cabac(cabac) => {
@@ -387,7 +389,7 @@ impl<'a> SliceDecoder<'a> {
                 let mut context = 60 + increment;
                 while cabac.decision(context) {
                     code += 1;
-                    if code > 52 {
+                    if code > 52 + 2 * half_offset {
                         return Err(Error::Invalid("mb_qp_delta"));
                     }
                     context = if code == 1 { 62 } else { 63 };
@@ -399,21 +401,47 @@ impl<'a> SliceDecoder<'a> {
                 }
             }
         };
-        if !(-26..=25).contains(&delta) {
+        if !(-26 - half_offset..=25 + half_offset).contains(&delta) {
             return Err(Error::Invalid("mb_qp_delta"));
         }
         Ok(delta)
     }
 
-    /// The samples of an I_PCM macroblock.
-    pub(crate) fn pcm_samples(&mut self, out: &mut [u8]) -> Result<()> {
+    /// The samples of an I_PCM macroblock. Without chroma, only those of luma
+    /// are read.
+    pub(crate) fn pcm_samples(&mut self, out: &mut [u16; 384]) -> Result<()> {
+        let depths = self.picture.bit_depths;
+        let (luma, chroma) = out.split_at_mut(256);
+        let has_chroma = self.context.has_chroma;
+        let parts = [
+            (luma, depths.luma),
+            (if has_chroma { chroma } else { &mut [] }, depths.chroma),
+        ];
+        #[cfg(test)]
+        if let Entropy::Cabac(Cabac {
+            script: Some(script),
+            ..
+        }) = &mut self.entropy
+        {
+            for (samples, depth) in parts {
+                script.pcm_samples(samples, depth);
+            }
+            return Ok(());
+        }
+        let read = |reader: &mut BitReader| {
+            for (samples, depth) in parts {
+                for sample in samples {
+                    *sample = reader.bits(depth.into())? as u16;
+                }
+            }
+            Ok(())
+        };
         match &mut self.entropy {
             Entropy::Cavlc(reader) => {
                 reader.align_zero()?;
-                out.copy_from_slice(reader.bytes(out.len())?);
-                Ok(())
+                read(reader)
             }
-            Entropy::Cabac(cabac) => cabac.pcm_samples(out),
+            Entropy::Cabac(cabac) => cabac.pcm_samples(read),
         }
     }
 

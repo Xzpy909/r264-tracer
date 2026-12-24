@@ -1,5 +1,6 @@
 //! Scaling and inverse transforms (clause 8.5).
 
+use crate::sample::{Sample, qp_offset};
 use crate::scaling::{Scale4x4, Scale8x8};
 
 /// The zig-zag scan for 4x4 blocks: raster position of each coefficient
@@ -16,34 +17,31 @@ pub(crate) const ZIGZAG_8X8: [usize; 64] = [
 ];
 
 /// `QPC` for a luma `QPY` and a chroma offset (Table 8-15).
-pub(crate) fn chroma_qp(qp_y: u8, offset: i8) -> u8 {
-    const ABOVE_29: [u8; 22] = [
+pub(crate) fn chroma_qp(qp_y: i8, offset: i8, depth: u8) -> i8 {
+    const ABOVE_29: [i8; 22] = [
         29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38, 39, 39, 39, 39,
     ];
-    let qp = (i32::from(qp_y) + i32::from(offset)).clamp(0, 51) as u8;
-    match qp.checked_sub(30) {
-        Some(i) => ABOVE_29[usize::from(i)],
-        None => qp,
+    let qp = (qp_y + offset).clamp(-qp_offset(depth), 51);
+    match usize::try_from(qp - 30) {
+        Ok(i) => ABOVE_29[i],
+        Err(_) => qp,
     }
 }
 
-/// Keeps a value to 16 bits. This changes nothing in conforming streams and
-/// keeps damaged ones from overflowing later on.
-fn to_16_bits(value: i32) -> i32 {
-    let clamped = value.clamp(i16::MIN.into(), i16::MAX.into());
+/// Keeps a value to the 18 bits that 10-bit video needs. This changes nothing
+/// in conforming streams and keeps damaged ones from overflowing later on.
+fn limit(value: i32) -> i32 {
     #[cfg(test)]
-    if clamped != value {
-        LARGE_RESIDUAL.set(true);
-    }
-    clamped
+    note_magnitude(value);
+    value.clamp(-1 << 17, (1 << 17) - 1)
 }
 
 /// Multiplies a level with a factor, which is in units of 2^-`fraction_bits`,
 /// and with 2^`shift`.
 fn scale_level(level: i32, scale: i32, shift: u8, fraction_bits: u8) -> i32 {
-    let value = to_16_bits(level) * scale;
-    to_16_bits(if shift >= fraction_bits {
-        to_16_bits(value) << (shift - fraction_bits)
+    let value = limit(level) * scale;
+    limit(if shift >= fraction_bits {
+        limit(value) << (shift - fraction_bits)
     } else {
         let shift = fraction_bits - shift;
         (value + (1 << (shift - 1))) >> shift
@@ -106,23 +104,27 @@ pub(crate) fn chroma_dc(levels: &[i32; 4], scale: &Scale4x4, qp: u8) -> [i32; 4]
     let [a, b, c, d] = *levels;
     let scale = scale[usize::from(qp % 6)][0];
     [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d].map(|f| {
-        let value = i64::from(to_16_bits(f) * scale) << (qp / 6) >> 5;
-        to_16_bits(value.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
+        let value = i64::from(limit(f) * scale) << (qp / 6) >> 5;
+        limit(value.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
     })
 }
 
 /// Inverse 4x4 transform (clause 8.5.12.2), added to the prediction that is
 /// already in `plane` at `at`.
-pub(crate) fn add_residual_4x4(block: &mut [i32; 16], plane: &mut [u8], at: usize, stride: usize) {
+pub(crate) fn add_residual_4x4<S: Sample>(
+    block: &mut [i32; 16],
+    plane: &mut [S],
+    at: usize,
+    stride: usize,
+    depth: u8,
+) {
     #[cfg(test)]
-    if block.iter().map(|c| c.abs()).sum::<i32>() > i32::from(i16::MAX) - 32 {
-        LARGE_RESIDUAL.set(true);
-    }
+    note_magnitude(block.iter().map(|c| c.abs()).sum::<i32>() + 32);
     if block[1..] == [0; 15] {
         // Common, and the transform would spread it evenly.
         let [dc, ..] = *block;
         block.fill(dc);
-        return add(block, 4, plane, at, stride);
+        return add(block, 4, plane, at, stride, depth);
     }
     let mut transform = |at: usize, step: usize| {
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| block[at + i * step]);
@@ -137,15 +139,19 @@ pub(crate) fn add_residual_4x4(block: &mut [i32; 16], plane: &mut [u8], at: usiz
     };
     (0..4).for_each(|row| transform(row * 4, 1));
     (0..4).for_each(|column| transform(column, 4));
-    add(block, 4, plane, at, stride);
+    add(block, 4, plane, at, stride, depth);
 }
 
 /// Inverse 8x8 transform (clause 8.5.13.2), added to the prediction.
-pub(crate) fn add_residual_8x8(block: &mut [i32; 64], plane: &mut [u8], at: usize, stride: usize) {
+pub(crate) fn add_residual_8x8<S: Sample>(
+    block: &mut [i32; 64],
+    plane: &mut [S],
+    at: usize,
+    stride: usize,
+    depth: u8,
+) {
     #[cfg(test)]
-    if block.iter().map(|c| c.abs()).sum::<i32>() * 3 > i32::from(i16::MAX) - 32 {
-        LARGE_RESIDUAL.set(true);
-    }
+    note_magnitude(block.iter().map(|c| c.abs()).sum::<i32>() * 3 + 32);
     let mut transform = |at: usize, step: usize| {
         let d: [i32; 8] = std::array::from_fn(|i| block[at + i * step]);
         let e = [
@@ -172,24 +178,38 @@ pub(crate) fn add_residual_8x8(block: &mut [i32; 64], plane: &mut [u8], at: usiz
     };
     (0..8).for_each(|row| transform(row * 8, 1));
     (0..8).for_each(|column| transform(column, 8));
-    add(block, 8, plane, at, stride);
+    add(block, 8, plane, at, stride, depth);
 }
 
 /// Adds a transformed block of the given width to the prediction.
-fn add(block: &[i32], width: usize, plane: &mut [u8], at: usize, stride: usize) {
+fn add<S: Sample>(
+    block: &[i32],
+    width: usize,
+    plane: &mut [S],
+    at: usize,
+    stride: usize,
+    depth: u8,
+) {
     for (row, residual) in block.chunks_exact(width).enumerate() {
         let start = at + row * stride;
         for (sample, &r) in plane[start..start + width].iter_mut().zip(residual) {
-            *sample = (i32::from(*sample) + ((r + 32) >> 6)).clamp(0, 255) as u8;
+            let value: i32 = (*sample).into();
+            *sample = S::clip(value + ((r + 32) >> 6), depth);
         }
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Set when levels or a residual may not fit in 16 bits on the way, which
-    /// conforming streams rule out and other decoders do not handle alike.
-    pub(crate) static LARGE_RESIDUAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The largest magnitude that levels or a residual may reach on the way.
+    /// Conforming streams keep to 8 bits more than samples have. Beyond that,
+    /// other decoders do not all do the same.
+    pub(crate) static LARGEST_MAGNITUDE: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_magnitude(value: i32) {
+    LARGEST_MAGNITUDE.set(LARGEST_MAGNITUDE.get().max(value.abs()));
 }
 
 #[cfg(test)]
@@ -201,20 +221,20 @@ mod tests {
         let mut plane = [100u8; 16];
         let mut block = [0; 16];
         block[0] = 64 * 5;
-        add_residual_4x4(&mut block, &mut plane, 0, 4);
+        add_residual_4x4(&mut block, &mut plane, 0, 4, 8);
         assert_eq!(plane, [105; 16]);
     }
 
     #[test]
     fn extreme_levels_do_not_overflow() {
-        for level in [i32::from(i16::MIN) * 3, i32::from(i16::MAX) * 3] {
-            for qp in 0..=51 {
+        for level in [-1 << 18, 1 << 18] {
+            for qp in 0..=63 {
                 let mut block = [0; 16];
                 scale_4x4(&[level; 16], 0, &[[255 * 29; 16]; 6], qp, &mut block);
-                add_residual_4x4(&mut block, &mut [0; 16], 0, 4);
+                add_residual_4x4(&mut block, &mut [0u16; 16], 0, 4, 10);
                 let mut block = [0; 64];
                 scale_8x8(&[level; 64], &[[255 * 58; 64]; 6], qp, &mut block);
-                add_residual_8x8(&mut block, &mut [0; 64], 0, 8);
+                add_residual_8x8(&mut block, &mut [0u16; 64], 0, 8, 10);
                 luma_dc(&[level; 16], &[[255 * 29; 16]; 6], qp);
                 chroma_dc(&[level; 4], &[[255 * 29; 16]; 6], qp);
             }
@@ -223,10 +243,12 @@ mod tests {
 
     #[test]
     fn chroma_qp_table() {
-        assert_eq!(chroma_qp(29, 0), 29);
-        assert_eq!(chroma_qp(30, 0), 29);
-        assert_eq!(chroma_qp(51, 0), 39);
-        assert_eq!(chroma_qp(51, 12), 39);
-        assert_eq!(chroma_qp(3, -12), 0);
+        assert_eq!(chroma_qp(29, 0, 8), 29);
+        assert_eq!(chroma_qp(30, 0, 8), 29);
+        assert_eq!(chroma_qp(51, 0, 8), 39);
+        assert_eq!(chroma_qp(51, 12, 8), 39);
+        assert_eq!(chroma_qp(3, -12, 8), 0);
+        assert_eq!(chroma_qp(-12, 5, 10), -7);
+        assert_eq!(chroma_qp(-12, -5, 10), -12);
     }
 }

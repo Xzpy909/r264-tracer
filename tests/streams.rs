@@ -14,7 +14,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 15] = [
+const STREAMS: [(&str, &[u8], &str); 17] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -33,6 +33,9 @@ const STREAMS: [(&str, &[u8], &str); 15] = [
     stream!("high"),
     stream!("high-cavlc"),
     stream!("random-high"),
+    // 10 bits per sample.
+    stream!("high10"),
+    stream!("random-high10"),
     // No chroma.
     stream!("random-grey"),
 ];
@@ -59,6 +62,10 @@ fn decode_damaged<'a>(units: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Frame>,
     )
 }
 
+fn luma(frame: &Frame) -> impl Iterator<Item = &[u8]> {
+    frame.rows(0).expect("8 bits")
+}
+
 fn is_slice(unit: &[u8]) -> bool {
     matches!(unit[0] & 0x1f, 1 | 5)
 }
@@ -69,11 +76,31 @@ fn frames_match_the_reference() {
         let frames = common::decode(stream);
         let actual: Vec<_> = frames
             .iter()
-            .map(|f| format!("{:08x}", crc32(&f.to_i420())))
+            .map(|f| format!("{:08x}", crc32(&common::raw(f))))
             .collect();
         let expected: Vec<_> = checksums.lines().collect();
         assert_eq!(actual, expected, "{name}");
     }
+}
+
+#[test]
+fn frames_with_more_bits() {
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "high10").unwrap();
+    let frame = &common::decode(stream)[0];
+    assert_eq!([0, 1, 2].map(|plane| frame.bit_depth(plane)), [10; 3]);
+    assert!(frame.rows(0).is_none());
+    let samples = frame.to_i420_16();
+    let rows = (0..3).flat_map(|plane| frame.rows_16(plane).unwrap().flatten());
+    assert!(rows.eq(&samples));
+    let rounded = samples.iter().map(|&s| ((s + 2) / 4).min(255) as u8);
+    assert!(rounded.eq(frame.to_i420()));
+
+    let (_, stream, _) = STREAMS[0];
+    let frame = &common::decode(stream)[0];
+    assert_eq!(frame.bit_depth(0), 8);
+    assert!(frame.rows_16(0).is_none());
+    let bytes = frame.to_i420().into_iter().map(u16::from);
+    assert!(bytes.eq(frame.to_i420_16()));
 }
 
 /// Decodes as an application does, which takes frames as they come.
@@ -158,13 +185,13 @@ fn a_lost_slice_leaves_the_rest_intact() {
     assert_eq!(frames.len(), intact.len());
     assert!(frames[0].missing_macroblocks() > 0);
     // The rows of the first slice are far enough from the missing one.
-    assert!(frames[0].rows(0).take(8).eq(intact[0].rows(0).take(8)));
+    assert!(luma(&frames[0]).take(8).eq(luma(&intact[0]).take(8)));
     assert!(frames[1..] == intact[1..]);
 }
 
 /// Mean difference between the luma samples of two frames.
 fn difference(a: &Frame, b: &Frame) -> f64 {
-    let pairs = a.rows(0).flatten().zip(b.rows(0).flatten());
+    let pairs = luma(a).flatten().zip(luma(b).flatten());
     let sum: u64 = pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
     sum as f64 / (a.width() * a.height()) as f64
 }

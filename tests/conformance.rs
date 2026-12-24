@@ -1,12 +1,15 @@
 //! Checks the official conformance streams (ITU-T H.264.1). They are not part
 //! of this repository. To run the test, unpack each archive of
 //! <https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/> (`AVCv1` for
-//! the main set and `FRExt` for the High profiles) into a directory of its own,
+//! the main set, `FRExt` for the High profiles and `Professional_profiles` for
+//! more of them) into a directory of its own,
 //! all in one place:
 //!
 //! ```sh
 //! R264_CONFORMANCE=path/to/them cargo test --release --test conformance -- --ignored --nocapture
 //! ```
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,6 +18,8 @@ use r264_tracer::{Decoder, Error, nal};
 
 enum Outcome {
     Match(usize),
+    /// The archive has no frames to compare with.
+    NoReference(usize),
     Unsupported(&'static str),
     Failure(String),
 }
@@ -51,13 +56,13 @@ fn check(dir: &Path) -> Outcome {
         return Outcome::Failure(format!("streams: {streams:?}"));
     };
     let stream = std::fs::read(stream).unwrap();
-    let mut outcome = compare(&stream, &[], 0);
+    let mut outcome = compare(&stream, None, 0);
     for reference in &references {
         let reference = std::fs::read(reference).unwrap();
-        outcome = compare(&stream, &reference, 0);
+        outcome = compare(&stream, Some(&reference), 0);
         if matches!(outcome, Outcome::Match(_)) {
             // Threads must make no difference.
-            outcome = compare(&stream, &reference, 3);
+            outcome = compare(&stream, Some(&reference), 3);
         }
         if !matches!(outcome, Outcome::Failure(_)) {
             break;
@@ -66,7 +71,7 @@ fn check(dir: &Path) -> Outcome {
     outcome
 }
 
-fn compare(stream: &[u8], reference: &[u8], threads: usize) -> Outcome {
+fn compare(stream: &[u8], reference: Option<&[u8]>, threads: usize) -> Outcome {
     let mut decoder = Decoder::with_threads(threads);
     let mut error = None;
     let mut at = 0;
@@ -74,9 +79,9 @@ fn compare(stream: &[u8], reference: &[u8], threads: usize) -> Outcome {
     let mut difference = None;
     let mut compare = |decoder: &mut Decoder| {
         while let Some(frame) = decoder.next_frame() {
-            let ours = frame.to_i420();
-            let expected = reference.get(at..at + ours.len());
-            if expected != Some(&ours) {
+            let ours = common::raw(&frame);
+            let expected = reference.map(|r| r.get(at..at + ours.len()));
+            if expected.is_some_and(|e| e != Some(&ours)) {
                 difference.get_or_insert(frames);
             }
             at += ours.len();
@@ -98,6 +103,9 @@ fn compare(stream: &[u8], reference: &[u8], threads: usize) -> Outcome {
     if let Some(error) = error {
         return Outcome::Failure(error.to_string());
     }
+    let Some(reference) = reference else {
+        return Outcome::NoReference(frames);
+    };
     if let Some(frame) = difference {
         return Outcome::Failure(format!("frame {frame} of {frames} differs"));
     }
@@ -135,12 +143,16 @@ fn conformance_streams() {
 
     let mut outcomes = outcomes.into_inner().unwrap();
     outcomes.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut counts = [0; 3];
+    let mut counts = [0; 4];
     for (name, outcome) in &outcomes {
         match outcome {
             Outcome::Match(frames) => {
                 println!("{name}: {frames} frames match");
                 counts[0] += 1;
+            }
+            Outcome::NoReference(frames) => {
+                println!("{name}: {frames} frames without errors, nothing to compare with");
+                counts[3] += 1;
             }
             Outcome::Unsupported(what) => {
                 println!("{name}: not supported: {what}");
@@ -152,7 +164,9 @@ fn conformance_streams() {
             }
         }
     }
-    let [matching, unsupported, failed] = counts;
-    println!("{matching} match, {unsupported} not supported, {failed} failed");
+    let [matching, unsupported, failed, unknown] = counts;
+    println!(
+        "{matching} match, {unknown} have no reference, {unsupported} not supported, {failed} failed"
+    );
     assert!(matching > 0 && failed == 0);
 }

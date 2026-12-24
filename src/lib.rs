@@ -5,7 +5,7 @@
 //!
 //! # Status
 //!
-//! Decodes progressive 8-bit video of the Baseline, Main and High profiles.
+//! Decodes progressive video of the Baseline, Main, High and High 10 profiles.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!
@@ -51,6 +51,7 @@ mod picture;
 pub mod pps;
 #[cfg(test)]
 mod random_syntax;
+mod sample;
 mod scaling;
 mod shared;
 pub mod slice;

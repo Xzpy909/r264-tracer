@@ -7,7 +7,8 @@ use crate::deblock;
 use crate::dpb::{OrderCount, Reference};
 use crate::inter::MotionVector;
 use crate::pps::Pps;
-use crate::shared::{Outcome, Planes, Publisher, SharedPicture};
+use crate::sample::{BitDepths, Planes, grey, with_planes};
+use crate::shared::{Outcome, Publisher, SharedPicture};
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
 
@@ -34,7 +35,7 @@ pub(crate) struct Macroblock {
     pub slice: Option<u32>,
     pub kind: Kind,
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
-    pub qp: u8,
+    pub qp: i8,
     /// `TotalCoeff` of each 4x4 block: 16 luma in raster order, 4 Cb, 4 Cr.
     /// With CABAC, the parts of an 8x8 block all have the count of the whole.
     pub total_coeff: [u8; 24],
@@ -102,15 +103,13 @@ pub(crate) struct SliceInfo {
     pub chroma_qp_index_offset: [i8; 2],
 }
 
-/// Sample value of missing macroblocks.
-const GREY: u8 = 128;
-
 pub(crate) struct Picture {
     pub sps: Arc<Sps>,
     /// Header of the first slice, to tell when the next picture starts.
     pub first_header: SliceHeader,
     pub order_count: OrderCount,
     pub width_in_mbs: usize,
+    pub bit_depths: BitDepths,
     pub planes: Planes,
     pub macroblocks: Vec<Macroblock>,
     pub slices: Vec<SliceInfo>,
@@ -138,15 +137,16 @@ impl Picture {
     ) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
         let count = width_in_mbs * sps.frame_height_in_mbs() as usize;
-        let plane = |mb_size: usize| vec![GREY; count * mb_size];
+        let bit_depths = sps.bit_depths();
         let height = sps.frame_height_in_mbs() as usize * 16;
-        let shared = SharedPicture::new(width_in_mbs * 16, height, in_chunks);
+        let shared = SharedPicture::new((width_in_mbs * 16, height), bit_depths, in_chunks);
         Picture {
             sps,
             first_header,
             order_count,
             width_in_mbs,
-            planes: [plane(256), plane(64), plane(64)],
+            bit_depths,
+            planes: Planes::grey(count * 256, bit_depths),
             macroblocks: vec![Macroblock::new(None); count],
             slices: Vec::new(),
             uses_damaged_reference: false,
@@ -200,9 +200,12 @@ impl Picture {
         for plane in 0..3 {
             let size = if plane == 0 { 16 } else { 8 };
             let (at, stride) = self.origin(address, plane);
-            for y in 0..size {
-                self.planes[plane][at + y * stride..][..size].fill(GREY);
-            }
+            let grey = grey(self.bit_depths.of_plane(plane));
+            with_planes!(&mut self.planes, planes => {
+                for y in 0..size {
+                    planes[plane][at + y * stride..][..size].fill(grey as _);
+                }
+            });
         }
     }
 

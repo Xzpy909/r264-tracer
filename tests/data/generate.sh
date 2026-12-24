@@ -6,8 +6,8 @@
 set -eu
 cd "$(dirname "$0")"
 
-encode() { # name, frames, source, qp, x264 options, profile
-    ffmpeg -v error -y -f lavfi -i "$3" -frames:v "$2" -pix_fmt yuv420p \
+encode() { # name, frames, source, qp, x264 options, profile, pixel format
+    ffmpeg -v error -y -f lavfi -i "$3" -frames:v "$2" -pix_fmt "${7:-yuv420p}" \
         -c:v libx264 -profile:v "${6:-baseline}" -qp "$4" -x264-params "$5" \
         -bsf:v filter_units=remove_types=6 -f h264 "$1.h264"
 }
@@ -20,11 +20,15 @@ encode main 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=3:b-adapt=0:b-
 encode main-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=2:b-adapt=0:cabac=0:direct=spatial:ref=2 main
 encode high 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:8x8dct=1:partitions=all:cqm=jvt:direct=spatial high
 encode high-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=1:b-adapt=0:cabac=0:8x8dct=1:partitions=all:direct=temporal high
+encode high10 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:partitions=all:direct=temporal:weightp=2 high10 yuv420p10le
 
 for stream in *.h264; do
     # Without chroma in the stream, FFmpeg leaves some values in its planes.
     filter=null
     [ "$stream" = random-grey.h264 ] && filter=hue=s=0
-    ffmpeg -v error -y -i "$stream" -vf "$filter" -fps_mode passthrough -pix_fmt yuv420p \
+    format=yuv420p
+    case $stream in *high10*) format=yuv420p10le ;; esac
+    # The assembly code rounds large scaling factors differently.
+    ffmpeg -v error -y -cpuflags 0 -i "$stream" -vf "$filter" -fps_mode passthrough -pix_fmt $format \
         -f framehash -hash crc32 - | grep -v '^#' | sed 's/.*, *//' >"${stream%.h264}.crc32"
 done

@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::intra::{self, Available, Target};
 use crate::picture::{Kind, Macroblock, Picture};
 use crate::pps::Pps;
+use crate::sample::{Sample, grey, qp_offset, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::syntax::{Entropy, ResidualBlock};
@@ -27,7 +28,7 @@ pub(crate) fn decode_slice(
     reader: BitReader,
 ) -> Result<()> {
     let slice = picture.add_slice(header, pps);
-    let qp = header.slice_qp as u8;
+    let qp = header.slice_qp;
     let entropy = if pps.entropy_coding_mode_flag {
         Entropy::Cabac(Cabac::new(reader, slice_contexts(header))?)
     } else {
@@ -51,7 +52,7 @@ pub(crate) fn slice_contexts(header: &SliceHeader) -> Contexts {
         SliceType::I | SliceType::Si => 0,
         _ => 1 + usize::from(header.cabac_init_idc),
     };
-    cabac::initial_contexts(table, header.slice_qp as u8)
+    cabac::initial_contexts(table, header.slice_qp)
 }
 
 pub(crate) struct SliceDecoder<'a> {
@@ -60,9 +61,19 @@ pub(crate) struct SliceDecoder<'a> {
     pub context: &'a SliceContext,
     pub entropy: Entropy<'a>,
     /// `QPY` of the previous macroblock.
-    pub qp: u8,
+    pub qp: i8,
     /// Whether the previous macroblock had an `mb_qp_delta` other than 0.
     pub previous_qp_changed: bool,
+}
+
+/// Where the samples of a macroblock are in a plane.
+#[derive(Clone, Copy)]
+struct Place {
+    /// Index of the first one.
+    at: usize,
+    stride: usize,
+    /// Bits per sample.
+    depth: u8,
 }
 
 /// Addresses of the neighbouring macroblocks that belong to the same slice
@@ -103,7 +114,7 @@ impl<'a> SliceDecoder<'a> {
         slice: u32,
         context: &'a SliceContext,
         entropy: Entropy<'a>,
-        qp: u8,
+        qp: i8,
     ) -> Self {
         SliceDecoder {
             picture,
@@ -316,7 +327,10 @@ impl<'a> SliceDecoder<'a> {
         let delta = if has_levels { self.qp_delta()? } else { 0 };
         self.previous_qp_changed = delta != 0;
         if has_levels {
-            self.qp = (i32::from(self.qp) + delta + 52).rem_euclid(52) as u8;
+            // From -QpBdOffset to 51, where it wraps around.
+            let offset = i32::from(qp_offset(self.picture.bit_depths.luma));
+            let from_0 = i32::from(self.qp) + offset + delta;
+            self.qp = (from_0.rem_euclid(52 + offset) - offset) as i8;
             self.residual(neighbours, current, &mut levels, mode)?;
         }
         current.qp = self.qp;
@@ -326,18 +340,21 @@ impl<'a> SliceDecoder<'a> {
     /// Copies the samples of an I_PCM macroblock.
     fn pcm(&mut self, address: usize) -> Result<()> {
         // Without chroma it stays grey.
-        let mut samples = [128; 384];
-        let count = if self.context.has_chroma { 384 } else { 256 };
-        self.pcm_samples(&mut samples[..count])?;
+        let mut samples = [grey(self.picture.bit_depths.chroma); 384];
+        self.pcm_samples(&mut samples)?;
         let (luma, chroma) = samples.split_at(256);
         let (cb, cr) = chroma.split_at(64);
         for (plane, samples) in [luma, cb, cr].into_iter().enumerate() {
             let size = if plane == 0 { 16 } else { 8 };
             let (at, stride) = self.picture.origin(address, plane);
-            for (y, row) in samples.chunks_exact(size).enumerate() {
-                let start = at + y * stride;
-                self.picture.planes[plane][start..start + size].copy_from_slice(row);
-            }
+            with_planes!(&mut self.picture.planes, planes => {
+                for (y, row) in samples.chunks_exact(size).enumerate() {
+                    let to = &mut planes[plane][at + y * stride..][..size];
+                    for (to, &sample) in to.iter_mut().zip(row) {
+                        *to = sample as _;
+                    }
+                }
+            });
         }
         Ok(())
     }
@@ -422,8 +439,6 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
-    /// Predicts the luma samples of intra macroblocks, using `neighbours`, and
-    /// adds the residual.
     fn reconstruct_luma(
         &mut self,
         address: usize,
@@ -432,82 +447,25 @@ impl<'a> SliceDecoder<'a> {
         levels: &Levels,
         mode: LumaMode,
     ) -> Result<()> {
-        let (origin, stride) = self.picture.origin(address, 0);
-        let plane = &mut self.picture.planes[0][..];
-        let kind = usize::from(mode == LumaMode::Inter);
-        if current.transform_8x8 {
-            let scale = &self.context.level_scale.scale_8x8[kind];
-            for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
-                let block = BLOCK_ORDER[i * 4];
-                let at = origin + block / 4 * 4 * stride + block % 4 * 4;
-                if mode == LumaMode::Intra8x8 {
-                    let (available, top_right) = neighbours.of_block(i % 2 * 2, i / 2 * 2, 2);
-                    let mut target = Target { plane, at, stride };
-                    let mode = current.intra_modes[block];
-                    intra::predict_8x8(&mut target, mode, available, top_right)?;
-                }
-                if current.coded_block_pattern >> i & 1 == 1 {
-                    let mut coeffs = [0; 64];
-                    scale_8x8(levels, scale, current.qp, &mut coeffs);
-                    add_residual_8x8(&mut coeffs, plane, at, stride);
-                }
-            }
-            return Ok(());
-        }
-        let scale = &self.context.level_scale.scale_4x4[3 * kind];
-        let mut dc = None;
-        if let LumaMode::Intra16x16(mode) = mode {
-            let mut target = Target {
-                plane,
-                at: origin,
-                stride,
-            };
-            intra::predict_16x16(&mut target, mode, neighbours.available())?;
-            dc = Some(luma_dc(&levels.luma_dc, scale, current.qp));
-        }
-        for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
-            let (x, y) = (block % 4, block / 4);
-            let at = origin + y * 4 * stride + x * 4;
-            let mut coeffs = [0; 16];
-            let has_residual = match dc {
-                Some(dc) => {
-                    if current.total_coeff[block] > 0 {
-                        scale_4x4(&levels[..15], 1, scale, current.qp, &mut coeffs);
-                    }
-                    coeffs[0] = dc[block];
-                    dc[block] != 0 || current.total_coeff[block] > 0
-                }
-                None if mode == LumaMode::Inter => {
-                    if current.total_coeff[block] > 0 {
-                        scale_4x4(levels, 0, scale, current.qp, &mut coeffs);
-                    }
-                    current.total_coeff[block] > 0
-                }
-                None => {
-                    let (available, top_right) = neighbours.of_block(x, y, 1);
-                    let mut target = Target { plane, at, stride };
-                    let mode = current.intra_modes[block];
-                    intra::predict_4x4(&mut target, mode, available, top_right)?;
-                    scale_4x4(levels, 0, scale, current.qp, &mut coeffs);
-                    current.total_coeff[block] > 0
-                }
-            };
-            if has_residual {
-                add_residual_4x4(&mut coeffs, plane, at, stride);
-            }
-        }
-        Ok(())
+        let place = self.place(address, 0);
+        let context = self.context;
+        with_planes!(&mut self.picture.planes, planes => {
+            reconstruct_luma(&mut planes[0], place, neighbours, current, context, levels, mode)
+        })
     }
 
     fn predict_chroma(&mut self, address: usize, neighbours: &Neighbours, mode: u8) -> Result<()> {
         for plane in 1..3 {
-            let (at, stride) = self.picture.origin(address, plane);
-            let mut target = Target {
-                plane: &mut self.picture.planes[plane],
-                at,
-                stride,
-            };
-            intra::predict_chroma(&mut target, mode, neighbours.available())?;
+            let Place { at, stride, depth } = self.place(address, plane);
+            with_planes!(&mut self.picture.planes, planes => {
+                let mut target = Target {
+                    plane: &mut planes[plane],
+                    at,
+                    stride,
+                    depth,
+                };
+                intra::predict_chroma(&mut target, mode, neighbours.available())
+            })?;
         }
         Ok(())
     }
@@ -515,24 +473,147 @@ impl<'a> SliceDecoder<'a> {
     /// Adds the chroma residual to the prediction.
     fn reconstruct_chroma(&mut self, address: usize, current: &Macroblock, levels: &Levels) {
         for component in 0..2 {
-            let (origin, stride) = self.picture.origin(address, 1 + component);
-            let plane = &mut self.picture.planes[1 + component][..];
-            let qp = chroma_qp(current.qp, self.context.chroma_qp_index_offset[component]);
-            let kind = if current.is_intra() { 0 } else { 3 };
-            let scale = &self.context.level_scale.scale_4x4[kind + 1 + component];
-            let dc = chroma_dc(&levels.chroma_dc[component], scale, qp);
-            for (block, dc) in dc.into_iter().enumerate() {
-                let index = component * 4 + block;
-                if dc == 0 && current.total_coeff[16 + index] == 0 {
-                    continue;
-                }
-                let mut coeffs = [0; 16];
-                scale_4x4(&levels.chroma_ac[index][..15], 1, scale, qp, &mut coeffs);
-                coeffs[0] = dc;
-                let at = origin + block / 2 * 4 * stride + block % 2 * 4;
-                add_residual_4x4(&mut coeffs, plane, at, stride);
+            let place = self.place(address, 1 + component);
+            let context = self.context;
+            with_planes!(&mut self.picture.planes, planes => {
+                let plane = &mut planes[1 + component];
+                add_chroma(plane, place, component, current, context, levels);
+            });
+        }
+    }
+
+    fn place(&self, address: usize, plane: usize) -> Place {
+        let (at, stride) = self.picture.origin(address, plane);
+        Place {
+            at,
+            stride,
+            depth: self.picture.bit_depths.of_plane(plane),
+        }
+    }
+}
+
+/// Predicts the luma samples of intra macroblocks, using `neighbours`, and
+/// adds the residual.
+fn reconstruct_luma<S: Sample>(
+    plane: &mut [S],
+    place: Place,
+    neighbours: &Neighbours,
+    current: &Macroblock,
+    context: &SliceContext,
+    levels: &Levels,
+    mode: LumaMode,
+) -> Result<()> {
+    let Place {
+        at: origin,
+        stride,
+        depth,
+    } = place;
+    let qp = (current.qp + qp_offset(depth)) as u8;
+    let kind = usize::from(mode == LumaMode::Inter);
+    if current.transform_8x8 {
+        let scale = &context.level_scale.scale_8x8[kind];
+        for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
+            let block = BLOCK_ORDER[i * 4];
+            let at = origin + block / 4 * 4 * stride + block % 4 * 4;
+            if mode == LumaMode::Intra8x8 {
+                let (available, top_right) = neighbours.of_block(i % 2 * 2, i / 2 * 2, 2);
+                let mut target = Target {
+                    plane,
+                    at,
+                    stride,
+                    depth,
+                };
+                let mode = current.intra_modes[block];
+                intra::predict_8x8(&mut target, mode, available, top_right)?;
+            }
+            if current.coded_block_pattern >> i & 1 == 1 {
+                let mut coeffs = [0; 64];
+                scale_8x8(levels, scale, qp, &mut coeffs);
+                add_residual_8x8(&mut coeffs, plane, at, stride, depth);
             }
         }
+        return Ok(());
+    }
+    let scale = &context.level_scale.scale_4x4[3 * kind];
+    let mut dc = None;
+    if let LumaMode::Intra16x16(mode) = mode {
+        let mut target = Target {
+            plane,
+            at: origin,
+            stride,
+            depth,
+        };
+        intra::predict_16x16(&mut target, mode, neighbours.available())?;
+        dc = Some(luma_dc(&levels.luma_dc, scale, qp));
+    }
+    for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
+        let (x, y) = (block % 4, block / 4);
+        let at = origin + y * 4 * stride + x * 4;
+        let mut coeffs = [0; 16];
+        let has_residual = match dc {
+            Some(dc) => {
+                if current.total_coeff[block] > 0 {
+                    scale_4x4(&levels[..15], 1, scale, qp, &mut coeffs);
+                }
+                coeffs[0] = dc[block];
+                dc[block] != 0 || current.total_coeff[block] > 0
+            }
+            None if mode == LumaMode::Inter => {
+                if current.total_coeff[block] > 0 {
+                    scale_4x4(levels, 0, scale, qp, &mut coeffs);
+                }
+                current.total_coeff[block] > 0
+            }
+            None => {
+                let (available, top_right) = neighbours.of_block(x, y, 1);
+                let mut target = Target {
+                    plane,
+                    at,
+                    stride,
+                    depth,
+                };
+                let mode = current.intra_modes[block];
+                intra::predict_4x4(&mut target, mode, available, top_right)?;
+                scale_4x4(levels, 0, scale, qp, &mut coeffs);
+                current.total_coeff[block] > 0
+            }
+        };
+        if has_residual {
+            add_residual_4x4(&mut coeffs, plane, at, stride, depth);
+        }
+    }
+    Ok(())
+}
+
+/// Adds the residual of a chroma component to the prediction.
+fn add_chroma<S: Sample>(
+    plane: &mut [S],
+    place: Place,
+    component: usize,
+    current: &Macroblock,
+    context: &SliceContext,
+    levels: &Levels,
+) {
+    let Place {
+        at: origin,
+        stride,
+        depth,
+    } = place;
+    let offset = context.chroma_qp_index_offset[component];
+    let qp = (chroma_qp(current.qp, offset, depth) + qp_offset(depth)) as u8;
+    let kind = if current.is_intra() { 0 } else { 3 };
+    let scale = &context.level_scale.scale_4x4[kind + 1 + component];
+    let dc = chroma_dc(&levels.chroma_dc[component], scale, qp);
+    for (block, dc) in dc.into_iter().enumerate() {
+        let index = component * 4 + block;
+        if dc == 0 && current.total_coeff[16 + index] == 0 {
+            continue;
+        }
+        let mut coeffs = [0; 16];
+        scale_4x4(&levels.chroma_ac[index][..15], 1, scale, qp, &mut coeffs);
+        coeffs[0] = dc;
+        let at = origin + block / 2 * 4 * stride + block % 2 * 4;
+        add_residual_4x4(&mut coeffs, plane, at, stride, depth);
     }
 }
 

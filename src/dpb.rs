@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::frame::Frame;
+use crate::sample::BitDepths;
 use crate::shared::SharedPicture;
 use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
 use crate::slice_context::ReferenceLists;
@@ -92,6 +93,7 @@ pub(crate) struct Dpb {
     entries: Vec<Entry>,
     /// Coded size of the pictures in the buffer.
     size_in_mbs: (u32, u32),
+    bit_depths: BitDepths,
     /// `None` until the first picture.
     previous: Option<Previous>,
     next_id: u32,
@@ -108,12 +110,13 @@ impl Dpb {
     /// Prepares for a new picture and derives its picture order count.
     pub fn start_picture(&mut self, sps: &Sps, header: &SliceHeader) -> OrderCount {
         let size = (sps.pic_width_in_mbs, sps.frame_height_in_mbs());
-        if self.size_in_mbs != size {
-            // Only an IDR picture may change the size. Its predecessors are
+        if (self.size_in_mbs, self.bit_depths) != (size, sps.bit_depths()) {
+            // Only an IDR picture may change these. Its predecessors are
             // of no more use then, and neither are they without one.
             self.output_all();
             self.entries.clear();
             self.size_in_mbs = size;
+            self.bit_depths = sps.bit_depths();
         }
         if header.idr {
             self.previous = Some(Previous::default());

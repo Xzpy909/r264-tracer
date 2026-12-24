@@ -68,9 +68,9 @@ pub(crate) fn range_lps(context: u8, range: u32) -> u32 {
 
 /// Initial contexts (clause 9.3.1.1). `table` is 0 for I slices and
 /// `cabac_init_idc + 1` for others.
-pub(crate) fn initial_contexts(table: usize, slice_qp: u8) -> Contexts {
+pub(crate) fn initial_contexts(table: usize, slice_qp: i8) -> Contexts {
     CONTEXT_INIT[table].map(|(m, n)| {
-        let state = ((i32::from(m) * i32::from(slice_qp)) >> 4) + i32::from(n);
+        let state = ((i32::from(m) * i32::from(slice_qp.max(0))) >> 4) + i32::from(n);
         let state = state.clamp(1, 126) as u8;
         if state <= 63 {
             (63 - state) << 1
@@ -208,20 +208,15 @@ impl<'a> Cabac<'a> {
 
     /// Takes the samples of an I_PCM macroblock, which follow the symbol that
     /// announces them, and starts anew after them.
-    pub fn pcm_samples(&mut self, out: &mut [u8]) -> Result<()> {
-        #[cfg(test)]
-        if let Some(script) = &mut self.script {
-            script.pcm_samples(out);
-            return Ok(());
-        }
+    /// `read` takes them from a reader.
+    pub fn pcm_samples(&mut self, read: impl FnOnce(&mut BitReader) -> Result<()>) -> Result<()> {
         let position = self.next * 8 - self.extra as usize;
         let start = position.div_ceil(8);
-        let samples = self
-            .data
-            .get(start..start + out.len())
-            .ok_or(Error::UnexpectedEnd)?;
-        out.copy_from_slice(samples);
-        self.next = start + out.len();
+        let data = self.data.get(start..).ok_or(Error::UnexpectedEnd)?;
+        let mut reader = BitReader::new(data);
+        read(&mut reader)?;
+        // They fill whole bytes at any bit depth.
+        self.next = start + reader.position() / 8;
         self.start();
         Ok(())
     }
@@ -232,7 +227,7 @@ impl<'a> Cabac<'a> {
         while self.bypass() {
             value += 1 << k;
             k += 1;
-            if k > 16 {
+            if k > 18 {
                 return Err(Error::Invalid("Exp-Golomb suffix"));
             }
         }
