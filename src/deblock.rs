@@ -111,7 +111,7 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
             _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1]),
         };
         // Vertical edges from left to right, then horizontal ones downwards.
-        for (direction, (across, along)) in [(1, stride), (stride, 1)].into_iter().enumerate() {
+        for direction in 0..2 {
             for offset in (0..size).step_by(4) {
                 // Chroma has the edges of the luma samples it belongs to.
                 let edge = offset * 4 / size;
@@ -124,18 +124,18 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                 let Some(thresholds) = Thresholds::new(average, info.filter_offsets) else {
                     continue;
                 };
-                Edge {
-                    start: origin + offset * across,
-                    across,
-                    along,
-                    length: size,
+                let step = if direction == 0 { 1 } else { stride };
+                let edge = Edge {
+                    start: origin + offset * step,
+                    stride,
+                    is_vertical: direction == 0,
+                };
+                let samples = &mut picture.planes[plane];
+                if is_chroma {
+                    edge.filter::<8, 4>(samples, &thresholds, strengths);
+                } else {
+                    edge.filter::<16, 8>(samples, &thresholds, strengths);
                 }
-                .filter(
-                    &mut picture.planes[plane],
-                    &thresholds,
-                    strengths,
-                    is_chroma,
-                );
             }
         }
     }
@@ -148,6 +148,14 @@ fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize)
     if p.is_intra() || q.is_intra() {
         return [if edge == 0 { 4 } else { 3 }; 4];
     }
+    // Most macroblocks need no look at each block.
+    let is_coded = |mb: &Macroblock| mb.coded_block_pattern & 15 != 0;
+    let is_coded = is_coded(p) || is_coded(q);
+    let is_uniform = p.is_uniform && q.is_uniform;
+    let motion = is_uniform && edge == 0 && motion_differs(p, 0, q, 0);
+    if is_uniform && !is_coded {
+        return [motion.into(); 4];
+    }
     std::array::from_fn(|i| {
         let block = |edge: usize| {
             if direction == 0 {
@@ -157,10 +165,14 @@ fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize)
             }
         };
         let (p_block, q_block) = (block((edge + 3) % 4), block(edge));
-        if has_levels(p, p_block) || has_levels(q, q_block) {
+        if is_coded && (has_levels(p, p_block) || has_levels(q, q_block)) {
             return 2;
         }
-        u8::from(motion_differs(p, p_block, q, q_block))
+        let differs = match is_uniform {
+            true => motion,
+            false => motion_differs(p, p_block, q, q_block),
+        };
+        differs.into()
     })
 }
 
@@ -195,8 +207,8 @@ fn motion_differs(p: &Macroblock, p_block: usize, q: &Macroblock, q_block: usize
 
 /// The sample thresholds for an edge.
 struct Thresholds {
-    alpha: i32,
-    beta: i32,
+    alpha: i16,
+    beta: i16,
     tc0: [u8; 3],
 }
 
@@ -214,95 +226,218 @@ impl Thresholds {
     }
 }
 
-/// An edge between two blocks, `length` samples long.
+/// An edge between two blocks.
 struct Edge {
     /// Index of the first sample after the edge, q0.
     start: usize,
-    /// Step between samples across the edge.
-    across: usize,
-    /// Step between samples along the edge.
-    along: usize,
-    length: usize,
+    stride: usize,
+    /// Whether it lies between columns, not between rows.
+    is_vertical: bool,
 }
 
 impl Edge {
-    /// Filters the edge. `strengths` is the bS of each quarter of it.
-    fn filter(
+    /// Filters `N` lines of samples across the edge. Of each line, `DEPTH`
+    /// samples matter: 8 for luma and 4 for chroma, half of them on each side.
+    /// `strengths` is the bS of each quarter of the edge.
+    fn filter<const N: usize, const DEPTH: usize>(
         &self,
         plane: &mut [u8],
         thresholds: &Thresholds,
         strengths: [u8; 4],
-        is_chroma: bool,
     ) {
         let &Thresholds { alpha, beta, tc0 } = thresholds;
-        for i in 0..self.length {
-            let strength = strengths[i * 4 / self.length];
+        let mut lines = self.load::<N, DEPTH>(plane);
+        let edge = DEPTH / 2;
+        let [p1, p0, q0, q1] = [edge - 2, edge - 1, edge, edge + 1].map(|n| lines[n]);
+        // Which lines to filter: all bits are set for those.
+        let mut mask = [0i16; N];
+        for i in 0..N {
+            let enabled = ((p0[i] - q0[i]).abs() < alpha)
+                & ((p1[i] - p0[i]).abs() < beta)
+                & ((q1[i] - q0[i]).abs() < beta);
+            mask[i] = -i16::from(enabled);
+        }
+        for (mask, strength) in mask.chunks_exact_mut(N / 4).zip(strengths) {
             if strength == 0 {
-                continue;
+                mask.fill(0);
             }
-            let at = self.start + i * self.along;
-            let q = |n: usize| i32::from(plane[at + n * self.across]);
-            let p = |n: usize| i32::from(plane[at - (n + 1) * self.across]);
-            let (p0, p1, q0, q1) = (p(0), p(1), q(0), q(1));
-            if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
-                continue;
-            }
-            // New values for q0, q1, q2 and p0, p1, p2.
-            let mut new_q = [q0, q1, 0];
-            let mut new_p = [p0, p1, 0];
-            let mut count = 1;
-            if is_chroma && strength == 4 {
-                new_p[0] = (2 * p1 + p0 + q1 + 2) >> 2;
-                new_q[0] = (2 * q1 + q0 + p1 + 2) >> 2;
-            } else if is_chroma {
-                let tc = i32::from(tc0[usize::from(strength) - 1]) + 1;
-                let delta = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
-                new_p[0] = (p0 + delta).clamp(0, 255);
-                new_q[0] = (q0 - delta).clamp(0, 255);
-            } else {
-                let (p2, q2) = (p(2), q(2));
-                let smooth_p = (p2 - p0).abs() < beta;
-                let smooth_q = (q2 - q0).abs() < beta;
-                if strength == 4 {
-                    count = 3;
-                    let small_step = (p0 - q0).abs() < (alpha >> 2) + 2;
-                    let strong = |a0: i32, a1: i32, a2: i32, a3: i32, b0: i32, b1: i32| {
-                        [
-                            (a2 + 2 * a1 + 2 * a0 + 2 * b0 + b1 + 4) >> 3,
-                            (a2 + a1 + a0 + b0 + 2) >> 2,
-                            (2 * a3 + 3 * a2 + a1 + a0 + b0 + 4) >> 3,
-                        ]
-                    };
-                    new_p = if smooth_p && small_step {
-                        strong(p0, p1, p2, p(3), q0, q1)
-                    } else {
-                        [(2 * p1 + p0 + q1 + 2) >> 2, p1, p2]
-                    };
-                    new_q = if smooth_q && small_step {
-                        strong(q0, q1, q2, q(3), p0, p1)
-                    } else {
-                        [(2 * q1 + q0 + p1 + 2) >> 2, q1, q2]
-                    };
-                } else {
-                    count = 2;
-                    let tc0 = i32::from(tc0[usize::from(strength) - 1]);
-                    let tc = tc0 + i32::from(smooth_p) + i32::from(smooth_q);
-                    let delta = ((4 * (q0 - p0) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
-                    new_p[0] = (p0 + delta).clamp(0, 255);
-                    new_q[0] = (q0 - delta).clamp(0, 255);
-                    let average = (p0 + q0 + 1) >> 1;
-                    if smooth_p {
-                        new_p[1] = p1 + ((p2 + average - 2 * p1) >> 1).clamp(-tc0, tc0);
-                    }
-                    if smooth_q {
-                        new_q[1] = q1 + ((q2 + average - 2 * q1) >> 1).clamp(-tc0, tc0);
-                    }
+        }
+        if mask == [0; N] {
+            return;
+        }
+        // The edges of intra macroblocks are of strength 4 as a whole.
+        let filtered = if strengths[0] == 4 {
+            strong(&lines, alpha, beta)
+        } else {
+            let mut limits = [0; N];
+            for (limits, strength) in limits.chunks_exact_mut(N / 4).zip(strengths) {
+                if strength > 0 {
+                    limits.fill(tc0[usize::from(strength) - 1].into());
                 }
             }
-            for n in 0..count {
-                plane[at + n * self.across] = new_q[n] as u8;
-                plane[at - (n + 1) * self.across] = new_p[n] as u8;
+            weak(&lines, beta, &limits)
+        };
+        for (line, new) in lines.iter_mut().zip(&filtered) {
+            for i in 0..N {
+                line[i] = (new[i] & mask[i]) | (line[i] & !mask[i]);
+            }
+        }
+        self.store(plane, &lines);
+    }
+
+    /// The samples of `N` lines, with those of the same distance from the edge
+    /// next to each other.
+    #[inline(always)]
+    fn load<const N: usize, const DEPTH: usize>(&self, plane: &[u8]) -> Lines<N, DEPTH> {
+        let mut lines = [[0; N]; DEPTH];
+        if self.is_vertical {
+            let rows = plane[self.start - DEPTH / 2..].chunks(self.stride);
+            for (i, row) in rows.take(N).enumerate() {
+                let row: &[u8; DEPTH] = row.first_chunk().expect("samples on both sides");
+                for n in 0..DEPTH {
+                    lines[n][i] = row[n].into();
+                }
+            }
+        } else {
+            let rows = plane[self.start - DEPTH / 2 * self.stride..].chunks(self.stride);
+            for (line, row) in lines.iter_mut().zip(rows) {
+                let row: &[u8; N] = row.first_chunk().expect("a whole edge");
+                *line = row.map(i16::from);
+            }
+        }
+        lines
+    }
+
+    /// Writes back all but the outermost samples, which never change.
+    #[inline(always)]
+    fn store<const N: usize, const DEPTH: usize>(&self, plane: &mut [u8], lines: &Lines<N, DEPTH>) {
+        if self.is_vertical {
+            let rows = plane[self.start - DEPTH / 2..].chunks_mut(self.stride);
+            for (i, row) in rows.take(N).enumerate() {
+                let row: &mut [u8; DEPTH] = row.first_chunk_mut().expect("samples on both sides");
+                for n in 1..DEPTH - 1 {
+                    row[n] = lines[n][i] as u8;
+                }
+            }
+        } else {
+            let rows = plane[self.start - DEPTH / 2 * self.stride..].chunks_mut(self.stride);
+            for (line, row) in lines.iter().zip(rows).skip(1).take(DEPTH - 2) {
+                let row: &mut [u8; N] = row.first_chunk_mut().expect("a whole edge");
+                *row = line.map(|sample| sample as u8);
             }
         }
     }
+}
+
+/// Samples of `N` lines from the last `p` sample over the edge to the last `q`
+/// sample. The loops over the lines have a fixed length and nothing in them
+/// branches, so that the compiler can use vector instructions.
+type Lines<const N: usize, const DEPTH: usize> = [[i16; N]; DEPTH];
+
+/// The filter for bS below 4 (clause 8.7.2.3), with tC0 for each line.
+#[inline(always)]
+fn weak<const N: usize, const DEPTH: usize>(
+    lines: &Lines<N, DEPTH>,
+    beta: i16,
+    tc0: &[i16; N],
+) -> Lines<N, DEPTH> {
+    let edge = DEPTH / 2;
+    let [p1, p0, q0, q1] = [edge - 2, edge - 1, edge, edge + 1].map(|n| lines[n]);
+    let mut out = *lines;
+    let mut tc = tc0.map(|tc0| tc0 + 1);
+    if DEPTH == 8 {
+        let mut average = [0; N];
+        for i in 0..N {
+            average[i] = (p0[i] + q0[i] + 1) >> 1;
+        }
+        let smooth_p = smooth(
+            &mut out[edge - 2],
+            &lines[edge - 3],
+            &p0,
+            &average,
+            beta,
+            tc0,
+        );
+        let smooth_q = smooth(
+            &mut out[edge + 1],
+            &lines[edge + 2],
+            &q0,
+            &average,
+            beta,
+            tc0,
+        );
+        for i in 0..N {
+            // The masks are -1 for true.
+            tc[i] = tc0[i] - smooth_p[i] - smooth_q[i];
+        }
+    }
+    for i in 0..N {
+        let delta = (4 * (q0[i] - p0[i]) + p1[i] - q1[i] + 4) >> 3;
+        let delta = delta.max(-tc[i]).min(tc[i]);
+        out[edge - 1][i] = (p0[i] + delta).clamp(0, 255);
+        out[edge][i] = (q0[i] - delta).clamp(0, 255);
+    }
+    out
+}
+
+/// Filters the samples `a1` where the side is smooth, and returns a mask of
+/// where that is.
+#[inline(always)]
+fn smooth<const N: usize>(
+    a1: &mut [i16; N],
+    a2: &[i16; N],
+    a0: &[i16; N],
+    average: &[i16; N],
+    beta: i16,
+    tc0: &[i16; N],
+) -> [i16; N] {
+    let mut mask = [0; N];
+    for i in 0..N {
+        mask[i] = -i16::from((a2[i] - a0[i]).abs() < beta);
+        let delta = (a2[i] + average[i] - 2 * a1[i]) >> 1;
+        a1[i] += delta.max(-tc0[i]).min(tc0[i]) & mask[i];
+    }
+    mask
+}
+
+/// The filter for bS 4 (clause 8.7.2.4).
+#[inline(always)]
+fn strong<const N: usize, const DEPTH: usize>(
+    lines: &Lines<N, DEPTH>,
+    alpha: i16,
+    beta: i16,
+) -> Lines<N, DEPTH> {
+    let mut out = *lines;
+    // From the edge to the outside: first p, then q.
+    let edge = DEPTH / 2;
+    let sides: [[usize; 4]; 2] = [
+        [0, 1, 2, 3].map(|n| edge - 1 - n.min(edge - 1)),
+        [0, 1, 2, 3].map(|n| edge + n.min(edge - 1)),
+    ];
+    for (a, b) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+        let [a0, a1, a2, a3] = a.map(|n| lines[n]);
+        let [b0, b1, ..] = b.map(|n| lines[n]);
+        let mut short = [0; N];
+        for i in 0..N {
+            short[i] = (2 * a1[i] + a0[i] + b1[i] + 2) >> 2;
+        }
+        out[a[0]] = short;
+        if DEPTH < 8 {
+            continue;
+        }
+        for i in 0..N {
+            let is_smooth =
+                ((a0[i] - b0[i]).abs() < (alpha >> 2) + 2) & ((a2[i] - a0[i]).abs() < beta);
+            let mask = -i16::from(is_smooth);
+            let new = [
+                (a2[i] + 2 * a1[i] + 2 * a0[i] + 2 * b0[i] + b1[i] + 4) >> 3,
+                (a2[i] + a1[i] + a0[i] + b0[i] + 2) >> 2,
+                (2 * a3[i] + 3 * a2[i] + a1[i] + a0[i] + b0[i] + 4) >> 3,
+            ];
+            out[a[0]][i] = (new[0] & mask) | (short[i] & !mask);
+            out[a[1]][i] = (new[1] & mask) | (a1[i] & !mask);
+            out[a[2]][i] = (new[2] & mask) | (a2[i] & !mask);
+        }
+    }
+    out
 }

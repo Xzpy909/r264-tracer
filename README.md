@@ -74,6 +74,12 @@ From the command line, to a raw I420 file:
 cargo run --release --example decode -- clip.h264 clip.yuv
 ```
 
+To measure the speed, without writing anything:
+
+```sh
+cargo run --release --example bench -- clip.h264
+```
+
 ## Tests
 
 `cargo test` needs nothing but Rust. The streams in `tests/data` were made with
