@@ -21,18 +21,34 @@ pub(crate) struct Reference {
     /// Which field of its frame it is, or `None` for a frame.
     pub parity: Option<usize>,
     /// For frames that were coded as two fields.
-    pub fields: Option<[Field; 2]>,
+    pub fields: Option<[Arc<SharedPicture>; 2]>,
     pub poc: i32,
+    /// Those of the two fields of a frame. For a field both are its own.
+    pub field_pocs: [i32; 2],
     pub is_long_term: bool,
     /// Whether it stands in for a picture that is missing.
     pub damaged: bool,
 }
 
-/// A field that was coded on its own.
-#[derive(Clone)]
-pub(crate) struct Field {
-    pub picture: Arc<SharedPicture>,
-    pub poc: i32,
+impl Reference {
+    /// One of the fields, for field macroblocks in a frame.
+    pub fn field(&self, parity: usize) -> Reference {
+        let view = match &self.fields {
+            Some(fields) => View::whole(fields[parity].clone()),
+            None => View::field(self.view.picture.clone(), parity),
+        };
+        let poc = self.field_pocs[parity];
+        Reference {
+            id: reference_id(frame_of(self.id), Some(parity)),
+            view,
+            parity: Some(parity),
+            fields: None,
+            poc,
+            field_pocs: [poc; 2],
+            is_long_term: self.is_long_term,
+            damaged: self.damaged,
+        }
+    }
 }
 
 /// The id of a frame or one of its fields as a [`Reference`].
@@ -163,40 +179,33 @@ impl Item<'_> {
     /// `None` for a missing frame that nothing can stand in for.
     fn reference(self) -> Option<Reference> {
         let entry = self.entry;
-        let field = |parity: usize| {
-            // If one field is missing, the other one has to do.
-            let parity = match entry.fields[parity] {
-                Some(_) => parity,
-                None => 1 - parity,
-            };
-            let picture = entry.fields[parity].clone()?;
-            let poc = entry.poc[parity]?;
-            Some((parity, Field { picture, poc }))
-        };
+        let poc = entry.poc();
+        let field_pocs = entry.poc.map(|field| field.unwrap_or(poc));
         let mut reference = Reference {
             id: reference_id(entry.id, self.parity),
             view: View::whole(entry.picture.clone()?),
             parity: self.parity,
             fields: None,
-            poc: entry.poc(),
+            poc,
+            field_pocs,
             is_long_term: self.is_long_term(),
             damaged: entry.fills_gap,
         };
-        match (self.parity, field(0), field(1)) {
-            (None, Some((_, top)), Some((_, bottom))) => reference.fields = Some([top, bottom]),
-            (None, ..) => {}
-            (Some(wanted), Some(top), Some(bottom)) => {
-                let (parity, field) = if wanted == 0 { top } else { bottom };
-                reference.view = View::whole(field.picture);
-                reference.poc = field.poc;
-                reference.id = reference_id(entry.id, Some(parity));
-                reference.parity = Some(parity);
-                reference.damaged |= parity != wanted;
-            }
-            (Some(parity), ..) => {
-                reference.view = View::field(reference.view.picture, parity);
-                reference.poc = entry.poc[parity]?;
-            }
+        // If one field is missing, the other one has to do.
+        let [top, bottom] = &entry.fields;
+        if let (Some(top), Some(bottom)) = (
+            top.as_ref().or(bottom.as_ref()),
+            bottom.as_ref().or(top.as_ref()),
+        ) {
+            reference.fields = Some([top.clone(), bottom.clone()]);
+        }
+        if let Some(wanted) = self.parity {
+            let parity = match entry.fields[1 - wanted] {
+                Some(_) if entry.fields[wanted].is_none() => 1 - wanted,
+                _ => wanted,
+            };
+            reference = reference.field(parity);
+            reference.damaged |= parity != wanted;
         }
         Some(reference)
     }
@@ -213,6 +222,10 @@ pub(crate) struct OrderCount {
 impl OrderCount {
     pub fn frame(self) -> i32 {
         self.top.min(self.bottom)
+    }
+
+    pub fn field(self, parity: usize) -> i32 {
+        [self.top, self.bottom][parity]
     }
 }
 
@@ -253,6 +266,8 @@ pub(crate) struct Dpb {
     /// Coded size of the pictures in the buffer.
     size_in_mbs: (u32, u32),
     bit_depths: BitDepths,
+    /// Whether they can have fields.
+    is_interlaced: bool,
     /// `None` until the first picture.
     previous: Option<Previous>,
     /// Set while the second field of the last entry can still come.
@@ -301,13 +316,13 @@ impl Dpb {
     /// Prepares for a new picture and derives its picture order count.
     pub fn start_picture(&mut self, sps: &Sps, header: &SliceHeader) -> OrderCount {
         let size = (sps.pic_width_in_mbs, sps.frame_height_in_mbs());
-        if (self.size_in_mbs, self.bit_depths) != (size, sps.bit_depths()) {
+        let format = (size, sps.bit_depths(), !sps.frame_mbs_only_flag);
+        if (self.size_in_mbs, self.bit_depths, self.is_interlaced) != format {
             // Only an IDR picture may change these. Its predecessors are
             // of no more use then, and neither are they without one.
             self.output_all();
             self.entries.clear();
-            self.size_in_mbs = size;
-            self.bit_depths = sps.bit_depths();
+            (self.size_in_mbs, self.bit_depths, self.is_interlaced) = format;
         }
         if self.open.is_some() {
             // The second field goes with the first one.

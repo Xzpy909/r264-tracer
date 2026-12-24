@@ -1,7 +1,6 @@
-//! The deblocking filter (clause 8.7) for frames without field
-//! macroblocks, and for fields.
+//! The deblocking filter (clause 8.7).
 
-use crate::picture::{Macroblock, Picture};
+use crate::picture::{Macroblock, Picture, SliceInfo};
 use crate::sample::{Sample, with_planes};
 use crate::transform::chroma_qp;
 
@@ -57,96 +56,223 @@ const TC0: [[u8; 3]; 36] = [
     [13, 17, 25],
 ];
 
-/// Filters a row of macroblocks. The rows above it have to come first. Missing
-/// macroblocks are left alone, and so are the edges they share with others.
+/// Filters a row of macroblocks, or two rows if there are pairs. The rows above
+/// have to come first. Missing macroblocks are left alone, and so are the edges
+/// they share with others.
 ///
-/// This changes up to three lines above the row, and none below it.
-pub(crate) fn deblock_row(picture: &mut Picture, row: usize) {
+/// This changes up to three lines above the row, or in each field above the two
+/// rows, and none below.
+pub(crate) fn deblock_rows(picture: &mut Picture, row: usize) {
     let width = picture.width_in_mbs;
     for address in row * width..(row + 1) * width {
         deblock_macroblock(picture, address);
+        if picture.has_pairs {
+            deblock_macroblock(picture, address + width);
+        }
+    }
+}
+
+/// The edge between a macroblock and one beside or above it.
+#[derive(Clone, Copy)]
+struct Outer {
+    /// bS of each quarter.
+    strengths: [u8; 4],
+    /// `QPY` of the other macroblock.
+    qp: i8,
+}
+
+/// What there is to filter on one of the outer edges of a macroblock.
+#[derive(Clone, Copy)]
+enum Side {
+    /// `None` if the edge is not to be filtered.
+    One(Option<Outer>),
+    /// Between a pair of frame macroblocks and one of field macroblocks there
+    /// can be two on the other side.
+    Two([Option<Outer>; 2]),
+}
+
+impl Side {
+    fn new(
+        picture: &Picture,
+        address: usize,
+        info: SliceInfo,
+        direction: usize,
+        is_field: bool,
+    ) -> Side {
+        let width = picture.width_in_mbs;
+        let current = &picture.macroblocks[address];
+        let other = |address: usize| {
+            let other = &picture.macroblocks[address];
+            let is_same = other.slice? == current.slice?;
+            (is_same || info.disable_deblocking_filter_idc == 0).then_some(other)
+        };
+        let alike = |address: usize| {
+            other(address).map(|other| Outer {
+                strengths: edge_strengths(other, current, direction, 0, is_field),
+                qp: other.qp,
+            })
+        };
+        let mixed = |address: usize, blocks: &dyn Fn(usize) -> (usize, usize)| {
+            other(address).map(|other| Outer {
+                strengths: mixed_edge_strengths(other, current, direction, blocks),
+                qp: other.qp,
+            })
+        };
+
+        let is_at_border = match direction {
+            0 => address % width == 0,
+            _ => address < width << usize::from(picture.has_pairs && current.is_field),
+        };
+        if is_at_border {
+            return Side::One(None);
+        }
+        let half = if picture.has_pairs {
+            address / width % 2
+        } else {
+            0
+        };
+        let distance = if direction == 0 { 1 } else { width };
+        // The upper macroblock of the pair on the other side, or the lower one
+        // of the pair above.
+        let first = match direction {
+            0 => address - half * width - 1,
+            _ if current.is_field => address - (half + 1) * width,
+            _ => address - width,
+        };
+        if picture.macroblocks[first].is_field == current.is_field {
+            let distance = match current.is_field && direction == 1 {
+                true => 2 * width,
+                false => distance,
+            };
+            return Side::One(alike(address - distance));
+        }
+        match (direction, current.is_field) {
+            // Each half of a field macroblock is beside one frame macroblock,
+            // but only half as high.
+            (0, true) => Side::Two([0, 1].map(|n| {
+                let blocks = |i: usize| (i * 4 + 3, (2 * n + i / 2) * 4);
+                mixed(first + n * width, &blocks)
+            })),
+            // The lines of a frame macroblock belong to both fields in turn.
+            (0, false) => Side::Two([0, 1].map(|n| {
+                let blocks = |i: usize| ((2 * half + i / 2) * 4 + 3, i * 4);
+                mixed(first + n * width, &blocks)
+            })),
+            (_, true) => Side::One(mixed(first, &|i| (12 + i, i))),
+            // Both fields have their own edge.
+            (_, false) => Side::Two([1, 0].map(|n| mixed(first - n * width, &|i| (12 + i, i)))),
+        }
     }
 }
 
 fn deblock_macroblock(picture: &mut Picture, address: usize) {
-    let width = picture.width_in_mbs;
     let current = &picture.macroblocks[address];
     let Some(slice) = current.slice else { return };
     let info = picture.slices[slice as usize];
     if info.disable_deblocking_filter_idc == 1 {
         return;
     }
-    let is_field = picture.first_header.field_pic_flag;
+    let in_field = current.is_field;
+    let is_field = picture.first_header.field_pic_flag || in_field;
     let qp = current.qp;
-    // The macroblock across an outer edge, if that edge is to be filtered.
-    let across = |exists: bool, distance: usize| {
-        let other = &picture.macroblocks[address.checked_sub(distance).filter(|_| exists)?];
-        let filtered = other.slice? == slice || info.disable_deblocking_filter_idc == 0;
-        filtered.then_some(other)
-    };
-    let outer = [
-        across(address % width > 0, 1),
-        across(address >= width, width),
-    ];
-    let outer_qp = outer.map(|mb| mb.map_or(0, |mb| mb.qp));
-    // bS of each quarter of the four edges in each direction.
-    let mut strengths = [[[0; 4]; 4]; 2];
-    for (direction, strengths) in strengths.iter_mut().enumerate() {
-        for (edge, strengths) in strengths.iter_mut().enumerate() {
-            if current.transform_8x8 && edge % 2 == 1 {
-                // Not an edge between transform blocks. Chroma has none here.
-                continue;
-            }
-            let other = if edge > 0 {
-                Some(current)
-            } else {
-                outer[direction]
-            };
-            if let Some(other) = other {
-                *strengths = edge_strengths(other, current, direction, edge, is_field);
+    let sides = [0, 1].map(|direction| Side::new(picture, address, info, direction, is_field));
+    // bS of each quarter of the inner edges in each direction.
+    let mut inner = [[[0; 4]; 4]; 2];
+    for (direction, strengths) in inner.iter_mut().enumerate() {
+        for (edge, strengths) in strengths.iter_mut().enumerate().skip(1) {
+            // With the 8x8 transform, the others are not between transform
+            // blocks. Chroma has none here.
+            if !current.transform_8x8 || edge % 2 == 0 {
+                *strengths = edge_strengths(current, current, direction, edge, is_field);
             }
         }
     }
 
     for plane in 0..3 {
-        let is_chroma = plane != 0;
-        let size = if is_chroma { 8 } else { 16 };
-        let (origin, stride) = picture.origin(address, plane);
+        let size = if plane == 0 { 16 } else { 8 };
+        let (origin, stride) = picture.lines_of(address, plane);
         let depth = picture.bit_depths.of_plane(plane);
         let plane_qp = |qp: i8| match plane {
             0 => qp,
             _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1], depth),
         };
-        // Vertical edges from left to right, then horizontal ones downwards.
-        for direction in 0..2 {
-            for offset in (0..size).step_by(4) {
-                // Chroma has the edges of the luma samples it belongs to.
-                let edge = offset * 4 / size;
-                let strengths = strengths[direction][edge];
-                if strengths == [0; 4] {
-                    continue;
+        let mut filter = |edge: Edge, outer: Outer| {
+            if outer.strengths == [0; 4] {
+                return;
+            }
+            let average = (plane_qp(qp) + plane_qp(outer.qp) + 1) >> 1;
+            let Some(thresholds) = Thresholds::new(average, info.filter_offsets, depth) else {
+                return;
+            };
+            with_planes!(&mut picture.planes, planes => {
+                let samples = &mut planes[plane];
+                match (plane, edge.is_half) {
+                    (0, false) => edge.filter::<_, 16, 8>(samples, &thresholds, outer.strengths),
+                    (0, true) => edge.filter::<_, 8, 8>(samples, &thresholds, outer.strengths),
+                    (_, false) => edge.filter::<_, 8, 4>(samples, &thresholds, outer.strengths),
+                    (_, true) => edge.filter::<_, 4, 4>(samples, &thresholds, outer.strengths),
                 }
-                let other_qp = if edge > 0 { qp } else { outer_qp[direction] };
-                let average = (plane_qp(qp) + plane_qp(other_qp) + 1) >> 1;
-                let Some(thresholds) = Thresholds::new(average, info.filter_offsets, depth) else {
-                    continue;
-                };
-                let step = if direction == 0 { 1 } else { stride };
+            });
+        };
+        // Vertical edges from left to right, then horizontal ones downwards.
+        for (direction, side) in sides.into_iter().enumerate() {
+            let is_vertical = direction == 0;
+            let whole = Edge {
+                start: origin,
+                stride,
+                is_vertical,
+                is_half: false,
+            };
+            match side {
+                Side::One(outer) => {
+                    if let Some(outer) = outer {
+                        filter(whole, outer);
+                    }
+                }
+                Side::Two(outer) => {
+                    for (n, outer) in outer.into_iter().enumerate() {
+                        let Some(outer) = outer else { continue };
+                        // One half after the other or every second line.
+                        let (first_line, step) = if in_field { (n * size / 2, 1) } else { (n, 2) };
+                        let edge = Edge {
+                            start: origin + first_line * stride,
+                            stride: step * stride,
+                            is_vertical,
+                            is_half: is_vertical,
+                        };
+                        filter(edge, outer);
+                    }
+                }
+            }
+            for offset in (4..size).step_by(4) {
+                // Chroma has the edges of the luma samples it belongs to.
+                let strengths = inner[direction][offset * 4 / size];
+                let step = if is_vertical { 1 } else { stride };
                 let edge = Edge {
                     start: origin + offset * step,
-                    stride,
-                    is_vertical: direction == 0,
+                    ..whole
                 };
-                with_planes!(&mut picture.planes, planes => {
-                    if is_chroma {
-                        edge.filter::<_, 8, 4>(&mut planes[plane], &thresholds, strengths);
-                    } else {
-                        edge.filter::<_, 16, 8>(&mut planes[plane], &thresholds, strengths);
-                    }
-                });
+                filter(edge, Outer { strengths, qp });
             }
         }
     }
+}
+
+/// The same as [`edge_strengths`] for an outer edge between a field and a frame
+/// macroblock. `blocks` tells which blocks of them lie at each quarter.
+fn mixed_edge_strengths(
+    p: &Macroblock,
+    q: &Macroblock,
+    direction: usize,
+    blocks: &dyn Fn(usize) -> (usize, usize),
+) -> [u8; 4] {
+    if p.is_intra() || q.is_intra() {
+        return [if direction == 0 { 4 } else { 3 }; 4];
+    }
+    std::array::from_fn(|i| {
+        let (p_block, q_block) = blocks(i);
+        1 + u8::from(has_levels(p, p_block) || has_levels(q, q_block))
+    })
 }
 
 /// Derives bS for each quarter of an edge of `q` (clause 8.7.2.1). `p` is the
@@ -257,12 +383,15 @@ impl Thresholds {
 }
 
 /// An edge between two blocks.
+#[derive(Clone, Copy)]
 struct Edge {
     /// Index of the first sample after the edge, q0.
     start: usize,
     stride: usize,
     /// Whether it lies between columns, not between rows.
     is_vertical: bool,
+    /// Whether it is only half as long as a macroblock.
+    is_half: bool,
 }
 
 impl Edge {

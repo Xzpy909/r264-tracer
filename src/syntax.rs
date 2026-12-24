@@ -5,7 +5,8 @@ use crate::bits::BitReader;
 use crate::cabac::Cabac;
 use crate::cavlc::{self, Context};
 use crate::error::{Error, Result};
-use crate::macroblock::{Neighbours, SliceDecoder};
+use crate::macroblock::SliceDecoder;
+use crate::neighbours::{Beside, Neighbours};
 use crate::picture::{Kind, Macroblock};
 use crate::sample::qp_offset;
 use crate::slice::SliceType;
@@ -55,12 +56,6 @@ pub(crate) enum ResidualBlock {
     ChromaAc(usize, usize),
 }
 
-/// Values from the blocks to the left of and above a block.
-pub(crate) struct Beside<T> {
-    pub left: Option<T>,
-    pub above: Option<T>,
-}
-
 impl<T: Copy> Beside<T> {
     /// `condTermFlagA + weight * condTermFlagB`, where the flag is `missing`
     /// for a macroblock that is not available.
@@ -71,46 +66,10 @@ impl<T: Copy> Beside<T> {
 }
 
 impl<'a> SliceDecoder<'a> {
-    /// Looks up `value` beside a block. `block` is the raster position in a
-    /// square of `width` by `width` blocks that make up a macroblock.
-    pub(crate) fn beside<T>(
-        &self,
-        neighbours: &Neighbours,
-        current: &Macroblock,
-        block: usize,
-        width: usize,
-        value: impl Fn(&Macroblock, usize) -> T,
-    ) -> Beside<T> {
-        let other = |address: usize| &self.picture.macroblocks[address];
-        Beside {
-            left: if block % width > 0 {
-                Some(value(current, block - 1))
-            } else {
-                neighbours.a.map(|a| value(other(a), block + width - 1))
-            },
-            above: if block >= width {
-                Some(value(current, block - width))
-            } else {
-                neighbours
-                    .b
-                    .map(|b| value(other(b), block + width * (width - 1)))
-            },
-        }
-    }
-
-    /// The same for whole macroblocks.
-    fn macroblocks_beside(&self, neighbours: &Neighbours) -> Beside<&Macroblock> {
-        let other = |address: usize| &self.picture.macroblocks[address];
-        Beside {
-            left: neighbours.a.map(other),
-            above: neighbours.b.map(other),
-        }
-    }
-
     /// `mb_skip_flag`, which only CABAC has.
     pub(crate) fn skip_flag(&mut self, neighbours: &Neighbours) -> bool {
-        let increment = self
-            .macroblocks_beside(neighbours)
+        let increment = neighbours
+            .macroblocks_beside(self.picture)
             .increment(false, 1, |mb| mb.kind != Kind::Skipped);
         let first = if self.context.is_b() { 24 } else { 11 };
         match &mut self.entropy {
@@ -119,10 +78,22 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
+    /// `mb_field_decoding_flag`. The arguments tell whether there are field
+    /// macroblocks in the pair on the left and in the one above.
+    pub(crate) fn field_flag(&mut self, left: Option<bool>, above: Option<bool>) -> Result<bool> {
+        match &mut self.entropy {
+            Entropy::Cavlc(reader) => reader.flag(),
+            Entropy::Cabac(cabac) => {
+                let increment = Beside { left, above }.increment(false, 1, |is_field| is_field);
+                Ok(cabac.decision(70 + increment))
+            }
+        }
+    }
+
     /// `mb_type`.
     pub(crate) fn mb_type(&mut self, neighbours: &Neighbours) -> Result<u8> {
         let slice_type = self.context.slice_type;
-        let beside = self.macroblocks_beside(neighbours);
+        let beside = neighbours.macroblocks_beside(self.picture);
         let increment = match slice_type {
             SliceType::I => beside.increment(false, 1, |mb| {
                 !matches!(mb.kind, Kind::Intra4x4 | Kind::Intra8x8)
@@ -225,9 +196,11 @@ impl<'a> SliceDecoder<'a> {
         if max == 0 {
             return Ok(0);
         }
-        let increment = self
-            .beside(neighbours, current, block, 2, |mb, block| {
-                mb.ref_idx[list][block] > 0 && mb.direct_blocks >> block & 1 == 0
+        let increment = neighbours
+            .beside(self.picture, current, block, 2, |mb, block| {
+                // Indices of fields are twice as high as those of frames.
+                let zero = i8::from(mb.is_field && !current.is_field);
+                mb.ref_idx[list][block] > zero && mb.direct_blocks >> block & 1 == 0
             })
             .increment(false, 2, |above_zero| above_zero);
         match &mut self.entropy {
@@ -259,15 +232,21 @@ impl<'a> SliceDecoder<'a> {
         // The widest range any level allows is -2048 to 2047.75.
         const RANGE: std::ops::RangeInclusive<i32> = -16384..=16383;
 
-        let beside = self.beside(neighbours, current, block, 4, |mb, block| {
-            mb.vector_differences[list][block]
+        let beside = neighbours.beside(self.picture, current, block, 4, |mb, block| {
+            let [x, y] = mb.vector_differences[list][block].map(u32::from);
+            // Lines of a field are twice as far apart as those of a frame.
+            match (mb.is_field, current.is_field) {
+                (true, false) => [x, 2 * y],
+                (false, true) => [x, y / 2],
+                _ => [x, y],
+            }
         });
         let mut difference = [0; 2];
         for (component, value) in difference.iter_mut().enumerate() {
             *value = match &mut self.entropy {
                 Entropy::Cavlc(reader) => reader.se()?,
                 Entropy::Cabac(cabac) => {
-                    let size = |d: Option<[u8; 2]>| d.map_or(0, |d| u32::from(d[component]));
+                    let size = |d: Option<[u32; 2]>| d.map_or(0, |d| d[component]);
                     let increment = match size(beside.left) + size(beside.above) {
                         0..3 => 0,
                         3..33 => 1,
@@ -302,8 +281,8 @@ impl<'a> SliceDecoder<'a> {
 
     /// `intra_chroma_pred_mode`.
     pub(crate) fn intra_chroma_mode(&mut self, neighbours: &Neighbours) -> Result<u8> {
-        let increment = self
-            .macroblocks_beside(neighbours)
+        let increment = neighbours
+            .macroblocks_beside(self.picture)
             .increment(false, 1, |mb| mb.intra_chroma_mode != 0);
         match &mut self.entropy {
             Entropy::Cavlc(reader) => Ok(reader.ue_max(3, "intra_chroma_pred_mode")? as u8),
@@ -322,8 +301,8 @@ impl<'a> SliceDecoder<'a> {
 
     /// `transform_size_8x8_flag`.
     pub(crate) fn transform_8x8_flag(&mut self, neighbours: &Neighbours) -> Result<bool> {
-        let increment = self
-            .macroblocks_beside(neighbours)
+        let increment = neighbours
+            .macroblocks_beside(self.picture)
             .increment(false, 1, |mb| mb.transform_8x8);
         match &mut self.entropy {
             Entropy::Cavlc(reader) => reader.flag(),
@@ -347,8 +326,8 @@ impl<'a> SliceDecoder<'a> {
         }
         let mut partial = Macroblock::new(None);
         for block in 0..4 {
-            let increment = self
-                .beside(neighbours, &partial, block, 2, |mb, block| {
+            let increment = neighbours
+                .beside(self.picture, &partial, block, 2, |mb, block| {
                     mb.coded_block_pattern >> block & 1 == 0
                 })
                 .increment(false, 2, |is_zero| is_zero);
@@ -359,7 +338,7 @@ impl<'a> SliceDecoder<'a> {
             return Ok(partial.coded_block_pattern);
         }
         let chroma = |mb: &Macroblock| mb.coded_block_pattern >> 4;
-        let beside = self.macroblocks_beside(neighbours);
+        let beside = neighbours.macroblocks_beside(self.picture);
         let first = 77 + beside.increment(false, 2, |mb| chroma(mb) != 0);
         let second = 81 + beside.increment(false, 2, |mb| chroma(mb) == 2);
         let cabac = self.cabac();
@@ -464,7 +443,7 @@ impl<'a> SliceDecoder<'a> {
             ResidualBlock::ChromaDc(component) => (16 + 4 * component, 0, 2),
             ResidualBlock::ChromaAc(component, position) => (16 + 4 * component, position, 2),
         };
-        let counts = self.beside(neighbours, current, position, width, |mb, position| {
+        let counts = neighbours.beside(self.picture, current, position, width, |mb, position| {
             mb.total_coeff[first + position]
         });
         // Bit of a DC block in `coded_dc`.
@@ -491,9 +470,11 @@ impl<'a> SliceDecoder<'a> {
                 // and those outside the slice as 1 for intra macroblocks.
                 let missing = current.is_intra();
                 let increment = match dc_bit {
-                    Some(bit) => self
-                        .macroblocks_beside(neighbours)
-                        .increment(missing, 2, |mb| mb.coded_dc >> bit & 1 == 1),
+                    Some(bit) => {
+                        neighbours
+                            .macroblocks_beside(self.picture)
+                            .increment(missing, 2, |mb| mb.coded_dc >> bit & 1 == 1)
+                    }
                     None => counts.increment(missing, 2, |count| count > 0),
                 };
                 let category = match block {

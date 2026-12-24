@@ -1,6 +1,8 @@
 //! What the macroblocks of a slice need to know about it.
 
-use crate::dpb::{Reference, distance_scale};
+use std::sync::Arc;
+
+use crate::dpb::{OrderCount, Reference, distance_scale};
 use crate::error::{Error, Result};
 use crate::inter::Weights;
 use crate::pps::Pps;
@@ -12,13 +14,15 @@ use crate::transform::Scan;
 /// Reference lists 0 and 1. Entries without a picture are `None`.
 pub(crate) type ReferenceLists = [Vec<Option<Reference>>; 2];
 
+#[derive(Clone)]
 pub(crate) struct SliceContext {
     pub slice_type: SliceType,
     /// Empty for lists that the slice type does not have.
     pub references: ReferenceLists,
-    /// Picture order count of the current picture.
+    /// Picture order count of the current picture, or of the field that a field
+    /// macroblock belongs to.
     pub poc: i32,
-    /// Which field of the frame it is, or `None` for a whole frame.
+    /// Which field of the frame that is, or `None` for a whole frame.
     pub parity: Option<usize>,
     pub scan: &'static Scan,
     pub direct_spatial: bool,
@@ -28,14 +32,15 @@ pub(crate) struct SliceContext {
     /// Whether there is chroma at all.
     pub has_chroma: bool,
     pub transform_8x8_mode: bool,
-    pub level_scale: LevelScale,
+    pub level_scale: Arc<LevelScale>,
     weighting: Weighting,
 }
 
 /// How the predictions from the lists are weighted (clause 8.4.2.3).
+#[derive(Clone)]
 enum Weighting {
     Default,
-    Explicit(PredWeightTable),
+    Explicit(Arc<PredWeightTable>),
     Implicit,
 }
 
@@ -45,10 +50,10 @@ impl SliceContext {
         pps: &Pps,
         header: &SliceHeader,
         references: ReferenceLists,
-        poc: i32,
+        order_count: OrderCount,
     ) -> SliceContext {
         let weighting = match &header.pred_weight_table {
-            Some(table) => Weighting::Explicit(table.clone()),
+            Some(table) => Weighting::Explicit(Arc::new(table.clone())),
             None if header.slice_type == SliceType::B && pps.weighted_bipred_idc == 2 => {
                 Weighting::Implicit
             }
@@ -57,7 +62,7 @@ impl SliceContext {
         SliceContext {
             slice_type: header.slice_type,
             references,
-            poc,
+            poc: order_count.frame(),
             parity: header.parity(),
             scan: Scan::new(header.field_pic_flag),
             direct_spatial: header.direct_spatial_mv_pred_flag,
@@ -66,9 +71,39 @@ impl SliceContext {
             constrained_intra_pred: pps.constrained_intra_pred_flag,
             has_chroma: sps.chroma_array_type() != 0,
             transform_8x8_mode: pps.transform_8x8_mode_flag,
-            level_scale: LevelScale::new(sps.scaling_matrix.as_ref(), pps.scaling_matrix.as_ref()),
+            level_scale: Arc::new(LevelScale::new(
+                sps.scaling_matrix.as_ref(),
+                pps.scaling_matrix.as_ref(),
+            )),
             weighting,
         }
+    }
+
+    /// What changes for field macroblocks in a frame. Their references are the
+    /// fields of those of the slice: first the one of the same parity, then the
+    /// other one (clause 8.4.2.1).
+    pub fn for_fields(&self, order_count: OrderCount) -> [SliceContext; 2] {
+        [0, 1].map(|parity| {
+            let fields_of = |reference: &Option<Reference>| {
+                [parity, 1 - parity].map(|parity| reference.as_ref().map(|r| r.field(parity)))
+            };
+            let mut context = self.clone();
+            context.references = [0, 1].map(|list: usize| {
+                let frames = self.references[list].iter();
+                frames.flat_map(fields_of).collect()
+            });
+            context.poc = order_count.field(parity);
+            context.parity = Some(parity);
+            context.scan = Scan::new(true);
+            if let Weighting::Explicit(table) = &mut context.weighting {
+                // Both fields have the weights of the frame.
+                let table = Arc::make_mut(table);
+                for list in &mut table.weights {
+                    *list = list.iter().flat_map(|weights| [*weights; 2]).collect();
+                }
+            }
+            context
+        })
     }
 
     pub fn is_b(&self) -> bool {

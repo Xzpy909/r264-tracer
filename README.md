@@ -16,7 +16,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 |---|---|
 | Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
 | Pictures | 4:2:0 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
-| Interlaced video | Frames coded as a whole or as two fields, but not yet with a choice for each pair of macroblocks (MBAFF) |
+| Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
 | Transform | 4x4 and 8x8, with scaling matrices |
@@ -26,8 +26,8 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Slices | Several per picture, in any order |
 | Deblocking | Complete for the above |
 
-That covers ordinary Baseline video, and Main, High and High 10 video without
-MBAFF, which is what **most video files** contain. Everything else is reported as
+That covers ordinary Baseline video, and Main, High and High 10 video, which is
+what **most video files** contain. Everything else is reported as
 `Error::Unsupported`. All parameter sets and slice headers are parsed already,
 also for features that are not decoded.
 
@@ -48,8 +48,8 @@ frame is not in the stream, the frame shows the other one with its lines doubled
    macroblocks.
 6. **Speed** (done): benchmarks and tuning, threads.
 7. **Later**: 10-bit video (done), pictures from MP4 and MKV files (done),
-   interlaced video (done except for MBAFF), and the Baseline features that are
-   rare in practice (slice groups, redundant slices).
+   interlaced video (done), and the Baseline features that are rare in practice
+   (slice groups, redundant slices).
 
 ## Use
 
@@ -118,17 +118,17 @@ Larger tests run on request. Two compare with FFmpeg:
 cargo test --release matches_ffmpeg -- --ignored
 ```
 
-- `tests/ffmpeg_sweep.rs` encodes 1892 small streams with x264 at different
+- `tests/ffmpeg_sweep.rs` encodes 2828 small streams with x264 at different
   quantizers, slice layouts, prediction and filter settings.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures,
-  fields and prediction weights.
+  fields, pairs of macroblocks and prediction weights.
 
 `tests/conformance.rs` checks the official conformance streams, which have to be
-downloaded first. All that use only supported features match: 103 of the 135 in
-the main set and 37 of the 51 tested in the High profile set. Seven High 10
-streams come without decoded frames, and match FFmpeg. Most of the others use
-MBAFF.
+downloaded first. All that use only supported features match: 130 of the 135 in
+the main set and 46 of the 51 tested in the High profile set. Nine High 10
+streams come without decoded frames, and match FFmpeg. The others use slice
+groups, SP slices or 4:2:2 chroma.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:

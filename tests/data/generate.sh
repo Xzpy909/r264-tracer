@@ -21,6 +21,8 @@ encode main-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=2:b-adapt=0:cabac=0
 encode high 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:8x8dct=1:partitions=all:cqm=jvt:direct=spatial high
 encode high-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=1:b-adapt=0:cabac=0:8x8dct=1:partitions=all:direct=temporal high
 encode high10 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:partitions=all:direct=temporal:weightp=2 high10 yuv420p10le
+encode interlaced 8 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 28 tff=1:slices=2:keyint=8:bframes=2:b-adapt=0:ref=2:partitions=all:direct=temporal high
+encode interlaced-cavlc 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 30 bff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=spatial high
 
 for stream in *.h264; do
     # Without chroma in the stream, FFmpeg leaves some values in its planes.

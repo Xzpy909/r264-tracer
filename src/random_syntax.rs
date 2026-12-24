@@ -14,6 +14,7 @@ use crate::cabac::{Cabac, Contexts, next_context, range_lps};
 use crate::dpb::{Dpb, picture_number};
 use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalUnit};
+use crate::neighbours::{Neighbours, Usable};
 use crate::picture::{Kind, Macroblock, Picture, SliceInfo};
 use crate::pps::Pps;
 use crate::sample::qp_offset;
@@ -297,6 +298,9 @@ struct PictureKind {
     is_reference: bool,
     frame_num: u32,
     order: u32,
+    /// How much later the bottom field of a frame is shown than the top field,
+    /// if the header tells.
+    delta_bottom: Option<i32>,
     marking: Bits,
 }
 
@@ -387,7 +391,8 @@ impl<'a> Generator<'a> {
         bits.ue(WIDTH_IN_MBS - 1);
         let is_interlaced = is_main && random.below(2) == 1;
         if is_interlaced {
-            bits.ue(HEIGHT_IN_PAIRS - 1).u(1, 0).u(1, 0);
+            let has_pairs = random.below(2) as u32;
+            bits.ue(HEIGHT_IN_PAIRS - 1).u(1, 0).u(1, has_pairs);
         } else {
             bits.ue(HEIGHT_IN_MBS - 1).u(1, 1);
         }
@@ -465,7 +470,9 @@ impl<'a> Generator<'a> {
             }
         };
         let (cabac, weighted, weighted_b) = (below(4).min(1), below(2), below(3));
-        bits.ue(0).ue(0).u(1, cabac).u(1, 0).ue(0).ue(0).ue(0);
+        let has_delta = !self.sps.frame_mbs_only_flag && below(2) == 1;
+        bits.ue(0).ue(0).u(1, cabac).u(1, has_delta.into());
+        bits.ue(0).ue(0).ue(0);
         bits.u(1, weighted).u(2, weighted_b);
         bits.se(0).se(0).se(self.random.below(25) as i32 - 12);
         bits.u(1, 1).u(1, self.random.below(2) as u32).u(1, 0);
@@ -540,6 +547,7 @@ impl<'a> Generator<'a> {
             is_reference,
             frame_num,
             order: order % (1 << LOG2_MAX_ORDER),
+            delta_bottom: (has_delta && parity.is_none()).then(|| self.random.below(3) as i32 - 1),
             marking: Bits::default(),
         };
 
@@ -582,7 +590,9 @@ impl<'a> Generator<'a> {
 
         // One to three slices.
         let height_in_mbs = self.sps.frame_height_in_mbs() >> u32::from(parity.is_some());
-        let total = (WIDTH_IN_MBS * height_in_mbs) as usize;
+        let has_pairs = self.sps.mb_adaptive_frame_field_flag && parity.is_none();
+        let step = 1 + usize::from(has_pairs);
+        let total = (WIDTH_IN_MBS * height_in_mbs) as usize / step;
         let mut starts = vec![0, total];
         for _ in 0..self.random.below(3) {
             starts.push(self.random.below(total as u64) as usize);
@@ -643,10 +653,11 @@ impl<'a> Generator<'a> {
                 bits.se(self.random.below(13) as i32 - 6);
             }
             let (header, _) = self.parse(&kind, &bits, &pps);
-            let poc = order_count.frame();
             let references = dpb.reference_lists(&self.sps, &header, order_count);
-            let context = SliceContext::new(&self.sps, &pps, &header, references, poc);
-            self.macroblocks(&header, &pps, &context, range[0]..range[1], &mut bits);
+            let context = SliceContext::new(&self.sps, &pps, &header, references, order_count);
+            let fields = has_pairs.then(|| context.for_fields(order_count));
+            let range = range[0] * step..range[1] * step;
+            self.macroblocks(&header, &pps, &context, fields.as_ref(), range, &mut bits);
             self.nal(kind.nal_header(), &bits);
         }
         if parity.is_some() && first_field.is_none() {
@@ -676,6 +687,9 @@ impl<'a> Generator<'a> {
         }
         if matches!(self.sps.pic_order_cnt, PicOrderCntType::Lsb { .. }) {
             bits.u(LOG2_MAX_ORDER, kind.order);
+            if let Some(delta) = kind.delta_bottom {
+                bits.se(delta);
+            }
         }
         bits
     }
@@ -1011,12 +1025,14 @@ impl<'a> Generator<'a> {
         panic!("no valid marking found");
     }
 
-    /// Appends random macroblocks to a slice header.
+    /// Appends random macroblocks to a slice header. `fields` is the context of
+    /// field macroblocks if there are pairs.
     fn macroblocks(
         &mut self,
         header: &SliceHeader,
         pps: &Pps,
         context: &SliceContext,
+        fields: Option<&[SliceContext; 2]>,
         range: Range<usize>,
         slice: &mut Bits,
     ) {
@@ -1026,46 +1042,120 @@ impl<'a> Generator<'a> {
         let qp = header.slice_qp;
         if pps.entropy_coding_mode_flag {
             let contexts = slice_contexts(header);
-            let bins = self.cabac_macroblocks(&mut picture, number, context, range, qp, contexts);
-            Encoder::encode(slice, contexts, &bins);
+            let mut cabac = Cabac::new(BitReader::new(&[0; 2]), contexts).unwrap();
+            cabac.script = Some(Script {
+                random: Random(1 + self.random.next()),
+                ones_in_16: 0,
+                bins: Vec::new(),
+            });
+            let entropy = Entropy::Cabac(cabac);
+            let mut decoder = SliceDecoder::new(&mut picture, number, context, entropy, qp);
+            decoder.field_contexts = fields;
+            if fields.is_some() {
+                self.cabac_pairs(&mut decoder, context, range);
+            } else {
+                self.cabac_macroblocks(&mut decoder, range);
+            }
+            Encoder::encode(slice, contexts, &script(&mut decoder).bins);
+        } else if fields.is_some() {
+            self.cavlc_pairs(&mut picture, number, context, fields, range, qp, slice);
         } else {
             self.cavlc_macroblocks(&mut picture, number, context, range, qp, slice);
         }
     }
 
-    fn cabac_macroblocks(
+    fn cabac_macroblocks(&mut self, decoder: &mut SliceDecoder, range: Range<usize>) {
+        let context = decoder.context;
+        for address in range.clone() {
+            let before = (decoder.qp, decoder.previous_qp_changed);
+            let start = script(decoder).bins.len();
+            loop {
+                script(decoder).ones_in_16 = 5 + self.random.below(8);
+                let result = decoder.decode_at(address, SliceDecoder::cabac_macroblock);
+                if is_usable(decoder.picture, context, &[address], result.is_ok()) {
+                    break;
+                }
+                (decoder.qp, decoder.previous_qp_changed) = before;
+                script(decoder).bins.truncate(start);
+            }
+            let is_last = address + 1 == range.end;
+            script(decoder).bins.push(Bin::Terminate(is_last));
+        }
+    }
+
+    /// The same for pairs of field or frame macroblocks.
+    fn cabac_pairs(
+        &mut self,
+        decoder: &mut SliceDecoder,
+        context: &SliceContext,
+        range: Range<usize>,
+    ) {
+        for first in range.clone().step_by(2) {
+            let addresses = [0, 1].map(|i| decoder.picture.address(first + i));
+            let before = (decoder.qp, decoder.previous_qp_changed);
+            let start = script(decoder).bins.len();
+            loop {
+                script(decoder).ones_in_16 = 5 + self.random.below(8);
+                let result = decoder.next_pair(&mut first.clone());
+                if is_usable(decoder.picture, context, &addresses, result.is_ok()) {
+                    break;
+                }
+                (decoder.qp, decoder.previous_qp_changed) = before;
+                script(decoder).bins.truncate(start);
+            }
+            let is_last = first + 2 == range.end;
+            script(decoder).bins.push(Bin::Terminate(is_last));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cavlc_pairs(
         &mut self,
         picture: &mut Picture,
         number: u32,
         context: &SliceContext,
+        fields: Option<&[SliceContext; 2]>,
         range: Range<usize>,
-        qp: i8,
-        contexts: Contexts,
-    ) -> Vec<Bin> {
-        let mut cabac = Cabac::new(BitReader::new(&[0; 2]), contexts).unwrap();
-        cabac.script = Some(Script {
-            random: Random(1 + self.random.next()),
-            ones_in_16: 0,
-            bins: Vec::new(),
-        });
-        let entropy = Entropy::Cabac(cabac);
-        let mut decoder = SliceDecoder::new(picture, number, context, entropy, qp);
-        for address in range.clone() {
-            let before = (decoder.qp, decoder.previous_qp_changed);
-            let start = script(&mut decoder).bins.len();
+        mut qp: i8,
+        slice: &mut Bits,
+    ) {
+        let mut skip_run = None;
+        for first in range.step_by(2) {
+            let addresses = [0, 1].map(|i| picture.address(first + i));
+            let start = slice.0.len();
             loop {
-                script(&mut decoder).ones_in_16 = 5 + self.random.below(8);
-                let result = decoder.decode_at(address, SliceDecoder::cabac_macroblock);
-                if is_usable(decoder.picture, context, address, result.is_ok()) {
+                self.random_bits(slice, 24_000);
+                let data = slice.pack(true);
+                let mut reader = BitReader::new(&data);
+                reader.skip(start as u32).unwrap();
+                let entropy = Entropy::Cavlc(reader);
+                let mut decoder = SliceDecoder::new(picture, number, context, entropy, qp);
+                decoder.field_contexts = fields;
+                decoder.skip_run = skip_run;
+                let result = decoder.next_pair(&mut first.clone());
+                let Entropy::Cavlc(reader) = &decoder.entropy else {
+                    unreachable!()
+                };
+                let (end, new_qp, new_run) = (reader.position(), decoder.qp, decoder.skip_run);
+                slice.0.truncate(start);
+                // A run that goes on could lead to a pair that is not usable.
+                let is_ok = result.is_ok() && new_run.unwrap_or(0) == 0;
+                if is_usable(picture, context, &addresses, is_ok) {
+                    append_bits(slice, &data, start..end);
+                    (qp, skip_run) = (new_qp, new_run);
                     break;
                 }
-                (decoder.qp, decoder.previous_qp_changed) = before;
-                script(&mut decoder).bins.truncate(start);
             }
-            let is_last = address + 1 == range.end;
-            script(&mut decoder).bins.push(Bin::Terminate(is_last));
         }
-        std::mem::take(&mut script(&mut decoder).bins)
+    }
+
+    fn random_bits(&mut self, bits: &mut Bits, count: usize) {
+        // The more zeros, the longer the codes.
+        let zeros_in_16 = 7 + self.random.below(7);
+        for _ in 0..count {
+            let bit = self.random.below(16) >= zeros_in_16;
+            bits.0.push(if bit { '1' } else { '0' });
+        }
     }
 
     fn cavlc_macroblocks(
@@ -1085,7 +1175,7 @@ impl<'a> Generator<'a> {
                     let entropy = Entropy::Cavlc(BitReader::new(&[]));
                     let result = SliceDecoder::new(picture, number, context, entropy, qp)
                         .decode_at(address, SliceDecoder::skipped_macroblock);
-                    if !is_usable(picture, context, address, result.is_ok()) {
+                    if !is_usable(picture, context, &[address], result.is_ok()) {
                         break;
                     }
                     address += 1;
@@ -1098,12 +1188,7 @@ impl<'a> Generator<'a> {
             }
             let start = slice.0.len();
             loop {
-                // The more zeros, the longer the codes.
-                let zeros_in_16 = 7 + self.random.below(7);
-                for _ in 0..12_000 {
-                    let bit = self.random.below(16) >= zeros_in_16;
-                    slice.0.push(if bit { '1' } else { '0' });
-                }
+                self.random_bits(slice, 12_000);
                 let data = slice.pack(true);
                 let mut reader = BitReader::new(&data);
                 reader.skip(start as u32).unwrap();
@@ -1115,11 +1200,8 @@ impl<'a> Generator<'a> {
                 };
                 let (end, new_qp) = (reader.position(), decoder.qp);
                 slice.0.truncate(start);
-                if is_usable(picture, context, address, result.is_ok()) {
-                    for i in start..end {
-                        let bit = data[i / 8] >> (7 - i % 8) & 1;
-                        slice.0.push(char::from(b'0' + bit));
-                    }
+                if is_usable(picture, context, &[address], result.is_ok()) {
+                    append_bits(slice, &data, start..end);
                     qp = new_qp;
                     break;
                 }
@@ -1133,6 +1215,13 @@ fn script<'a>(decoder: &'a mut SliceDecoder) -> &'a mut Script {
     match &mut decoder.entropy {
         Entropy::Cabac(cabac) => cabac.script.as_mut().unwrap(),
         Entropy::Cavlc(_) => unreachable!(),
+    }
+}
+
+fn append_bits(bits: &mut Bits, data: &[u8], range: Range<usize>) {
+    for i in range {
+        let bit = data[i / 8] >> (7 - i % 8) & 1;
+        bits.0.push(char::from(b'0' + bit));
     }
 }
 
@@ -1157,19 +1246,29 @@ fn write_operation(bits: &mut Bits, operation: MarkingOperation) {
     };
 }
 
-/// Whether a macroblock can stay in the stream. Takes it out of the picture
-/// if not.
-fn is_usable(picture: &mut Picture, context: &SliceContext, address: usize, is_ok: bool) -> bool {
-    let in_range = picture.macroblocks[address]
-        .vectors
-        .iter()
-        .flatten()
-        .all(|v| v.x.abs() < 8000 && v.y.abs() < 2000);
+/// Whether some new macroblocks can stay in the stream. Takes them out of the
+/// picture if not.
+fn is_usable(
+    picture: &mut Picture,
+    context: &SliceContext,
+    addresses: &[usize],
+    is_ok: bool,
+) -> bool {
+    let any = |test: &dyn Fn(&Macroblock) -> bool| {
+        let mut all = addresses.iter().map(|&at| &picture.macroblocks[at]);
+        all.any(test)
+    };
+    let is_far = |mb: &Macroblock| {
+        let mut vectors = mb.vectors.iter().flatten();
+        vectors.any(|v| v.x.abs() >= 8000 || v.y.abs() >= 2000)
+    };
+    let in_range = !any(&is_far);
+    let is_pcm = any(&|mb| mb.kind == Kind::Pcm);
+    let is_direct = any(&|mb| mb.direct_blocks != 0);
     let damaged = std::mem::take(&mut picture.uses_damaged_reference);
     let depths = picture.bit_depths;
     // The levels of both components count, so the lower depth decides.
     let limit = 1 << (7 + depths.luma.min(depths.chroma));
-    let is_pcm = picture.macroblocks[address].kind == Kind::Pcm;
     let is_filtered = |slice: &SliceInfo| slice.disable_deblocking_filter_idc != 1;
     let deblocks = picture.slices.last().is_some_and(is_filtered);
     let is_pcm_wrong = is_pcm && deblocks && depths.luma > 8;
@@ -1179,17 +1278,33 @@ fn is_usable(picture: &mut Picture, context: &SliceContext, address: usize, is_o
         Some(Some(r)) => r.parity.is_some() && r.poc.abs_diff(context.poc) <= 1,
         _ => false,
     };
-    let is_direct_wrong =
-        starts_from_first_field && picture.macroblocks[address].direct_blocks != 0;
+    let is_direct_wrong = starts_from_first_field && is_direct;
+    // For the sample above and to the left of an 8x8 block, FFmpeg looks at the
+    // wrong one of two macroblocks on the left.
+    let is_corner_wrong = |&address: &usize| {
+        let mb = &picture.macroblocks[address];
+        let Some(slice) = mb.slice.filter(|_| mb.kind == Kind::Intra8x8) else {
+            return false;
+        };
+        let neighbours = Neighbours::new(picture, slice, address, mb.is_field);
+        let usable = Usable::new(&neighbours, |other| {
+            !context.constrained_intra_pred || picture.macroblocks[other].is_intra()
+        });
+        usable.left_middle != usable.left[1]
+    };
+    let is_corner_wrong = addresses.iter().any(is_corner_wrong);
     let is_usable = LARGEST_MAGNITUDE.take() < limit
         && is_ok
         && in_range
         && !damaged
         && !is_pcm_wrong
-        && !is_direct_wrong;
+        && !is_direct_wrong
+        && !is_corner_wrong;
     if !is_usable {
-        picture.blank(address);
-        picture.macroblocks[address] = Macroblock::new(None);
+        for &address in addresses {
+            picture.blank(address);
+            picture.macroblocks[address] = Macroblock::new(None);
+        }
     }
     is_usable
 }

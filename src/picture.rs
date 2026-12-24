@@ -33,6 +33,9 @@ pub(crate) enum Kind {
 pub(crate) struct Macroblock {
     /// Index into [`Picture::slices`], or `None` until it has been decoded.
     pub slice: Option<u32>,
+    /// Whether it is a field macroblock in a frame: one of a pair in which
+    /// each macroblock has the lines of one field.
+    pub is_field: bool,
     pub kind: Kind,
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
     pub qp: i8,
@@ -70,6 +73,7 @@ impl Macroblock {
     pub fn new(slice: Option<u32>) -> Macroblock {
         Macroblock {
             slice,
+            is_field: false,
             kind: Kind::Inter,
             qp: 0,
             total_coeff: [0; 24],
@@ -112,8 +116,13 @@ pub(crate) struct Picture {
     /// For the user.
     pub timestamp: Option<i64>,
     pub width_in_mbs: usize,
+    /// Whether macroblocks come in pairs, one above the other, that can be
+    /// field or frame macroblocks (`MbaffFrameFlag`).
+    pub has_pairs: bool,
     pub bit_depths: BitDepths,
     pub planes: Planes,
+    /// In rows. The macroblocks of a pair have the same places whether they are
+    /// field macroblocks, the top field first, or frame macroblocks.
     pub macroblocks: Vec<Macroblock>,
     pub slices: Vec<SliceInfo>,
     /// Whether it was predicted from stand-ins for missing pictures.
@@ -123,10 +132,10 @@ pub(crate) struct Picture {
     publisher: Publisher,
     /// Number of macroblock rows that went through the deblocking filter.
     deblocked_rows: usize,
-    /// All macroblocks before this address are decoded. `None` if rows are not
-    /// to be published before the end.
+    /// How many macroblocks from the start are decoded, in decoding order.
+    /// `None` if rows are not to be published before the end.
     complete_to: Option<usize>,
-    /// Where the next slice starts. Macroblocks from there on that are decoded
+    /// Where the next slice starts, counted the same way. Macroblocks from there on that are decoded
     /// already do not count, because the slice will replace them.
     slice_limit: usize,
 }
@@ -145,6 +154,7 @@ impl Picture {
         let count = width_in_mbs * height_in_mbs;
         let bit_depths = sps.bit_depths();
         let has_fields = !sps.frame_mbs_only_flag && !is_field;
+        let has_pairs = sps.mb_adaptive_frame_field_flag && !is_field;
         let size = (width_in_mbs * 16, height_in_mbs * 16);
         let shared = SharedPicture::new(size, bit_depths, in_chunks, has_fields);
         Picture {
@@ -153,6 +163,7 @@ impl Picture {
             order_count,
             timestamp,
             width_in_mbs,
+            has_pairs,
             bit_depths,
             planes: Planes::grey(count * 256, bit_depths),
             macroblocks: vec![Macroblock::new(None); count],
@@ -176,15 +187,35 @@ impl Picture {
         self.slices.len() as u32 - 1
     }
 
-    /// Takes back macroblocks of an earlier slice from the one at `address` on,
-    /// where another slice starts. The earlier one was damaged and went on
-    /// after its end.
-    pub fn make_room(&mut self, address: usize) {
-        let slice = self.macroblocks.get(address).and_then(|mb| mb.slice);
+    /// How many macroblocks come before a slice in decoding order.
+    pub fn start_of(&self, header: &SliceHeader) -> usize {
+        let step = 1 + usize::from(self.has_pairs);
+        (header.first_mb_in_slice as usize).saturating_mul(step)
+    }
+
+    /// The address of a macroblock, which tells its place, from its number in
+    /// decoding order.
+    pub fn address(&self, number: usize) -> usize {
+        if !self.has_pairs {
+            return number;
+        }
+        let (pair, width) = (number / 2, self.width_in_mbs);
+        (pair / width * 2 + number % 2) * width + pair % width
+    }
+
+    /// Takes back macroblocks of an earlier slice from the one with a certain
+    /// number on, where another slice starts. The earlier one was damaged and
+    /// went on after its end.
+    pub fn make_room(&mut self, number: usize) {
+        if number >= self.macroblocks.len() {
+            return;
+        }
+        let slice = self.macroblocks[self.address(number)].slice;
         if slice.is_some() {
-            for mb in &mut self.macroblocks[address..] {
-                if mb.slice == slice {
-                    *mb = Macroblock::new(None);
+            for number in number..self.macroblocks.len() {
+                let address = self.address(number);
+                if self.macroblocks[address].slice == slice {
+                    self.macroblocks[address] = Macroblock::new(None);
                 }
             }
         }
@@ -195,7 +226,22 @@ impl Picture {
         self.width_in_mbs * if plane == 0 { 16 } else { 8 }
     }
 
-    /// Index of a macroblock's first sample in a plane, and the stride.
+    /// Index of the first sample of a macroblock in a plane, and the distance
+    /// between its rows.
+    pub fn lines_of(&self, address: usize, plane: usize) -> (usize, usize) {
+        let (at, stride) = self.origin(address, plane);
+        if !self.macroblocks[address].is_field {
+            return (at, stride);
+        }
+        let size = if plane == 0 { 16 } else { 8 };
+        // The bottom field starts one line below the top field.
+        let is_bottom = address / self.width_in_mbs % 2 == 1;
+        let back = if is_bottom { (size - 1) * stride } else { 0 };
+        (at - back, 2 * stride)
+    }
+
+    /// Index of the first sample in a plane at the place of a macroblock, and
+    /// the stride. For field macroblocks see [`Picture::lines_of`].
     pub fn origin(&self, address: usize, plane: usize) -> (usize, usize) {
         let size = if plane == 0 { 16 } else { 8 };
         let stride = self.stride(plane);
@@ -207,7 +253,7 @@ impl Picture {
     pub fn blank(&mut self, address: usize) {
         for plane in 0..3 {
             let size = if plane == 0 { 16 } else { 8 };
-            let (at, stride) = self.origin(address, plane);
+            let (at, stride) = self.lines_of(address, plane);
             let grey = grey(self.bit_depths.of_plane(plane));
             with_planes!(&mut self.planes, planes => {
                 for y in 0..size {
@@ -237,33 +283,35 @@ impl Picture {
         self.complete_to = Some(0);
     }
 
-    /// Prepares for a slice that starts at the macroblock `first`. `next` is
-    /// the first one of the slice after it.
+    /// Prepares for a slice that starts at the macroblock with the number
+    /// `first`. `next` is that of the slice after it.
     pub fn start_slice(&mut self, first: usize, next: Option<usize>) {
         self.slice_limit = next.unwrap_or(self.macroblocks.len());
         // After a loss, the rest has to wait for concealment.
         self.complete_to = self.complete_to.filter(|&end| first <= end).map(|_| first);
     }
 
-    /// Takes note that the current slice is decoded up to an address, and
-    /// publishes rows that are finished.
-    pub fn advance(&mut self, address: usize) {
+    /// Takes note that the current slice is decoded up to the macroblock with a
+    /// certain number, and publishes rows that are finished.
+    pub fn advance(&mut self, number: usize) {
         let Some(complete_to) = &mut self.complete_to else {
             return;
         };
-        *complete_to = address;
-        let rows = address.min(self.slice_limit) / self.width_in_mbs;
+        *complete_to = number;
+        // Pairs are complete two rows at a time.
+        let step = 1 + usize::from(self.has_pairs);
+        let rows = number.min(self.slice_limit) / (self.width_in_mbs * step) * step;
         // Intra prediction needs the samples of the last row as they were
         // before deblocking.
-        if self.deblocked_rows + 2 > rows {
+        if self.deblocked_rows + 2 * step > rows {
             return;
         }
-        while self.deblocked_rows + 2 <= rows {
-            deblock::deblock_row(self, self.deblocked_rows);
-            self.deblocked_rows += 1;
+        while self.deblocked_rows + 2 * step <= rows {
+            deblock::deblock_rows(self, self.deblocked_rows);
+            self.deblocked_rows += step;
         }
-        // The next row still changes the last lines.
-        let lines = self.deblocked_rows * 16 - 3;
+        // The next row still changes the last lines, three in each field.
+        let lines = self.deblocked_rows * 16 - 3 * step;
         self.publisher
             .publish(&self.planes, &self.macroblocks, lines);
     }
@@ -276,8 +324,9 @@ impl Picture {
             .iter()
             .filter(|mb| mb.slice.is_none())
             .count();
-        for row in self.deblocked_rows..self.macroblocks.len() / self.width_in_mbs {
-            deblock::deblock_row(&mut self, row);
+        let rows = self.macroblocks.len() / self.width_in_mbs;
+        for row in (self.deblocked_rows..rows).step_by(1 + usize::from(self.has_pairs)) {
+            deblock::deblock_rows(&mut self, row);
         }
         conceal::conceal(&mut self, references);
         self.publisher.publish_rest(self.planes, self.macroblocks);
