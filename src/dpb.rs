@@ -575,6 +575,14 @@ impl Dpb {
         }
         numbers
     }
+
+    /// Whether two reference pictures have the same `frame_num`.
+    pub fn shares_frame_num(&self) -> bool {
+        let references = self.with_marking(|marking| marking != Marking::Unused);
+        let mut numbers: Vec<_> = references.map(|entry| entry.frame_num).collect();
+        numbers.sort();
+        numbers.windows(2).any(|pair| pair[0] == pair[1])
+    }
 }
 
 /// `PicNum` of a short-term frame, which equals `FrameNumWrap`.

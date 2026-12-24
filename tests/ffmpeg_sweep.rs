@@ -90,6 +90,31 @@ const MAIN: [(u32, &str); 14] = [
     ),
 ];
 
+/// The same for the High profile, which has the 8x8 transform.
+const HIGH: [(u32, &str); 12] = [
+    (3, "keyint=1"),
+    (3, "keyint=1:cabac=0:slices=3"),
+    (3, "keyint=1:partitions=i8x8:cqm=jvt"),
+    (
+        3,
+        "keyint=1:cabac=0:constrained-intra=1:cqm=jvt:partitions=all",
+    ),
+    (8, "bframes=0:ref=2:partitions=all:cabac=0"),
+    (8, "bframes=3:b-adapt=0:ref=3:partitions=all"),
+    (8, "bframes=3:b-adapt=0:ref=3:cabac=0:direct=temporal"),
+    (8, "bframes=2:b-adapt=0:cqm=jvt:subme=9:direct=spatial"),
+    (8, "bframes=2:b-adapt=0:cqm=jvt:cabac=0"),
+    (8, "bframes=2:b-adapt=0:slice-max-mbs=7:deblock=3,3"),
+    (
+        8,
+        "bframes=0:ref=2:constrained-intra=1:partitions=i8x8,p8x8",
+    ),
+    (
+        8,
+        "bframes=1:b-adapt=0:aq-mode=2:aq-strength=3:no-dct-decimate=1",
+    ),
+];
+
 #[test]
 #[ignore = "needs ffmpeg with libx264"]
 fn matches_ffmpeg() {
@@ -105,6 +130,9 @@ fn matches_ffmpeg() {
                     }
                     for (frames, options) in MAIN {
                         compare(source, frames, qp, "main", options, &path);
+                    }
+                    for (frames, options) in HIGH {
+                        compare(source, frames, qp, "high", options, &path);
                     }
                 }
             });

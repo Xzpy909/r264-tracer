@@ -22,6 +22,13 @@ const INTER_CBP: [u8; 48] = [
     36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
+/// The same without chroma (ChromaArrayType 0), first for intra macroblocks
+/// and then for inter ones.
+const LUMA_CBP: [[u8; 16]; 2] = [
+    [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9],
+    [0, 1, 2, 4, 8, 3, 5, 10, 12, 15, 7, 11, 13, 14, 6, 9],
+];
+
 /// The entropy decoder of a slice.
 #[allow(clippy::large_enum_variant)] // There is only one at a time.
 pub(crate) enum Entropy<'a> {
@@ -38,6 +45,9 @@ pub(crate) enum ResidualBlock {
     LumaAc(usize),
     /// All 16 luma levels, with the raster position.
     Luma(usize),
+    /// The 64 levels of an 8x8 block, with the raster position of its first
+    /// 4x4 block. Only for CABAC.
+    Luma8x8(usize),
     /// Chroma DC of Cb (0) or Cr (1).
     ChromaDc(usize),
     /// Chroma AC: component and raster position.
@@ -113,7 +123,9 @@ impl<'a> SliceDecoder<'a> {
         let slice_type = self.context.slice_type;
         let beside = self.macroblocks_beside(neighbours);
         let increment = match slice_type {
-            SliceType::I => beside.increment(false, 1, |mb| mb.kind != Kind::Intra4x4),
+            SliceType::I => beside.increment(false, 1, |mb| {
+                !matches!(mb.kind, Kind::Intra4x4 | Kind::Intra8x8)
+            }),
             _ => beside.increment(false, 1, |mb| {
                 !matches!(mb.kind, Kind::Skipped | Kind::Direct)
             }),
@@ -307,6 +319,17 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
+    /// `transform_size_8x8_flag`.
+    pub(crate) fn transform_8x8_flag(&mut self, neighbours: &Neighbours) -> Result<bool> {
+        let increment = self
+            .macroblocks_beside(neighbours)
+            .increment(false, 1, |mb| mb.transform_8x8);
+        match &mut self.entropy {
+            Entropy::Cavlc(reader) => reader.flag(),
+            Entropy::Cabac(cabac) => Ok(cabac.decision(399 + increment)),
+        }
+    }
+
     /// `coded_block_pattern`.
     pub(crate) fn coded_block_pattern(
         &mut self,
@@ -314,6 +337,10 @@ impl<'a> SliceDecoder<'a> {
         is_intra: bool,
     ) -> Result<u8> {
         if let Entropy::Cavlc(reader) = &mut self.entropy {
+            if !self.context.has_chroma {
+                let code = reader.ue_max(15, "coded_block_pattern")? as usize;
+                return Ok(LUMA_CBP[usize::from(!is_intra)][code]);
+            }
             let code = reader.ue_max(47, "coded_block_pattern")? as usize;
             return Ok(if is_intra { INTRA_CBP } else { INTER_CBP }[code]);
         }
@@ -326,6 +353,9 @@ impl<'a> SliceDecoder<'a> {
                 .increment(false, 2, |is_zero| is_zero);
             let bit = self.cabac().decision(73 + increment);
             partial.coded_block_pattern |= u8::from(bit) << block;
+        }
+        if !self.context.has_chroma {
+            return Ok(partial.coded_block_pattern);
         }
         let chroma = |mb: &Macroblock| mb.coded_block_pattern >> 4;
         let beside = self.macroblocks_beside(neighbours);
@@ -376,13 +406,14 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// The samples of an I_PCM macroblock.
-    pub(crate) fn pcm_samples(&mut self) -> Result<[u8; 384]> {
+    pub(crate) fn pcm_samples(&mut self, out: &mut [u8]) -> Result<()> {
         match &mut self.entropy {
             Entropy::Cavlc(reader) => {
                 reader.align_zero()?;
-                Ok(reader.bytes(384)?.try_into().unwrap())
+                out.copy_from_slice(reader.bytes(out.len())?);
+                Ok(())
             }
-            Entropy::Cabac(cabac) => cabac.pcm_samples(),
+            Entropy::Cabac(cabac) => cabac.pcm_samples(out),
         }
     }
 
@@ -399,7 +430,9 @@ impl<'a> SliceDecoder<'a> {
         // width in blocks. DC blocks use the CAVLC context of block 0.
         let (first, position, width) = match block {
             ResidualBlock::LumaDc => (0, 0, 4),
-            ResidualBlock::LumaAc(position) | ResidualBlock::Luma(position) => (0, position, 4),
+            ResidualBlock::LumaAc(position)
+            | ResidualBlock::Luma(position)
+            | ResidualBlock::Luma8x8(position) => (0, position, 4),
             ResidualBlock::ChromaDc(component) => (16 + 4 * component, 0, 2),
             ResidualBlock::ChromaAc(component, position) => (16 + 4 * component, position, 2),
         };
@@ -441,13 +474,19 @@ impl<'a> SliceDecoder<'a> {
                     ResidualBlock::Luma(_) => 2,
                     ResidualBlock::ChromaDc(_) => 3,
                     ResidualBlock::ChromaAc(..) => 4,
+                    ResidualBlock::Luma8x8(_) => 5,
                 };
                 self.cabac().residual_block(category, increment, coeffs)?
             }
         };
-        match dc_bit {
-            Some(bit) => current.coded_dc |= u8::from(total > 0) << bit,
-            None => current.total_coeff[first + position] = total,
+        match (dc_bit, block) {
+            (Some(bit), _) => current.coded_dc |= u8::from(total > 0) << bit,
+            (None, ResidualBlock::Luma8x8(_)) => {
+                for i in [0, 1, 4, 5] {
+                    current.total_coeff[position + i] = total;
+                }
+            }
+            (None, _) => current.total_coeff[first + position] = total,
         }
         Ok(())
     }

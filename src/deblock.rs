@@ -87,6 +87,10 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
     let mut strengths = [[[0; 4]; 4]; 2];
     for (direction, strengths) in strengths.iter_mut().enumerate() {
         for (edge, strengths) in strengths.iter_mut().enumerate() {
+            if current.transform_8x8 && edge % 2 == 1 {
+                // Not an edge between transform blocks. Chroma has none here.
+                continue;
+            }
             let other = if edge > 0 {
                 Some(current)
             } else {
@@ -153,11 +157,21 @@ fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize)
             }
         };
         let (p_block, q_block) = (block((edge + 3) % 4), block(edge));
-        if p.total_coeff[p_block] > 0 || q.total_coeff[q_block] > 0 {
+        if has_levels(p, p_block) || has_levels(q, q_block) {
             return 2;
         }
         u8::from(motion_differs(p, p_block, q, q_block))
     })
+}
+
+/// Whether the transform block that a 4x4 block belongs to has levels.
+fn has_levels(mb: &Macroblock, block: usize) -> bool {
+    if mb.transform_8x8 {
+        let first = block & 0b1010;
+        [0, 1, 4, 5].iter().any(|i| mb.total_coeff[first + i] > 0)
+    } else {
+        mb.total_coeff[block] > 0
+    }
 }
 
 /// Whether two inter blocks are predicted from different pictures or with

@@ -9,7 +9,9 @@ use crate::pps::Pps;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::syntax::{Entropy, ResidualBlock};
-use crate::transform::{add_residual_4x4, chroma_dc, chroma_qp, luma_dc, scale_4x4};
+use crate::transform::{
+    add_residual_4x4, add_residual_8x8, chroma_dc, chroma_qp, luma_dc, scale_4x4, scale_8x8,
+};
 
 /// Raster position of each luma 4x4 block in decoding order (Figure 6-10).
 const BLOCK_ORDER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
@@ -71,8 +73,9 @@ pub(crate) struct Neighbours {
 struct Levels {
     /// Luma DC of Intra_16x16 macroblocks.
     luma_dc: [i32; 16],
-    /// For each luma block in raster order. Intra_16x16 blocks have 15 levels.
-    luma: [[i32; 16]; 16],
+    /// Luma in decoding order: 16 levels for each 4x4 block, of which
+    /// Intra_16x16 uses 15, or 64 for each 8x8 block.
+    luma: [i32; 256],
     chroma_dc: [[i32; 4]; 2],
     /// 15 levels for each block of Cb, then of Cr.
     chroma_ac: [[i32; 16]; 8],
@@ -81,6 +84,7 @@ struct Levels {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LumaMode {
     Intra4x4,
+    Intra8x8,
     Intra16x16(u8),
     Inter,
 }
@@ -226,8 +230,12 @@ impl<'a> SliceDecoder<'a> {
             _ => 5,
         };
         let Some(mb_type) = mb_type.checked_sub(inter_types) else {
-            self.inter_prediction(address, &neighbours, &mut current, mb_type)?;
+            let allows_8x8 = self.inter_prediction(address, &neighbours, &mut current, mb_type)?;
             current.coded_block_pattern = self.coded_block_pattern(&neighbours, false)?;
+            let has_luma = current.coded_block_pattern & 15 != 0;
+            if has_luma && allows_8x8 && self.context.transform_8x8_mode {
+                current.transform_8x8 = self.transform_8x8_flag(&neighbours)?;
+            }
             let levels = self.levels(&neighbours, &mut current, LumaMode::Inter)?;
             self.reconstruct_luma(address, &neighbours, &current, &levels, LumaMode::Inter)?;
             self.reconstruct_chroma(address, &current, &levels);
@@ -245,22 +253,36 @@ impl<'a> SliceDecoder<'a> {
 
         let usable = self.intra_neighbours(&neighbours);
         let mode = if mb_type == 0 {
-            current.kind = Kind::Intra4x4;
+            current.transform_8x8 =
+                self.context.transform_8x8_mode && self.transform_8x8_flag(&neighbours)?;
+            let (kind, mode) = if current.transform_8x8 {
+                (Kind::Intra8x8, LumaMode::Intra8x8)
+            } else {
+                (Kind::Intra4x4, LumaMode::Intra4x4)
+            };
+            current.kind = kind;
             // Neighbours that cannot be used count as not available here too.
-            self.intra_4x4_modes(&usable, &mut current)?;
-            LumaMode::Intra4x4
+            self.intra_modes(&usable, &mut current)?;
+            mode
         } else {
             current.kind = Kind::Intra16x16;
             LumaMode::Intra16x16((mb_type - 1) % 4)
         };
-        current.intra_chroma_mode = self.intra_chroma_mode(&neighbours)?;
+        if self.context.has_chroma {
+            current.intra_chroma_mode = self.intra_chroma_mode(&neighbours)?;
+        }
         current.coded_block_pattern = match mb_type {
             0 => self.coded_block_pattern(&neighbours, true)?,
             n => (n - 1) / 4 % 3 * 16 + if n >= 13 { 15 } else { 0 },
         };
+        if !self.context.has_chroma && current.coded_block_pattern >> 4 != 0 {
+            return Err(Error::Invalid("chroma in a stream without it"));
+        }
         let levels = self.levels(&neighbours, &mut current, mode)?;
         self.reconstruct_luma(address, &usable, &current, &levels, mode)?;
-        self.predict_chroma(address, &usable, current.intra_chroma_mode)?;
+        if self.context.has_chroma {
+            self.predict_chroma(address, &usable, current.intra_chroma_mode)?;
+        }
         self.reconstruct_chroma(address, &current, &levels);
         Ok(current)
     }
@@ -274,7 +296,7 @@ impl<'a> SliceDecoder<'a> {
     ) -> Result<Levels> {
         let mut levels = Levels {
             luma_dc: [0; 16],
-            luma: [[0; 16]; 16],
+            luma: [0; 256],
             chroma_dc: [[0; 4]; 2],
             chroma_ac: [[0; 16]; 8],
         };
@@ -292,7 +314,10 @@ impl<'a> SliceDecoder<'a> {
 
     /// Copies the samples of an I_PCM macroblock.
     fn pcm(&mut self, address: usize) -> Result<()> {
-        let samples = self.pcm_samples()?;
+        // Without chroma it stays grey.
+        let mut samples = [128; 384];
+        let count = if self.context.has_chroma { 384 } else { 256 };
+        self.pcm_samples(&mut samples[..count])?;
         let (luma, chroma) = samples.split_at(256);
         let (cb, cr) = chroma.split_at(64);
         for (plane, samples) in [luma, cb, cr].into_iter().enumerate() {
@@ -306,27 +331,25 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
-    /// Reads and derives the prediction mode of each block (clause 8.3.1.1).
-    fn intra_4x4_modes(&mut self, neighbours: &Neighbours, current: &mut Macroblock) -> Result<()> {
-        for block in BLOCK_ORDER {
-            let mode_of =
-                |mb: usize, block: usize| self.picture.macroblocks[mb].intra_4x4_modes[block];
-            let left = match block % 4 {
-                0 => neighbours.a.map(|a| mode_of(a, block + 3)),
-                _ => Some(current.intra_4x4_modes[block - 1]),
-            };
-            let above = match block / 4 {
-                0 => neighbours.b.map(|b| mode_of(b, block + 12)),
-                _ => Some(current.intra_4x4_modes[block - 4]),
-            };
-            let predicted = match (left, above) {
+    /// Reads and derives the prediction mode of each 4x4 or 8x8 block (clause
+    /// 8.3.1.1 and 8.3.2.1). An 8x8 block passes for four 4x4 blocks.
+    fn intra_modes(&mut self, neighbours: &Neighbours, current: &mut Macroblock) -> Result<()> {
+        let step = if current.transform_8x8 { 4 } else { 1 };
+        for blocks in BLOCK_ORDER.chunks_exact(step) {
+            let beside = self.beside(neighbours, current, blocks[0], 4, |mb, block| {
+                mb.intra_modes[block]
+            });
+            let predicted = match (beside.left, beside.above) {
                 (Some(left), Some(above)) => left.min(above),
                 _ => 2,
             };
-            current.intra_4x4_modes[block] = match self.remaining_intra_mode()? {
+            let mode = match self.remaining_intra_mode()? {
                 None => predicted,
                 Some(mode) => mode + u8::from(mode >= predicted),
             };
+            for &block in blocks {
+                current.intra_modes[block] = mode;
+            }
         }
         Ok(())
     }
@@ -346,16 +369,32 @@ impl<'a> SliceDecoder<'a> {
             let kind = ResidualBlock::LumaDc;
             self.residual_block(neighbours, current, kind, &mut levels.luma_dc)?;
         }
-        for (i, block) in BLOCK_ORDER.into_iter().enumerate() {
-            if cbp_luma >> (i / 4) & 1 == 0 {
-                continue;
+        let is_cabac = matches!(self.entropy, Entropy::Cabac(_));
+        for i in (0..16).filter(|i| cbp_luma >> (i / 4) & 1 == 1) {
+            let block = BLOCK_ORDER[i];
+            let start = i * 16;
+            if has_dc {
+                let kind = ResidualBlock::LumaAc(block);
+                let levels = &mut levels.luma[start..start + 15];
+                self.residual_block(neighbours, current, kind, levels)?;
+            } else if !current.transform_8x8 {
+                let kind = ResidualBlock::Luma(block);
+                let levels = &mut levels.luma[start..start + 16];
+                self.residual_block(neighbours, current, kind, levels)?;
+            } else if !is_cabac {
+                // Four blocks take turns with the levels of an 8x8 block.
+                let mut part = [0; 16];
+                let kind = ResidualBlock::Luma(block);
+                self.residual_block(neighbours, current, kind, &mut part)?;
+                let levels = &mut levels.luma[i / 4 * 64..][..64];
+                for (to, level) in levels[i % 4..].iter_mut().step_by(4).zip(part) {
+                    *to = level;
+                }
+            } else if i % 4 == 0 {
+                let kind = ResidualBlock::Luma8x8(block);
+                let levels = &mut levels.luma[start..start + 64];
+                self.residual_block(neighbours, current, kind, levels)?;
             }
-            let (kind, len) = if has_dc {
-                (ResidualBlock::LumaAc(block), 15)
-            } else {
-                (ResidualBlock::Luma(block), 16)
-            };
-            self.residual_block(neighbours, current, kind, &mut levels.luma[block][..len])?;
         }
         if cbp_chroma > 0 {
             for (component, dc) in levels.chroma_dc.iter_mut().enumerate() {
@@ -384,6 +423,27 @@ impl<'a> SliceDecoder<'a> {
     ) -> Result<()> {
         let (origin, stride) = self.picture.origin(address, 0);
         let plane = &mut self.picture.planes[0][..];
+        let kind = usize::from(mode == LumaMode::Inter);
+        if current.transform_8x8 {
+            let scale = &self.context.level_scale.scale_8x8[kind];
+            for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
+                let block = BLOCK_ORDER[i * 4];
+                let at = origin + block / 4 * 4 * stride + block % 4 * 4;
+                if mode == LumaMode::Intra8x8 {
+                    let (available, top_right) = neighbours.of_block(i % 2 * 2, i / 2 * 2, 2);
+                    let mut target = Target { plane, at, stride };
+                    let mode = current.intra_modes[block];
+                    intra::predict_8x8(&mut target, mode, available, top_right)?;
+                }
+                if current.coded_block_pattern >> i & 1 == 1 {
+                    let mut coeffs = [0; 64];
+                    scale_8x8(levels, scale, current.qp, &mut coeffs);
+                    add_residual_8x8(&mut coeffs, plane, at, stride);
+                }
+            }
+            return Ok(());
+        }
+        let scale = &self.context.level_scale.scale_4x4[3 * kind];
         let mut dc = None;
         if let LumaMode::Intra16x16(mode) = mode {
             let mut target = Target {
@@ -392,43 +452,28 @@ impl<'a> SliceDecoder<'a> {
                 stride,
             };
             intra::predict_16x16(&mut target, mode, neighbours.available())?;
-            dc = Some(luma_dc(&levels.luma_dc, current.qp));
+            dc = Some(luma_dc(&levels.luma_dc, scale, current.qp));
         }
-        for block in BLOCK_ORDER {
+        for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
             let (x, y) = (block % 4, block / 4);
             let at = origin + y * 4 * stride + x * 4;
             let mut coeffs = [0; 16];
             let has_residual = match dc {
                 Some(dc) => {
-                    scale_4x4(&levels.luma[block][..15], 1, current.qp, &mut coeffs);
+                    scale_4x4(&levels[..15], 1, scale, current.qp, &mut coeffs);
                     coeffs[0] = dc[block];
                     dc[block] != 0 || current.total_coeff[block] > 0
                 }
                 None if mode == LumaMode::Inter => {
-                    scale_4x4(&levels.luma[block], 0, current.qp, &mut coeffs);
+                    scale_4x4(levels, 0, scale, current.qp, &mut coeffs);
                     current.total_coeff[block] > 0
                 }
                 None => {
-                    let available = Available {
-                        left: x > 0 || neighbours.a.is_some(),
-                        top: y > 0 || neighbours.b.is_some(),
-                        top_left: match (x, y) {
-                            (0, 0) => neighbours.d.is_some(),
-                            (0, _) => neighbours.a.is_some(),
-                            (_, 0) => neighbours.b.is_some(),
-                            _ => true,
-                        },
-                    };
-                    let top_right = match (x, y) {
-                        (3, 0) => neighbours.c.is_some(),
-                        (_, 0) => neighbours.b.is_some(),
-                        // Blocks that come later in decoding order.
-                        _ => !matches!(block, 5 | 7 | 11 | 13 | 15),
-                    };
+                    let (available, top_right) = neighbours.of_block(x, y, 1);
                     let mut target = Target { plane, at, stride };
-                    let mode = current.intra_4x4_modes[block];
+                    let mode = current.intra_modes[block];
                     intra::predict_4x4(&mut target, mode, available, top_right)?;
-                    scale_4x4(&levels.luma[block], 0, current.qp, &mut coeffs);
+                    scale_4x4(levels, 0, scale, current.qp, &mut coeffs);
                     current.total_coeff[block] > 0
                 }
             };
@@ -458,14 +503,16 @@ impl<'a> SliceDecoder<'a> {
             let (origin, stride) = self.picture.origin(address, 1 + component);
             let plane = &mut self.picture.planes[1 + component][..];
             let qp = chroma_qp(current.qp, self.context.chroma_qp_index_offset[component]);
-            let dc = chroma_dc(&levels.chroma_dc[component], qp);
+            let kind = if current.is_intra() { 0 } else { 3 };
+            let scale = &self.context.level_scale.scale_4x4[kind + 1 + component];
+            let dc = chroma_dc(&levels.chroma_dc[component], scale, qp);
             for (block, dc) in dc.into_iter().enumerate() {
                 let index = component * 4 + block;
                 if dc == 0 && current.total_coeff[16 + index] == 0 {
                     continue;
                 }
                 let mut coeffs = [0; 16];
-                scale_4x4(&levels.chroma_ac[index][..15], 1, qp, &mut coeffs);
+                scale_4x4(&levels.chroma_ac[index][..15], 1, scale, qp, &mut coeffs);
                 coeffs[0] = dc;
                 let at = origin + block / 2 * 4 * stride + block % 2 * 4;
                 add_residual_4x4(&mut coeffs, plane, at, stride);
@@ -481,5 +528,30 @@ impl Neighbours {
             top: self.b.is_some(),
             top_left: self.d.is_some(),
         }
+    }
+
+    /// Which samples there are around a luma block for intra prediction, and
+    /// whether those above and to the right are among them. The position and
+    /// size are in units of 4x4 blocks.
+    fn of_block(&self, x: usize, y: usize, size: usize) -> (Available, bool) {
+        let available = Available {
+            left: x > 0 || self.a.is_some(),
+            top: y > 0 || self.b.is_some(),
+            top_left: match (x, y) {
+                (0, 0) => self.d.is_some(),
+                (0, _) => self.a.is_some(),
+                (_, 0) => self.b.is_some(),
+                _ => true,
+            },
+        };
+        let top_right = match (x + size, y) {
+            (4, 0) => self.c.is_some(),
+            (_, 0) => self.b.is_some(),
+            (4, _) => false,
+            // Within the macroblock, only the block that starts the next 8x8
+            // block comes later.
+            _ => (x, y % 2) != (1, 1),
+        };
+        (available, top_right)
     }
 }

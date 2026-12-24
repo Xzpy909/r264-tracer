@@ -34,6 +34,19 @@ const NEXT_STATE_LPS: [u8; 64] = [
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
+/// Table 9-43, for frame macroblocks: `ctxIdxInc` of `significant_coeff_flag`
+/// and `last_significant_coeff_flag` for each position in an 8x8 block.
+#[rustfmt::skip]
+const SIGNIFICANCE_8X8: [(usize, usize); 63] = [
+    (0, 0), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 1), (4, 1), (4, 1),
+    (3, 1), (3, 1), (4, 1), (4, 1), (4, 1), (5, 1), (5, 1), (4, 2), (4, 2),
+    (4, 2), (4, 2), (3, 2), (3, 2), (6, 2), (7, 2), (7, 2), (7, 2), (8, 2),
+    (9, 2), (10, 2), (9, 2), (8, 2), (7, 2), (7, 3), (6, 3), (11, 3), (12, 3),
+    (13, 3), (11, 3), (6, 3), (7, 3), (8, 4), (9, 4), (14, 4), (10, 4), (9, 4),
+    (8, 4), (6, 4), (11, 4), (12, 5), (13, 5), (11, 5), (6, 5), (9, 6), (14, 6),
+    (10, 6), (9, 6), (11, 7), (12, 7), (13, 7), (11, 7), (14, 8), (10, 8), (12, 8),
+];
+
 /// `pStateIdx * 2 + valMPS` for each context.
 pub(crate) type Contexts = [u8; CONTEXT_COUNT];
 
@@ -195,20 +208,22 @@ impl<'a> Cabac<'a> {
 
     /// Takes the samples of an I_PCM macroblock, which follow the symbol that
     /// announces them, and starts anew after them.
-    pub fn pcm_samples(&mut self) -> Result<[u8; 384]> {
+    pub fn pcm_samples(&mut self, out: &mut [u8]) -> Result<()> {
         #[cfg(test)]
         if let Some(script) = &mut self.script {
-            return Ok(script.pcm_samples());
+            script.pcm_samples(out);
+            return Ok(());
         }
         let position = self.next * 8 - self.extra as usize;
         let start = position.div_ceil(8);
         let samples = self
             .data
-            .get(start..start + 384)
+            .get(start..start + out.len())
             .ok_or(Error::UnexpectedEnd)?;
-        self.next = start + 384;
+        out.copy_from_slice(samples);
+        self.next = start + out.len();
         self.start();
-        Ok(samples.try_into().unwrap())
+        Ok(())
     }
 
     /// Exp-Golomb suffix of order `k` (clause 9.3.2.3).
@@ -254,31 +269,37 @@ impl<'a> Cabac<'a> {
     ) -> Result<u8> {
         // Offsets for each category (Table 9-40).
         const CODED: [usize; 5] = [85, 89, 93, 97, 101];
-        const SIGNIFICANT: [usize; 5] = [105, 120, 134, 149, 152];
-        const LAST: [usize; 5] = [166, 181, 195, 210, 213];
-        const LEVEL: [usize; 5] = [227, 237, 247, 257, 266];
+        const SIGNIFICANT: [usize; 6] = [105, 120, 134, 149, 152, 402];
+        const LAST: [usize; 6] = [166, 181, 195, 210, 213, 417];
+        const LEVEL: [usize; 6] = [227, 237, 247, 257, 266, 426];
         const CHROMA_DC: usize = 3;
+        const LUMA_8X8: usize = 5;
 
-        if !self.decision(CODED[category] + increment) {
+        // 8x8 blocks have no flag, because `coded_block_pattern` says it all.
+        if category != LUMA_8X8 && !self.decision(CODED[category] + increment) {
             return Ok(0);
         }
-        let mut positions = [0u8; 16];
+        let mut positions = [0u8; 64];
         let mut count = 0;
-        let last = coeffs.len() - 1;
+        let end = coeffs.len() - 1;
         let mut i = 0;
-        while i < last {
-            let increment = if category == CHROMA_DC { i.min(2) } else { i };
-            if self.decision(SIGNIFICANT[category] + increment) {
+        while i < end {
+            let (significant, last) = match category {
+                CHROMA_DC => (i.min(2), i.min(2)),
+                LUMA_8X8 => SIGNIFICANCE_8X8[i],
+                _ => (i, i),
+            };
+            if self.decision(SIGNIFICANT[category] + significant) {
                 positions[count] = i as u8;
                 count += 1;
-                if self.decision(LAST[category] + increment) {
+                if self.decision(LAST[category] + last) {
                     break;
                 }
             }
             i += 1;
         }
-        if i == last {
-            positions[count] = last as u8;
+        if i == end {
+            positions[count] = end as u8;
             count += 1;
         }
 

@@ -14,6 +14,7 @@ use crate::sps::Sps;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Intra4x4,
+    Intra8x8,
     Intra16x16,
     Pcm,
     /// Any inter macroblock besides the following.
@@ -34,9 +35,13 @@ pub(crate) struct Macroblock {
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
     pub qp: u8,
     /// `TotalCoeff` of each 4x4 block: 16 luma in raster order, 4 Cb, 4 Cr.
+    /// With CABAC, the parts of an 8x8 block all have the count of the whole.
     pub total_coeff: [u8; 24],
-    /// `Intra4x4PredMode` in raster order; 2 (DC) in other macroblock types.
-    pub intra_4x4_modes: [u8; 16],
+    /// `transform_size_8x8_flag`.
+    pub transform_8x8: bool,
+    /// `Intra4x4PredMode` or `Intra8x8PredMode` for each 4x4 block in raster
+    /// order; 2 (DC) in other macroblock types.
+    pub intra_modes: [u8; 16],
     pub intra_chroma_mode: u8,
     /// `CodedBlockPatternLuma`, and `CodedBlockPatternChroma` from bit 4.
     pub coded_block_pattern: u8,
@@ -64,7 +69,8 @@ impl Macroblock {
             kind: Kind::Inter,
             qp: 0,
             total_coeff: [0; 24],
-            intra_4x4_modes: [2; 16],
+            transform_8x8: false,
+            intra_modes: [2; 16],
             intra_chroma_mode: 0,
             coded_block_pattern: 0,
             coded_dc: 0,
@@ -77,7 +83,10 @@ impl Macroblock {
     }
 
     pub fn is_intra(&self) -> bool {
-        matches!(self.kind, Kind::Intra4x4 | Kind::Intra16x16 | Kind::Pcm)
+        matches!(
+            self.kind,
+            Kind::Intra4x4 | Kind::Intra8x8 | Kind::Intra16x16 | Kind::Pcm
+        )
     }
 }
 

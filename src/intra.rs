@@ -7,6 +7,10 @@ use crate::error::{Error, Result};
 
 const UNAVAILABLE: Error = Error::Invalid("intra prediction from unavailable samples");
 
+/// Number of samples around an 8x8 block: 8 on the left, the corner, and 16
+/// above. 4x4 blocks use half as many.
+const EDGE: usize = 25;
+
 /// Which neighbouring samples a block can be predicted from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Available {
@@ -33,6 +37,27 @@ impl Target<'_> {
 
     fn top_left(&self) -> i32 {
         self.plane[self.at - self.stride - 1].into()
+    }
+
+    /// Collects the samples around a block of `n` by `n` in one line: from the
+    /// bottom left over the corner, at index `n`, to the top right. The ones
+    /// above and to the right are replaced if they cannot be used. Others that
+    /// are not available stay as they are.
+    fn edge(&self, n: usize, available: Available, top_right: bool, edge: &mut [i32; EDGE]) {
+        if available.left {
+            for y in 0..n {
+                edge[n - 1 - y] = self.left(y);
+            }
+        }
+        if available.top_left {
+            edge[n] = self.top_left();
+        }
+        if available.top {
+            for x in 0..2 * n {
+                let x_used = if top_right { x } else { x.min(n - 1) };
+                edge[n + 1 + x] = self.top(x_used);
+            }
+        }
     }
 
     fn row(&mut self, y: usize, x: usize, len: usize) -> &mut [u8] {
@@ -90,6 +115,16 @@ impl Target<'_> {
     }
 }
 
+/// Whether an Intra_4x4 or Intra_8x8 mode has the samples it needs.
+fn is_allowed(mode: u8, available: Available) -> bool {
+    match mode {
+        0 | 3 | 7 => available.top,
+        1 | 8 => available.left,
+        2 => true,
+        _ => available.left && available.top && available.top_left,
+    }
+}
+
 /// Intra_4x4 prediction (clause 8.3.1.2). `top_right` tells whether the four
 /// samples above and to the right can be used.
 pub(crate) fn predict_4x4(
@@ -98,13 +133,7 @@ pub(crate) fn predict_4x4(
     available: Available,
     top_right: bool,
 ) -> Result<()> {
-    let allowed = match mode {
-        0 | 3 | 7 => available.top,
-        1 | 8 => available.left,
-        2 => true,
-        _ => available.left && available.top && available.top_left,
-    };
-    if !allowed {
+    if !is_allowed(mode, available) {
         return Err(UNAVAILABLE);
     }
     match mode {
@@ -124,64 +153,110 @@ pub(crate) fn predict_4x4(
         _ => {}
     }
 
-    // The neighbouring samples in one line, from the bottom left over the
-    // corner (index 4) to the top right. Unavailable ones are never used.
-    let mut e = [0i32; 13];
-    if available.left {
-        for y in 0..4 {
-            e[3 - y] = target.left(y);
-        }
+    let mut edge = [0; EDGE];
+    target.edge(4, available, top_right, &mut edge);
+    directional(target, 4, mode, &edge);
+    Ok(())
+}
+
+/// Intra_8x8 prediction (clause 8.3.2.2). `top_right` tells whether the eight
+/// samples above and to the right can be used.
+pub(crate) fn predict_8x8(
+    target: &mut Target,
+    mode: u8,
+    available: Available,
+    top_right: bool,
+) -> Result<()> {
+    if !is_allowed(mode, available) {
+        return Err(UNAVAILABLE);
     }
-    if available.top_left {
-        e[4] = target.top_left();
+    let mut samples = [0; EDGE];
+    target.edge(8, available, top_right, &mut samples);
+
+    // They are smoothed first. A sample without a neighbour on one side
+    // counts as that neighbour itself.
+    let exists = |i: usize| match i {
+        0..8 => available.left,
+        8 => available.top_left,
+        _ => i < EDGE && available.top,
+    };
+    let mut edge = [0; EDGE];
+    for i in (0..EDGE).filter(|&i| exists(i)) {
+        let side = |j: usize| samples[if exists(j) { j } else { i }];
+        let before = if i > 0 { side(i - 1) } else { samples[i] };
+        edge[i] = (before + 2 * samples[i] + side(i + 1) + 2) >> 2;
     }
-    if available.top {
-        for x in 0..4 {
-            e[5 + x] = target.top(x);
+
+    match mode {
+        0 => {
+            for y in 0..8 {
+                for (sample, &e) in target.row(y, 0, 8).iter_mut().zip(&edge[9..]) {
+                    *sample = e as u8;
+                }
+            }
         }
-        for x in 4..8 {
-            e[5 + x] = if top_right { target.top(x) } else { e[8] };
+        1 => {
+            for y in 0..8 {
+                target.row(y, 0, 8).fill(edge[7 - y] as u8);
+            }
         }
+        2 => {
+            let left = edge[..8].iter().sum::<i32>();
+            let top = edge[9..17].iter().sum::<i32>();
+            let value = match (available.left, available.top) {
+                (true, true) => (left + top + 8) >> 4,
+                // The other one is zero.
+                (true, false) | (false, true) => (left + top + 4) >> 3,
+                (false, false) => 128,
+            };
+            target.fill(0, 0, 8, value);
+        }
+        _ => directional(target, 8, mode, &edge),
     }
+    Ok(())
+}
+
+/// The modes from 3 on, for blocks of `n` by `n` samples. `e` is an edge as
+/// [`Target::edge`] makes it.
+fn directional(target: &mut Target, n: usize, mode: u8, e: &[i32; EDGE]) {
     let avg2 = |i: usize| (e[i] + e[i + 1] + 1) >> 1;
     // Centred on `i`; the samples past either end repeat the last one.
-    let avg3 = |i: usize| (e[i.saturating_sub(1)] + 2 * e[i] + e[(i + 1).min(12)] + 2) >> 2;
+    let avg3 = |i: usize| (e[i.saturating_sub(1)] + 2 * e[i] + e[(i + 1).min(3 * n)] + 2) >> 2;
 
-    for y in 0..4 {
-        for x in 0..4 {
+    for y in 0..n {
+        for x in 0..n {
             let value = match mode {
                 // Diagonal down left
-                3 => avg3(6 + x + y),
+                3 => avg3(n + 2 + x + y),
                 // Diagonal down right
-                4 => avg3(4 + x - y),
+                4 => avg3(n + x - y),
                 // Vertical right
                 5 => match (2 * x + 1).checked_sub(y) {
-                    Some(z) if z % 2 == 1 => avg2(4 + x - y / 2),
-                    Some(0) => avg3(4),
-                    Some(_) => avg3(4 + x - y / 2),
-                    None => avg3(5 - y),
+                    Some(z) if z % 2 == 1 => avg2(n + x - y / 2),
+                    Some(0) => avg3(n),
+                    Some(_) => avg3(n + x - y / 2),
+                    None => avg3(n + 1 + 2 * x - y),
                 },
                 // Horizontal down
                 6 => match (2 * y + 1).checked_sub(x) {
-                    Some(z) if z % 2 == 1 => avg2(3 + x / 2 - y),
-                    Some(0) => avg3(4),
-                    Some(_) => avg3(4 + x / 2 - y),
-                    None => avg3(3 + x),
+                    Some(z) if z % 2 == 1 => avg2(n - 1 + x / 2 - y),
+                    Some(0) => avg3(n),
+                    Some(_) => avg3(n + x / 2 - y),
+                    None => avg3(n - 1 + x - 2 * y),
                 },
                 // Vertical left
-                7 if y % 2 == 0 => avg2(5 + x + y / 2),
-                7 => avg3(6 + x + y / 2),
+                7 if y % 2 == 0 => avg2(n + 1 + x + y / 2),
+                7 => avg3(n + 2 + x + y / 2),
                 // Horizontal up
                 _ => match x + 2 * y {
-                    z @ (0 | 2 | 4) => avg2(2 - z / 2),
-                    z @ (1 | 3 | 5) => avg3(2 - z / 2),
-                    _ => e[0],
+                    z if z > 2 * n - 3 => e[0],
+                    z if z % 2 == 0 => avg2(n - 2 - z / 2),
+                    z => avg3(n - 2 - z / 2),
                 },
             };
             target.row(y, x, 1)[0] = value as u8;
         }
     }
-    Ok(())
 }
 
 /// The DC value for the block of `size` at (`x`, `y`) in the target, from the
@@ -276,6 +351,7 @@ mod tests {
             }
         };
         check(4, 9, &|t, mode| predict_4x4(t, mode, ALL, true).unwrap());
+        check(8, 9, &|t, mode| predict_8x8(t, mode, ALL, true).unwrap());
         check(8, 4, &|t, mode| predict_chroma(t, mode, ALL).unwrap());
         check(16, 4, &|t, mode| predict_16x16(t, mode, ALL).unwrap());
     }
@@ -295,6 +371,8 @@ mod tests {
         };
         for mode in 0..9 {
             let result = predict_4x4(&mut target, mode, none, false);
+            assert_eq!(result.is_ok(), mode == 2);
+            let result = predict_8x8(&mut target, mode, none, false);
             assert_eq!(result.is_ok(), mode == 2);
         }
         for mode in 0..4 {
