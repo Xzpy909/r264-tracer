@@ -3,6 +3,8 @@
 //! ```sh
 //! cargo run --release --example bench -- clip.h264 other.h264
 //! ```
+//!
+//! With `--threads 4` in front, four more threads decode.
 
 use std::time::{Duration, Instant};
 
@@ -11,9 +13,9 @@ use r264_tracer::{Decoder, nal};
 /// Each stream is decoded this often, and the fastest time counts.
 const ROUNDS: u32 = 5;
 
-fn decode(units: &[&[u8]]) -> (usize, Duration) {
+fn decode(units: &[&[u8]], threads: usize) -> (usize, Duration) {
     let start = Instant::now();
-    let mut decoder = Decoder::new();
+    let mut decoder = Decoder::with_threads(threads);
     let mut frames = 0;
     for unit in units {
         if let Err(error) = decoder.decode_nal(unit) {
@@ -31,7 +33,13 @@ fn decode(units: &[&[u8]]) -> (usize, Duration) {
 }
 
 fn main() {
-    for path in std::env::args().skip(1) {
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let mut threads = 0;
+    if args.len() > 1 && args[0] == "--threads" {
+        threads = args[1].parse().expect("a number of threads");
+        args.drain(..2);
+    }
+    for path in args {
         let stream = match std::fs::read(&path) {
             Ok(stream) => stream,
             Err(error) => {
@@ -40,7 +48,7 @@ fn main() {
             }
         };
         let units: Vec<_> = nal::annex_b_units(&stream).collect();
-        let runs = (0..ROUNDS).map(|_| decode(&units));
+        let runs = (0..ROUNDS).map(|_| decode(&units, threads));
         let (frames, time) = runs.min_by_key(|(_, time)| *time).unwrap_or_default();
         println!(
             "{path}: {frames} frames in {:.0} ms, {:.1} per second",

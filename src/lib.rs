@@ -43,6 +43,7 @@ mod error;
 mod frame;
 mod inter;
 mod intra;
+mod job;
 mod macroblock;
 mod motion;
 pub mod nal;
@@ -51,6 +52,7 @@ pub mod pps;
 #[cfg(test)]
 mod random_syntax;
 mod scaling;
+mod shared;
 pub mod slice;
 mod slice_context;
 pub mod sps;

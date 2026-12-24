@@ -55,10 +55,13 @@ const TC0: [[u8; 3]; 36] = [
     [13, 17, 25],
 ];
 
-/// Filters every macroblock of the picture, in order of address. Missing
+/// Filters a row of macroblocks. The rows above it have to come first. Missing
 /// macroblocks are left alone, and so are the edges they share with others.
-pub(crate) fn deblock(picture: &mut Picture) {
-    for address in 0..picture.macroblocks.len() {
+///
+/// This changes up to three lines above the row, and none below it.
+pub(crate) fn deblock_row(picture: &mut Picture, row: usize) {
+    let width = picture.width_in_mbs;
+    for address in row * width..(row + 1) * width {
         deblock_macroblock(picture, address);
     }
 }

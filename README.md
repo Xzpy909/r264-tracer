@@ -44,7 +44,7 @@ frames that were predicted from damaged ones say so too.
 4. **High** (done): 8x8 transform, Intra 8x8, scaling matrices.
 5. **Robustness** (done): conformance streams, long fuzzing runs, concealing lost
    macroblocks.
-6. **Speed**: benchmarks and tuning, threads.
+6. **Speed** (done): benchmarks and tuning, threads.
 7. **Later**: interlaced video, 10-bit, MP4 and MKV, and the Baseline features
    that are rare in practice (slice groups, redundant slices).
 
@@ -74,10 +74,13 @@ From the command line, to a raw I420 file:
 cargo run --release --example decode -- clip.h264 clip.yuv
 ```
 
+`Decoder::with_threads` decodes several pictures at once, with the same result.
+Four threads are two to three times as fast as none.
+
 To measure the speed, without writing anything:
 
 ```sh
-cargo run --release --example bench -- clip.h264
+cargo run --release --example bench -- --threads 4 clip.h264
 ```
 
 ## Tests

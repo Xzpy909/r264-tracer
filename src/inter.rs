@@ -1,7 +1,7 @@
 //! Inter prediction: fractional sample interpolation (clause 8.4.2.2) and
 //! weighting (8.4.2.3).
 
-use crate::frame::Planes;
+use crate::shared::{Planes, SharedPicture};
 
 /// A motion vector in quarter luma samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub(crate) fn predict(
     planes: &mut Planes,
     luma_stride: usize,
     area: Area,
-    sources: [Option<(&Planes, MotionVector)>; 2],
+    sources: [Option<(&SharedPicture, MotionVector)>; 2],
     weights: Option<&Weights>,
 ) {
     for (plane, samples) in planes.iter_mut().enumerate() {
@@ -56,7 +56,8 @@ pub(crate) fn predict(
             log2_denominator: w.log2_denominators[shift],
             factors: [0, 1].map(|list| w.factors[list][plane]),
         });
-        let sources = sources.map(|s| s.map(|(planes, vector)| (planes[plane].as_slice(), vector)));
+        let sources =
+            sources.map(|s| s.map(|(picture, vector)| (PlaneOf { picture, plane }, vector)));
         let target = &mut samples[area.y * stride + area.x..];
         match (area.width, plane) {
             (16, 0) => predict_plane::<16>(target, stride, area, sources, weights, luma::<16>),
@@ -67,6 +68,13 @@ pub(crate) fn predict(
             _ => predict_plane::<2>(target, stride, area, sources, weights, chroma::<2>),
         }
     }
+}
+
+/// A plane of a reference picture.
+#[derive(Clone, Copy)]
+struct PlaneOf<'a> {
+    picture: &'a SharedPicture,
+    plane: usize,
 }
 
 /// The weights for one plane.
@@ -81,16 +89,16 @@ fn predict_plane<const W: usize>(
     target: &mut [u8],
     stride: usize,
     area: Area,
-    sources: [Option<(&[u8], MotionVector)>; 2],
+    sources: [Option<(PlaneOf, MotionVector)>; 2],
     weights: Option<PlaneWeights>,
-    interpolate: fn(&[u8], usize, Area, MotionVector, &mut [u8], usize),
+    interpolate: fn(PlaneOf, Area, MotionVector, &mut [u8], usize),
 ) {
     let (list, first, second) = match sources {
         [Some(first), second] => (0, first, second),
         [None, Some(second)] => (1, second, None),
         [None, None] => return,
     };
-    interpolate(first.0, stride, area, first.1, target, stride);
+    interpolate(first.0, area, first.1, target, stride);
     let rows = target.chunks_mut(stride).take(area.height);
     let Some(second) = second else {
         if let Some(weights) = weights {
@@ -102,7 +110,7 @@ fn predict_plane<const W: usize>(
         return;
     };
     let mut other = [0; 256];
-    interpolate(second.0, stride, area, second.1, &mut other, 16);
+    interpolate(second.0, area, second.1, &mut other, 16);
     for (row, other) in rows.zip(other.chunks_exact(16)) {
         let (row, other) = (row_mut::<W>(row), row_of::<W>(other));
         *row = match &weights {
@@ -165,16 +173,15 @@ impl<'a> Source<'a> {
     /// Finds a block in a plane. If parts of it are outside the plane, it is
     /// put together in `buffer`, with the edge samples of the plane repeated.
     fn new(
-        plane: &'a [u8],
-        stride: usize,
+        PlaneOf { picture, plane }: PlaneOf<'a>,
         (x, y): (i32, i32),
         (width, height): (usize, usize),
         buffer: &'a mut [u8; BUFFER_STRIDE * BUFFER_STRIDE],
     ) -> Source<'a> {
-        let rows = plane.len() / stride;
-        if x >= 0 && y >= 0 && x as usize + width <= stride && y as usize + height <= rows {
+        let (stride, lines) = (picture.stride(plane), picture.lines(plane));
+        if x >= 0 && y >= 0 && x as usize + width <= stride && y as usize + height <= lines {
             return Source {
-                samples: &plane[y as usize * stride + x as usize..],
+                samples: &picture.samples(plane, y as usize)[x as usize..],
                 stride,
             };
         }
@@ -183,8 +190,8 @@ impl<'a> Source<'a> {
             .take(height)
             .enumerate()
         {
-            let start = (y + row as i32).clamp(0, rows as i32 - 1) as usize * stride;
-            let line = &plane[start..start + stride];
+            let y = (y + row as i32).clamp(0, lines as i32 - 1);
+            let line = &picture.samples(plane, y as usize)[..stride];
             for (i, sample) in out[..width].iter_mut().enumerate() {
                 *sample = line[(x + i as i32).clamp(0, stride as i32 - 1) as usize];
             }
@@ -239,8 +246,7 @@ fn round<const W: usize>(sums: [i16; W]) -> [u8; W] {
 
 /// Luma interpolation.
 fn luma<const W: usize>(
-    plane: &[u8],
-    stride: usize,
+    plane: PlaneOf,
     area: Area,
     vector: MotionVector,
     out: &mut [u8],
@@ -250,7 +256,6 @@ fn luma<const W: usize>(
     let mut buffer = [0; BUFFER_STRIDE * BUFFER_STRIDE];
     let source = Source::new(
         plane,
-        stride,
         (
             area.x as i32 + (mv_x >> 2) - BEFORE as i32,
             area.y as i32 + (mv_y >> 2) - BEFORE as i32,
@@ -327,8 +332,7 @@ fn centre<const W: usize>(s: &[[i16; W]; 6]) -> [u8; W] {
 
 /// Bilinear chroma interpolation in eighths of a sample.
 fn chroma<const W: usize>(
-    plane: &[u8],
-    stride: usize,
+    plane: PlaneOf,
     area: Area,
     vector: MotionVector,
     out: &mut [u8],
@@ -338,7 +342,6 @@ fn chroma<const W: usize>(
     let mut buffer = [0; BUFFER_STRIDE * BUFFER_STRIDE];
     let source = Source::new(
         plane,
-        stride,
         (area.x as i32 + (mv_x >> 3), area.y as i32 + (mv_y >> 3)),
         (W + 1, area.height + 1),
         &mut buffer,

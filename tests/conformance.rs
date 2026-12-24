@@ -51,9 +51,14 @@ fn check(dir: &Path) -> Outcome {
         return Outcome::Failure(format!("streams: {streams:?}"));
     };
     let stream = std::fs::read(stream).unwrap();
-    let mut outcome = compare(&stream, &[]);
+    let mut outcome = compare(&stream, &[], 0);
     for reference in &references {
-        outcome = compare(&stream, &std::fs::read(reference).unwrap());
+        let reference = std::fs::read(reference).unwrap();
+        outcome = compare(&stream, &reference, 0);
+        if matches!(outcome, Outcome::Match(_)) {
+            // Threads must make no difference.
+            outcome = compare(&stream, &reference, 3);
+        }
         if !matches!(outcome, Outcome::Failure(_)) {
             break;
         }
@@ -61,8 +66,8 @@ fn check(dir: &Path) -> Outcome {
     outcome
 }
 
-fn compare(stream: &[u8], reference: &[u8]) -> Outcome {
-    let mut decoder = Decoder::new();
+fn compare(stream: &[u8], reference: &[u8], threads: usize) -> Outcome {
+    let mut decoder = Decoder::with_threads(threads);
     let mut error = None;
     let mut at = 0;
     let mut frames = 0;

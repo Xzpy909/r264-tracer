@@ -1,32 +1,48 @@
+use std::fmt;
 use std::sync::Arc;
 
+use crate::shared::SharedPicture;
 use crate::sps::Crop;
-
-/// Samples of the coded picture, before cropping: Y, Cb, Cr.
-pub(crate) type Planes = [Vec<u8>; 3];
 
 /// A decoded frame: 8-bit 4:2:0 planes in the order Y, Cb, Cr. Cb and Cr of
 /// black-and-white video are 128 everywhere.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Frame {
-    /// Shared with the reference pictures.
-    pub(crate) planes: Arc<Planes>,
-    pub(crate) coded_width: usize,
-    pub(crate) coded_height: usize,
+    /// Also used by the decoder, as a reference picture.
+    pub(crate) picture: Arc<SharedPicture>,
     pub(crate) crop: Crop,
-    pub(crate) missing_macroblocks: usize,
-    pub(crate) uses_damaged_reference: bool,
+}
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Frame) -> bool {
+        (self.width(), self.height()) == (other.width(), other.height())
+            && self.picture.outcome() == other.picture.outcome()
+            && (0..3).all(|plane| self.rows(plane).eq(other.rows(plane)))
+    }
+}
+
+impl Eq for Frame {}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("width", &self.width())
+            .field("height", &self.height())
+            .field("missing_macroblocks", &self.missing_macroblocks())
+            .field("is_damaged", &self.is_damaged())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Frame {
     /// Width of the visible picture in luma samples.
     pub fn width(&self) -> usize {
-        self.coded_width - (self.crop.left + self.crop.right) as usize
+        self.picture.width - (self.crop.left + self.crop.right) as usize
     }
 
     /// Height of the visible picture in luma samples.
     pub fn height(&self) -> usize {
-        self.coded_height - (self.crop.top + self.crop.bottom) as usize
+        self.picture.height - (self.crop.top + self.crop.bottom) as usize
     }
 
     /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr.
@@ -43,23 +59,20 @@ impl Frame {
         let (width, height) = self.plane_size(plane);
         let shift = usize::from(plane != 0);
         let left = self.crop.left as usize >> shift;
-        self.planes[plane]
-            .chunks_exact(self.coded_width >> shift)
-            .skip(self.crop.top as usize >> shift)
-            .take(height)
-            .map(move |row| &row[left..left + width])
+        let top = self.crop.top as usize >> shift;
+        (top..top + height).map(move |y| &self.picture.samples(plane, y)[left..left + width])
     }
 
     /// Number of macroblocks that were lost or damaged. They are filled in
     /// from other frames or from what is around them.
     pub fn missing_macroblocks(&self) -> usize {
-        self.missing_macroblocks
+        self.picture.outcome().missing_macroblocks
     }
 
     /// Whether parts of the frame may look wrong, because macroblocks are
     /// missing here or in a frame that this one was predicted from.
     pub fn is_damaged(&self) -> bool {
-        self.missing_macroblocks > 0 || self.uses_damaged_reference
+        self.picture.outcome().is_damaged()
     }
 
     /// The visible picture as planar I420 bytes without padding.

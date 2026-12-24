@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
-use crate::dpb::OrderCount;
-use crate::frame::{Frame, Planes};
+use crate::conceal;
+use crate::deblock;
+use crate::dpb::{OrderCount, Reference};
 use crate::inter::MotionVector;
 use crate::pps::Pps;
+use crate::shared::{Outcome, Planes, Publisher, SharedPicture};
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
 
@@ -112,14 +114,33 @@ pub(crate) struct Picture {
     pub planes: Planes,
     pub macroblocks: Vec<Macroblock>,
     pub slices: Vec<SliceInfo>,
+    /// Whether it was predicted from stand-ins for missing pictures.
     pub uses_damaged_reference: bool,
+    /// The pictures it was predicted from.
+    used: Vec<Arc<SharedPicture>>,
+    publisher: Publisher,
+    /// Number of macroblock rows that went through the deblocking filter.
+    deblocked_rows: usize,
+    /// All macroblocks before this address are decoded. `None` if rows are not
+    /// to be published before the end.
+    complete_to: Option<usize>,
+    /// Where the next slice starts. Macroblocks from there on that are decoded
+    /// already do not count, because the slice will replace them.
+    slice_limit: usize,
 }
 
 impl Picture {
-    pub fn new(sps: Arc<Sps>, first_header: SliceHeader, order_count: OrderCount) -> Picture {
+    pub fn new(
+        sps: Arc<Sps>,
+        first_header: SliceHeader,
+        order_count: OrderCount,
+        in_chunks: bool,
+    ) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
         let count = width_in_mbs * sps.frame_height_in_mbs() as usize;
         let plane = |mb_size: usize| vec![GREY; count * mb_size];
+        let height = sps.frame_height_in_mbs() as usize * 16;
+        let shared = SharedPicture::new(width_in_mbs * 16, height, in_chunks);
         Picture {
             sps,
             first_header,
@@ -129,6 +150,11 @@ impl Picture {
             macroblocks: vec![Macroblock::new(None); count],
             slices: Vec::new(),
             uses_damaged_reference: false,
+            used: Vec::new(),
+            publisher: Publisher::new(Arc::new(shared)),
+            deblocked_rows: 0,
+            complete_to: None,
+            slice_limit: 0,
         }
     }
 
@@ -180,22 +206,74 @@ impl Picture {
         }
     }
 
-    /// Turns the picture into a frame. The macroblocks are for the direct
-    /// prediction of later pictures.
-    pub fn finish(self) -> (Frame, Arc<Vec<Macroblock>>) {
-        let coded_width = self.width_in_mbs * 16;
-        let frame = Frame {
-            coded_width,
-            coded_height: self.planes[0].len() / coded_width,
-            crop: self.sps.crop,
-            missing_macroblocks: self
-                .macroblocks
-                .iter()
-                .filter(|mb| mb.slice.is_none())
-                .count(),
-            planes: Arc::new(self.planes),
-            uses_damaged_reference: self.uses_damaged_reference,
+    /// What other pictures and the user get to see.
+    pub fn shared(&self) -> Arc<SharedPicture> {
+        self.publisher.picture().clone()
+    }
+
+    /// Remembers that the picture is predicted from this one.
+    pub fn use_reference(&mut self, reference: &Reference) {
+        self.uses_damaged_reference |= reference.damaged;
+        let picture = &reference.picture;
+        if !self.used.iter().any(|used| Arc::ptr_eq(used, picture)) {
+            self.used.push(picture.clone());
+        }
+    }
+
+    /// Makes rows available to other pictures as soon as they are finished.
+    /// The slices have to come in order for that.
+    pub fn publish_early(&mut self) {
+        self.complete_to = Some(0);
+    }
+
+    /// Prepares for a slice that starts at the macroblock `first`. `next` is
+    /// the first one of the slice after it.
+    pub fn start_slice(&mut self, first: usize, next: Option<usize>) {
+        self.slice_limit = next.unwrap_or(self.macroblocks.len());
+        // After a loss, the rest has to wait for concealment.
+        self.complete_to = self.complete_to.filter(|&end| first <= end).map(|_| first);
+    }
+
+    /// Takes note that the current slice is decoded up to an address, and
+    /// publishes rows that are finished.
+    pub fn advance(&mut self, address: usize) {
+        let Some(complete_to) = &mut self.complete_to else {
+            return;
         };
-        (frame, Arc::new(self.macroblocks))
+        *complete_to = address;
+        let rows = address.min(self.slice_limit) / self.width_in_mbs;
+        // Intra prediction needs the samples of the last row as they were
+        // before deblocking.
+        if self.deblocked_rows + 2 > rows {
+            return;
+        }
+        while self.deblocked_rows + 2 <= rows {
+            deblock::deblock_row(self, self.deblocked_rows);
+            self.deblocked_rows += 1;
+        }
+        // The next row still changes the last lines.
+        let lines = self.deblocked_rows * 16 - 3;
+        self.publisher
+            .publish(&self.planes, &self.macroblocks, lines);
+    }
+
+    /// Does what is left when all slices are decoded. `references` are the
+    /// pictures that can be used for concealment.
+    pub fn finish(mut self, references: &[Reference]) {
+        let missing_macroblocks = self
+            .macroblocks
+            .iter()
+            .filter(|mb| mb.slice.is_none())
+            .count();
+        for row in self.deblocked_rows..self.macroblocks.len() / self.width_in_mbs {
+            deblock::deblock_row(&mut self, row);
+        }
+        conceal::conceal(&mut self, references);
+        self.publisher.publish_rest(self.planes, self.macroblocks);
+        let is_damaged = |picture: &Arc<SharedPicture>| picture.outcome().is_damaged();
+        self.publisher.finish(Outcome {
+            missing_macroblocks,
+            uses_damaged_reference: self.uses_damaged_reference || self.used.iter().any(is_damaged),
+        });
     }
 }
