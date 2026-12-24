@@ -1,19 +1,21 @@
 #!/bin/sh
 # Makes the test streams in this directory from FFmpeg's synthetic sources,
 # and the CRC-32 of every frame as decoded by FFmpeg.
-# random.h264 comes from the test in src/random_syntax.rs instead.
+# The random streams come from the test in src/random_syntax.rs
+# instead.
 set -eu
 cd "$(dirname "$0")"
 
 encode() { # name, frames, source, qp, x264 options
     ffmpeg -v error -y -f lavfi -i "$3" -frames:v "$2" -pix_fmt yuv420p \
-        -c:v libx264 -profile:v baseline -qp "$4" -x264-params "keyint=1:$5" \
+        -c:v libx264 -profile:v baseline -qp "$4" -x264-params "$5" \
         -bsf:v filter_units=remove_types=6 -f h264 "$1.h264"
 }
 
-encode slices 3 "testsrc2=size=150x86:rate=5" 24 slices=4
-encode sliced-deblocking 2 "mandelbrot=size=208x112:rate=5:start_scale=0.5" 30 sliced-threads=1:threads=3
-encode noise 2 "color=gray:size=64x48:rate=5,noise=alls=100:allf=t" 8 slice-max-mbs=5
+encode slices 3 "testsrc2=size=150x86:rate=5" 24 keyint=1:slices=4
+encode sliced-deblocking 2 "mandelbrot=size=208x112:rate=5:start_scale=0.5" 30 keyint=1:sliced-threads=1:threads=3
+encode noise 2 "color=gray:size=64x48:rate=5,noise=alls=100:allf=t" 8 keyint=1:slice-max-mbs=5
+encode inter 12 "testsrc2=size=150x86:rate=5" 28 keyint=6:min-keyint=6:scenecut=0:ref=3:slices=2:partitions=all:subme=8
 
 for stream in *.h264; do
     ffmpeg -v error -y -i "$stream" -fps_mode passthrough -pix_fmt yuv420p \

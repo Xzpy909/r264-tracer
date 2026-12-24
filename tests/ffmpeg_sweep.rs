@@ -22,18 +22,32 @@ const SOURCES: [&str; 4] = [
 
 const QPS: [u8; 9] = [1, 5, 12, 18, 24, 29, 35, 42, 51];
 
-const OPTIONS: [&str; 9] = [
-    "keyint=1",
-    "keyint=1:deblock=6,6:chroma-qp-offset=-12",
-    "keyint=1:deblock=-3,-2:chroma-qp-offset=12",
-    "keyint=1:no-deblock=1:slices=3",
-    "keyint=1:slices=4",
+/// x264 options and the number of frames to encode with them.
+const OPTIONS: [(u32, &str); 18] = [
+    (3, "keyint=1"),
+    (3, "keyint=1:deblock=6,6:chroma-qp-offset=-12"),
+    (3, "keyint=1:deblock=-3,-2:chroma-qp-offset=12"),
+    (3, "keyint=1:no-deblock=1:slices=3"),
+    (3, "keyint=1:slices=4"),
     // Slices that end in the middle of a row.
-    "keyint=1:slice-max-mbs=7",
+    (3, "keyint=1:slice-max-mbs=7"),
     // Deblocking that stops at slice edges.
-    "keyint=1:sliced-threads=1:threads=3",
-    "keyint=1:aq-mode=2:aq-strength=3:partitions=all",
-    "keyint=1:partitions=none:constrained-intra=1",
+    (3, "keyint=1:sliced-threads=1:threads=3"),
+    (3, "keyint=1:aq-mode=2:aq-strength=3:partitions=all"),
+    (3, "keyint=1:partitions=none:constrained-intra=1"),
+    // From here on with P slices.
+    (8, "ref=1:partitions=none:me=dia:subme=1"),
+    (8, "ref=4:partitions=all:subme=9:me=umh:trellis=0"),
+    (8, "ref=3:partitions=all:subme=7:slices=3:deblock=3,3"),
+    (8, "ref=2:partitions=all:slice-max-mbs=7:no-deblock=1"),
+    (8, "ref=2:partitions=all:sliced-threads=1:threads=3"),
+    (8, "ref=2:constrained-intra=1:partitions=all:subme=8"),
+    (8, "ref=2:intra-refresh=1:keyint=5:partitions=all"),
+    (8, "ref=4:keyint=4:min-keyint=1:open-gop=1:mixed-refs=1"),
+    (
+        8,
+        "ref=2:aq-mode=2:aq-strength=3:no-dct-decimate=1:no-fast-pskip=1",
+    ),
 ];
 
 #[test]
@@ -46,8 +60,8 @@ fn matches_ffmpeg() {
             let path = dir.join(format!("{i}.h264"));
             scope.spawn(move || {
                 for qp in QPS {
-                    for options in OPTIONS {
-                        compare(source, qp, options, &path);
+                    for (frames, options) in OPTIONS {
+                        compare(source, frames, qp, options, &path);
                     }
                 }
             });
@@ -56,12 +70,19 @@ fn matches_ffmpeg() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Encodes three frames and compares both decoders' output.
-fn compare(source: &str, qp: u8, options: &str, path: &Path) {
+/// Encodes some frames and compares both decoders' output.
+fn compare(source: &str, frames: u32, qp: u8, options: &str, path: &Path) {
     let case = format!("{source} qp={qp} {options}");
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
-        .args(["-frames:v", "3", "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+        .args([
+            "-frames:v",
+            &frames.to_string(),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+        ])
         .args(["-profile:v", "baseline", "-qp", &qp.to_string()])
         .args(["-x264-params", options, "-f", "h264"])
         .arg(path)
@@ -76,9 +97,9 @@ fn compare(source: &str, qp: u8, options: &str, path: &Path) {
         .unwrap();
     assert!(output.status.success(), "{case}");
 
-    let frames = common::decode(&std::fs::read(path).unwrap());
-    let ours: Vec<u8> = frames.iter().flat_map(|f| f.to_i420()).collect();
-    assert_eq!(frames.len(), 3, "{case}");
+    let decoded = common::decode(&std::fs::read(path).unwrap());
+    let ours: Vec<u8> = decoded.iter().flat_map(|f| f.to_i420()).collect();
+    assert_eq!(decoded.len(), frames as usize, "{case}");
     if let Some(at) = ours.iter().zip(&output.stdout).position(|(a, b)| a != b) {
         panic!("{case}: first difference at byte {at}");
     }
