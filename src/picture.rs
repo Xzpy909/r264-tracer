@@ -108,6 +108,8 @@ pub(crate) struct Picture {
     /// Header of the first slice, to tell when the next picture starts.
     pub first_header: SliceHeader,
     pub order_count: OrderCount,
+    /// For the user.
+    pub timestamp: Option<i64>,
     pub width_in_mbs: usize,
     pub bit_depths: BitDepths,
     pub planes: Planes,
@@ -134,6 +136,7 @@ impl Picture {
         first_header: SliceHeader,
         order_count: OrderCount,
         in_chunks: bool,
+        timestamp: Option<i64>,
     ) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
         let count = width_in_mbs * sps.frame_height_in_mbs() as usize;
@@ -144,6 +147,7 @@ impl Picture {
             sps,
             first_header,
             order_count,
+            timestamp,
             width_in_mbs,
             bit_depths,
             planes: Planes::grey(count * 256, bit_depths),

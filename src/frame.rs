@@ -16,11 +16,13 @@ pub struct Frame {
     /// Also used by the decoder, as a reference picture.
     pub(crate) picture: Arc<SharedPicture>,
     pub(crate) crop: Crop,
+    pub(crate) timestamp: Option<i64>,
 }
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Frame) -> bool {
         (self.width(), self.height()) == (other.width(), other.height())
+            && self.timestamp == other.timestamp
             && self.picture.bit_depths == other.picture.bit_depths
             && self.picture.outcome() == other.picture.outcome()
             && (0..3).all(|plane| match self.is_eight_bit() {
@@ -53,6 +55,13 @@ impl Frame {
     /// Height of the visible picture in luma samples.
     pub fn height(&self) -> usize {
         self.picture.height - (self.crop.top + self.crop.bottom) as usize
+    }
+
+    /// What was given to [`Decoder::decode_sample`](crate::Decoder::decode_sample)
+    /// or [`Decoder::set_timestamp`](crate::Decoder::set_timestamp) for this
+    /// frame.
+    pub fn timestamp(&self) -> Option<i64> {
+        self.timestamp
     }
 
     /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr.

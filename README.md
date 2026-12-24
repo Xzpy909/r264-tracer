@@ -14,7 +14,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 
 | | |
 |---|---|
-| Input | Raw H.264 streams (Annex B), or single NAL units |
+| Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
 | Pictures | Progressive 4:2:0 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -45,8 +45,9 @@ frames that were predicted from damaged ones say so too.
 5. **Robustness** (done): conformance streams, long fuzzing runs, concealing lost
    macroblocks.
 6. **Speed** (done): benchmarks and tuning, threads.
-7. **Later**: 10-bit video (done), interlaced video, MP4 and MKV, and the Baseline
-   features that are rare in practice (slice groups, redundant slices).
+7. **Later**: 10-bit video (done), pictures from MP4 and MKV files (done),
+   interlaced video, and the Baseline features that are rare in practice (slice
+   groups, redundant slices).
 
 ## Use
 
@@ -70,6 +71,23 @@ decoder.flush();
 
 `to_i420` always gives 8 bits per sample. Video with 9 or 10 bits is rounded to
 that; `Frame::to_i420_16` and `Frame::rows_16` give all of them.
+
+This library does not read MP4 and MKV files itself. When another one does, give
+the decoder what it finds:
+
+```rust
+// The contents of the `avcC` box in MP4, or of `CodecPrivate` in MKV.
+decoder.configure(&config)?;
+// Then each sample or block in the order of the file, with its time.
+decoder.decode_sample(&data, Some(time))?;
+while let Some(frame) = decoder.next_frame() {
+    let time = frame.timestamp();
+    // ...
+}
+```
+
+After a jump to another place in the file, call `Decoder::reset` and go on with a
+key frame.
 
 From the command line, to a raw I420 file:
 

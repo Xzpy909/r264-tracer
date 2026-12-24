@@ -790,7 +790,7 @@ impl<'a> Generator<'a> {
         slice: &mut Bits,
     ) {
         let order_count = Dpb::default().start_picture(&self.sps, header);
-        let mut picture = Picture::new(self.sps.clone(), header.clone(), order_count, false);
+        let mut picture = Picture::new(self.sps.clone(), header.clone(), order_count, false, None);
         let number = picture.add_slice(header, pps);
         let qp = header.slice_qp;
         if pps.entropy_coding_mode_flag {

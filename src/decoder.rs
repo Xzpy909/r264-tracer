@@ -5,7 +5,7 @@ use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::job::{Job, Pool, Slice};
-use crate::nal::{NalType, NalUnit};
+use crate::nal::{self, AvcConfig, NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::sample::MAX_BIT_DEPTH;
@@ -23,6 +23,10 @@ pub struct Decoder {
     /// will be decoded on another thread.
     slices: Vec<Slice>,
     pub(crate) dpb: Dpb,
+    /// For the next picture.
+    timestamp: Option<i64>,
+    /// Bytes of the length before each NAL unit of a sample.
+    length_size: usize,
     pool: Option<Pool>,
     /// The latest pictures that went to the pool.
     in_progress: VecDeque<Arc<SharedPicture>>,
@@ -43,6 +47,8 @@ impl Decoder {
             picture: None,
             slices: Vec::new(),
             dpb: Dpb::default(),
+            timestamp: None,
+            length_size: 4,
             pool: None,
             in_progress: VecDeque::new(),
         }
@@ -104,6 +110,51 @@ impl Decoder {
         }
     }
 
+    /// Prepares for video from an MP4 or MKV file. `config` is the
+    /// `AVCDecoderConfigurationRecord` of its track: the contents of the `avcC`
+    /// box or of `CodecPrivate`.
+    pub fn configure(&mut self, config: &[u8]) -> Result<()> {
+        let config = AvcConfig::parse(config)?;
+        self.length_size = config.length_size;
+        let mut result = Ok(());
+        for unit in config.parameter_sets {
+            result = result.and(self.decode_nal(unit));
+        }
+        result
+    }
+
+    /// Decodes a whole picture as an MP4 or MKV file stores it, after
+    /// [`Decoder::configure`]. Its frame gets the timestamp, in any unit.
+    ///
+    /// An error concerns a part of the picture only, and decoding can go on
+    /// with the next one. If there are several, this returns the first.
+    pub fn decode_sample(&mut self, data: &[u8], timestamp: Option<i64>) -> Result<()> {
+        self.finish_picture();
+        self.set_timestamp(timestamp);
+        let mut result = Ok(());
+        for unit in nal::length_prefixed_units(data, self.length_size) {
+            result = result.and(self.decode_nal(unit));
+        }
+        // Nothing more of this picture will come.
+        self.finish_picture();
+        result
+    }
+
+    /// Sets what [`Frame::timestamp`] returns for the pictures that start from
+    /// now on, in any unit.
+    pub fn set_timestamp(&mut self, timestamp: Option<i64>) {
+        self.timestamp = timestamp;
+    }
+
+    /// Forgets all pictures, to go on at another place in the video. Frames
+    /// that were not taken yet are lost. Parameter sets stay.
+    pub fn reset(&mut self) {
+        self.picture = None;
+        self.slices.clear();
+        self.dpb = Dpb::default();
+        self.timestamp = None;
+    }
+
     /// Takes the next frame in output order.
     ///
     /// A frame can come once the first NAL unit after it has arrived. It may
@@ -130,6 +181,7 @@ impl Decoder {
         let sps = picture.sps.clone();
         let header = picture.first_header.clone();
         let order_count = picture.order_count;
+        let timestamp = picture.timestamp;
         let shared = picture.shared();
         let references: Vec<_> = self
             .dpb
@@ -159,7 +211,7 @@ impl Decoder {
         let macroblocks = shared.width * shared.height / 256;
         let show = can_conceal || shared.outcome().missing_macroblocks < macroblocks;
         self.dpb
-            .finish_picture(&sps, &header, order_count, shared, show);
+            .finish_picture(&sps, &header, order_count, shared, show, timestamp);
     }
 
     fn slice(&mut self, nal: NalUnit) -> Result<()> {
@@ -193,6 +245,7 @@ impl Decoder {
                 header.clone(),
                 order_count,
                 self.pool.is_some(),
+                self.timestamp,
             )
         });
         let poc = picture.order_count.frame();
