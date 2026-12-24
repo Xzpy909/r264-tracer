@@ -439,21 +439,23 @@ impl SliceDecoder<'_> {
     }
 
     /// Predicts the samples of the macroblock from its motion data.
-    fn predict_samples(&mut self, address: usize, current: &Macroblock) -> Result<()> {
+    fn predict_samples(&mut self, address: usize, current: &mut Macroblock) -> Result<()> {
         // Blocks with the same motion are predicted together.
-        let same = |blocks: &[usize]| {
-            blocks.windows(2).all(|pair| {
-                (0..2).all(|list| current.motion(list, pair[0]) == current.motion(list, pair[1]))
-            })
-        };
         const BLOCKS_8X8: [[usize; 4]; 4] =
             [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
-        let is_uniform = BLOCKS_8X8.map(|blocks| same(&blocks));
-        if is_uniform == [true; 4] && same(&[0, 2, 8, 10]) {
+        if (0..2).all(|list| {
+            current.ref_idx[list] == [current.ref_idx[list][0]; 4]
+                && current.vectors[list] == [current.vectors[list][0]; 16]
+        }) {
+            current.is_uniform = true;
             return self.predict_partition(address, current, WHOLE);
         }
-        for (blocks, is_uniform) in BLOCKS_8X8.into_iter().zip(is_uniform) {
-            if is_uniform {
+        for blocks in BLOCKS_8X8 {
+            if current
+                .vectors
+                .iter()
+                .all(|v| blocks.iter().all(|&block| v[block] == v[blocks[0]]))
+            {
                 let part = partition(blocks[0] % 4, blocks[0] / 4, 2, 2);
                 self.predict_partition(address, current, part)?;
             } else {

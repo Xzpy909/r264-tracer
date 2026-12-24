@@ -233,6 +233,11 @@ impl<'a> SliceDecoder<'a> {
         let Some(mb_type) = mb_type.checked_sub(inter_types) else {
             let allows_8x8 = self.inter_prediction(address, &neighbours, &mut current, mb_type)?;
             current.coded_block_pattern = self.coded_block_pattern(&neighbours, false)?;
+            if current.coded_block_pattern == 0 {
+                current.qp = self.qp;
+                self.previous_qp_changed = false;
+                return Ok(current);
+            }
             let has_luma = current.coded_block_pattern & 15 != 0;
             if has_luma && allows_8x8 && self.context.transform_8x8_mode {
                 current.transform_8x8 = self.transform_8x8_flag(&neighbours)?;
@@ -461,12 +466,16 @@ impl<'a> SliceDecoder<'a> {
             let mut coeffs = [0; 16];
             let has_residual = match dc {
                 Some(dc) => {
-                    scale_4x4(&levels[..15], 1, scale, current.qp, &mut coeffs);
+                    if current.total_coeff[block] > 0 {
+                        scale_4x4(&levels[..15], 1, scale, current.qp, &mut coeffs);
+                    }
                     coeffs[0] = dc[block];
                     dc[block] != 0 || current.total_coeff[block] > 0
                 }
                 None if mode == LumaMode::Inter => {
-                    scale_4x4(levels, 0, scale, current.qp, &mut coeffs);
+                    if current.total_coeff[block] > 0 {
+                        scale_4x4(levels, 0, scale, current.qp, &mut coeffs);
+                    }
                     current.total_coeff[block] > 0
                 }
                 None => {

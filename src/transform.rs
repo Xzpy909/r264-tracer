@@ -118,6 +118,12 @@ pub(crate) fn add_residual_4x4(block: &mut [i32; 16], plane: &mut [u8], at: usiz
     if block.iter().map(|c| c.abs()).sum::<i32>() > i32::from(i16::MAX) - 32 {
         LARGE_RESIDUAL.set(true);
     }
+    if block[1..] == [0; 15] {
+        // Common, and the transform would spread it evenly.
+        let [dc, ..] = *block;
+        block.fill(dc);
+        return add(block, 4, plane, at, stride);
+    }
     let mut transform = |at: usize, step: usize| {
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| block[at + i * step]);
         let e = a + c;

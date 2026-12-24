@@ -54,6 +54,8 @@ pub(crate) struct Macroblock {
     pub ref_ids: [[u32; 4]; 2],
     /// For each list the motion vector of each 4x4 block in raster order.
     pub vectors: [[MotionVector; 16]; 2],
+    /// Whether all blocks have the same reference pictures and vectors.
+    pub is_uniform: bool,
     /// Magnitudes of the vector differences they were coded as, up to 255.
     pub vector_differences: [[[u8; 2]; 16]; 2],
     /// Mask of the 8x8 blocks that use direct prediction.
@@ -76,6 +78,7 @@ impl Macroblock {
             ref_idx: [[-1; 4]; 2],
             ref_ids: [[0; 4]; 2],
             vectors: [[MotionVector::default(); 16]; 2],
+            is_uniform: false,
             vector_differences: [[[0; 2]; 16]; 2],
             direct_blocks: 0,
         }
