@@ -35,6 +35,7 @@ mod bits;
 mod cabac;
 mod cabac_tables;
 mod cavlc;
+mod conceal;
 mod deblock;
 mod decoder;
 mod dpb;

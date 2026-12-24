@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use crate::conceal;
+use crate::deblock;
 use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
@@ -39,7 +41,8 @@ impl Decoder {
     /// Decodes one NAL unit, given without its start code.
     ///
     /// An error concerns this NAL unit only: the decoder can go on with the
-    /// next one. Macroblocks lost that way are counted in the frame.
+    /// next one. Macroblocks lost that way are concealed and counted in the
+    /// frame.
     pub fn decode_nal(&mut self, data: &[u8]) -> Result<()> {
         let nal = NalUnit::parse(data)?;
         match nal.kind {
@@ -91,12 +94,16 @@ impl Decoder {
     }
 
     fn finish_picture(&mut self) {
-        if let Some(picture) = self.picture.take() {
+        if let Some(mut picture) = self.picture.take() {
             let sps = picture.sps.clone();
             let header = picture.first_header.clone();
             let order_count = picture.order_count;
-            // A picture of which nothing was decoded would be all grey.
-            let show = picture.macroblocks.iter().any(|mb| mb.slice.is_some());
+            let references = self.dpb.nearest(&header, order_count);
+            // Without either, the picture is all grey.
+            let show =
+                !references.is_empty() || picture.macroblocks.iter().any(|mb| mb.slice.is_some());
+            deblock::deblock(&mut picture);
+            conceal::conceal(&mut picture, &references);
             let finished = picture.finish();
             self.dpb
                 .finish_picture(&sps, &header, order_count, finished, show);
@@ -131,7 +138,7 @@ impl Decoder {
             Picture::new(sps.clone(), header.clone(), order_count)
         });
         let poc = picture.order_count.frame();
-        let references = self.dpb.reference_lists(&sps, &header, poc);
+        let references = self.dpb.reference_lists(&sps, &header, picture.order_count);
         let context = SliceContext::new(&sps, &pps, &header, references, poc);
         macroblock::decode_slice(picture, &header, &pps, &context, reader)
     }

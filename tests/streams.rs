@@ -117,6 +117,51 @@ fn a_lost_slice_leaves_the_rest_intact() {
     assert!(frames[1..] == intact[1..]);
 }
 
+/// Mean difference between the luma samples of two frames.
+fn difference(a: &Frame, b: &Frame) -> f64 {
+    let pairs = a.rows(0).flatten().zip(b.rows(0).flatten());
+    let sum: u64 = pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    sum as f64 / (a.width() * a.height()) as f64
+}
+
+#[test]
+fn lost_slices_are_concealed() {
+    // The slice to lose, and the largest difference in its frame.
+    for (stream, lost, limit) in [
+        // From another frame. Grey areas would be 21 and 20.
+        ("inter", 3, 3.0),
+        ("main", 5, 7.0),
+        // From around the slice, in the first picture. Grey would be 11.
+        ("slices", 1, 6.0),
+    ] {
+        let (_, data, _) = STREAMS.into_iter().find(|s| s.0 == stream).unwrap();
+        let slices = nal::annex_b_units(data).filter(|u| is_slice(u));
+        let lost = slices.map(<[u8]>::as_ptr).nth(lost).unwrap();
+        let kept = nal::annex_b_units(data).filter(|u| u.as_ptr() != lost);
+        let (frames, errors) = decode_damaged(kept);
+        assert_eq!(errors, 0, "{stream}");
+        let intact = common::decode(data);
+        let (frame, original) = frames
+            .iter()
+            .zip(&intact)
+            .find(|(frame, _)| frame.missing_macroblocks() > 0)
+            .unwrap();
+        let difference = difference(frame, original);
+        assert!(difference < limit, "{stream}: {difference}");
+    }
+}
+
+#[test]
+fn repeated_slices_change_nothing() {
+    for (name, stream, _) in STREAMS {
+        let units = nal::annex_b_units(stream);
+        let doubled = units.flat_map(|u| std::iter::repeat_n(u, 1 + usize::from(is_slice(u))));
+        let (frames, errors) = decode_damaged(doubled);
+        assert_eq!(errors, 0, "{name}");
+        assert!(frames == common::decode(stream), "{name}");
+    }
+}
+
 #[test]
 fn a_lost_frame_damages_the_ones_after_it() {
     let (_, stream, _) = STREAMS[3];

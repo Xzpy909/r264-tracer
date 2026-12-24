@@ -50,7 +50,8 @@ impl Frame {
             .map(move |row| &row[left..left + width])
     }
 
-    /// Number of macroblocks that were lost or damaged. They are grey.
+    /// Number of macroblocks that were lost or damaged. They are filled in
+    /// from other frames or from what is around them.
     pub fn missing_macroblocks(&self) -> usize {
         self.missing_macroblocks
     }

@@ -2,7 +2,7 @@
 //! 7.3.5.2) and deriving motion vectors (clause 8.4.1).
 
 use crate::dpb::distance_scale;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::inter::{self, Area, MotionVector};
 use crate::macroblock::{Neighbours, SliceDecoder};
 use crate::picture::{Kind, Macroblock};
@@ -404,10 +404,12 @@ impl SliceDecoder<'_> {
                     0
                 } else {
                     let id = colocated.ref_ids[col_list][block_8x8];
-                    self.context.references[0]
+                    let found = self.context.references[0]
                         .iter()
-                        .position(|r| r.as_ref().is_some_and(|r| r.id == id))
-                        .ok_or(Error::Invalid("missing reference picture"))?
+                        .position(|r| r.as_ref().is_some_and(|r| r.id == id));
+                    // Only after damage it is not there.
+                    self.picture.uses_damaged_reference |= found.is_none();
+                    found.unwrap_or(0)
                 };
                 let first = self.context.reference(0, index)?;
                 let vectors = match distance_scale(self.context.poc, first, second) {
@@ -527,7 +529,7 @@ fn median_prediction(motions: NeighbourMotions, wanted: i8) -> MotionVector {
 }
 
 impl Macroblock {
-    fn motion(&self, list: usize, block: usize) -> NeighbourMotion {
+    pub fn motion(&self, list: usize, block: usize) -> NeighbourMotion {
         (
             self.ref_idx[list][block / 8 * 2 + block % 4 / 2],
             self.vectors[list][block],

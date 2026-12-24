@@ -550,7 +550,7 @@ impl<'a> Generator<'a> {
             }
             let (header, _) = self.parse(&kind, &bits, &pps);
             let poc = order_count.frame();
-            let references = dpb.reference_lists(&self.sps, &header, poc);
+            let references = dpb.reference_lists(&self.sps, &header, order_count);
             let context = SliceContext::new(&self.sps, &pps, &header, references, poc);
             self.macroblocks(&header, &pps, &context, range[0]..range[1], &mut bits);
             self.nal(kind.nal_header(), &bits);

@@ -55,6 +55,9 @@ struct Entry {
     fills_gap: bool,
     /// `None` for a missing frame that nothing can stand in for.
     reference: Option<Reference>,
+    /// Whether there is nothing to see in it, because it was lost before any
+    /// other picture was there.
+    is_empty: bool,
     /// The frame until it has been output.
     waiting: Option<Frame>,
 }
@@ -151,6 +154,7 @@ impl Dpb {
                 poc: order_count.frame(),
                 fills_gap: true,
                 reference: stand_in.map(|r| Reference { damaged: true, ..r }),
+                is_empty: false,
                 waiting: None,
             });
         }
@@ -242,9 +246,14 @@ impl Dpb {
         }
     }
 
-    /// Builds the reference lists of a slice of the picture with picture order
-    /// count `poc`.
-    pub fn reference_lists(&self, sps: &Sps, header: &SliceHeader, poc: i32) -> ReferenceLists {
+    /// Builds the reference lists of a slice of the current picture.
+    pub fn reference_lists(
+        &self,
+        sps: &Sps,
+        header: &SliceHeader,
+        order_count: OrderCount,
+    ) -> ReferenceLists {
+        let poc = order_count.frame();
         let max_pic_num = 1i32 << sps.log2_max_frame_num;
         let mut short_term: Vec<_> = self.with_marking(|m| m == Marking::ShortTerm).collect();
         let mut long_term: Vec<_> = self
@@ -294,7 +303,7 @@ impl Dpb {
         let mut lists = [Vec::new(), Vec::new()];
         for (list, initial) in initial.into_iter().enumerate() {
             if list == 0 || header.slice_type == SliceType::B {
-                lists[list] = self.modified_list(header, list, initial, max_pic_num);
+                lists[list] = self.modified_list(header, order_count, list, initial, max_pic_num);
             }
         }
         lists
@@ -304,6 +313,7 @@ impl Dpb {
     fn modified_list(
         &self,
         header: &SliceHeader,
+        order_count: OrderCount,
         list: usize,
         initial: Vec<&Entry>,
         max_pic_num: i32,
@@ -345,9 +355,19 @@ impl Dpb {
             list.remove(later.map_or(active - 1, |at| index + at));
             list.insert(index, found);
         }
+        // Where a picture is missing, the nearest one stands in for it.
+        let stand_in = match list.iter().any(|entry| entry.is_none()) {
+            true => self.nearest(header, order_count).first().copied(),
+            false => None,
+        };
         list.into_iter()
             .map(|entry| {
-                let entry = entry?;
+                let Some(entry) = entry else {
+                    return stand_in.map(|r| Reference {
+                        damaged: true,
+                        ..r.clone()
+                    });
+                };
                 Some(Reference {
                     poc: entry.poc,
                     is_long_term: entry.marking != Marking::ShortTerm,
@@ -355,6 +375,22 @@ impl Dpb {
                 })
             })
             .collect()
+    }
+
+    /// The pictures in the buffer that show something, from the one shown
+    /// closest to the current picture to the one that is furthest away.
+    pub fn nearest(&self, header: &SliceHeader, order_count: OrderCount) -> Vec<&Reference> {
+        let entries = self.entries.iter().filter(|e| !e.fills_gap && !e.is_empty);
+        let mut found: Vec<_> = entries
+            .filter_map(|e| Some((e.poc, e.reference.as_ref()?)))
+            .collect();
+        // Counting starts again with an IDR picture, after all others.
+        let poc = match header.idr {
+            true => i32::MAX,
+            false => order_count.frame(),
+        };
+        found.sort_by_key(|(other, _)| other.abs_diff(poc));
+        found.into_iter().map(|(_, reference)| reference).collect()
     }
 
     fn with_marking(&self, test: impl Fn(Marking) -> bool) -> impl Iterator<Item = &Entry> {
@@ -429,6 +465,7 @@ impl Dpb {
                 is_long_term: false,
                 damaged: frame.is_damaged(),
             }),
+            is_empty: !show,
             waiting: show.then_some(frame),
         });
 

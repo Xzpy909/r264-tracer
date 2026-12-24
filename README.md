@@ -31,8 +31,9 @@ is what **most video files** contain. Everything else is reported as
 also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
-with the next one. Lost macroblocks are grey and counted in the frame. Frames
-that were predicted from damaged ones say so too.
+with the next one. Lost macroblocks are filled in from other frames, with motion
+like that around them, or from what surrounds them. The frame counts them, and
+frames that were predicted from damaged ones say so too.
 
 ## Plan
 
@@ -41,7 +42,7 @@ that were predicted from damaged ones say so too.
    output order.
 3. **Main** (done): CABAC, B slices, weighted prediction.
 4. **High** (done): 8x8 transform, Intra 8x8, scaling matrices.
-5. **Robustness**: conformance streams, long fuzzing runs, concealing lost
+5. **Robustness** (done): conformance streams, long fuzzing runs, concealing lost
    macroblocks.
 6. **Speed**: benchmarks and tuning, threads.
 7. **Later**: interlaced video, 10-bit, MP4 and MKV, and the Baseline features
@@ -95,6 +96,13 @@ cargo test --release matches_ffmpeg -- --ignored
 downloaded first. All that use only supported features match: 78 of the 135 in
 the main set and 25 of the 51 tested in the High profile set. Most of the others
 are interlaced.
+
+`tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
+any of them causes a panic:
+
+```sh
+cargo test --profile fuzz --test fuzz -- --ignored --nocapture
+```
 
 ## License
 

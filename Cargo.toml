@@ -12,3 +12,9 @@ publish = false
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+
+# For tests/fuzz.rs.
+[profile.fuzz]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

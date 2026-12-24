@@ -1,0 +1,196 @@
+//! Fills in macroblocks that were lost. The specification leaves open how.
+
+use crate::dpb::Reference;
+use crate::inter::{self, Area, MotionVector};
+use crate::picture::{Macroblock, Picture};
+
+/// Mean difference per sample above which a picture without inter prediction
+/// is taken for a new scene.
+const NEW_SCENE: u64 = 24;
+
+/// Conceals the missing macroblocks of a picture.
+///
+/// They are taken from other pictures, with motion like that around them.
+/// `references` are the pictures there are, the nearest one first. Without a
+/// picture that looks similar, the samples around the macroblock are spread
+/// over it.
+pub(crate) fn conceal(picture: &mut Picture, references: &[&Reference]) {
+    let is_missing = |mb: &Macroblock| mb.slice.is_none();
+    if !picture.macroblocks.iter().any(is_missing) {
+        return;
+    }
+    let references = match references.first() {
+        Some(nearest) if !is_new_scene(picture, nearest) => references,
+        _ => &[],
+    };
+    let mut is_known: Vec<_> = picture
+        .macroblocks
+        .iter()
+        .map(|mb| !is_missing(mb))
+        .collect();
+    for address in 0..is_known.len() {
+        if !is_known[address] {
+            let around = Around::new(picture, &is_known, address);
+            if references.is_empty() {
+                spread(picture, address, &around);
+            } else {
+                copy(picture, address, &around, references);
+            }
+            is_known[address] = true;
+        }
+    }
+}
+
+/// The macroblocks on each side that have samples.
+struct Around {
+    left: Option<usize>,
+    right: Option<usize>,
+    above: Option<usize>,
+    below: Option<usize>,
+}
+
+impl Around {
+    fn new(picture: &Picture, is_known: &[bool], address: usize) -> Around {
+        let width = picture.width_in_mbs;
+        let x = address % width;
+        let known = |other: usize| is_known.get(other).is_some_and(|k| *k).then_some(other);
+        Around {
+            left: (x > 0).then(|| address - 1).and_then(known),
+            right: (x + 1 < width).then_some(address + 1).and_then(known),
+            above: address.checked_sub(width).and_then(known),
+            below: known(address + width),
+        }
+    }
+}
+
+/// Whether a picture that has only intra macroblocks shows something else
+/// than the one before it.
+fn is_new_scene(picture: &Picture, before: &Reference) -> bool {
+    let mut difference = 0;
+    let mut count = 0;
+    for (address, mb) in picture.macroblocks.iter().enumerate() {
+        if mb.slice.is_none() {
+            continue;
+        }
+        if !mb.is_intra() {
+            return false;
+        }
+        let (at, stride) = picture.origin(address, 0);
+        for row in 0..16 {
+            let range = at + row * stride..at + row * stride + 16;
+            let pairs = picture.planes[0][range.clone()]
+                .iter()
+                .zip(&before.planes[0][range]);
+            difference += pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+        }
+        count += 256;
+    }
+    difference > NEW_SCENE * count
+}
+
+/// Predicts a macroblock from the reference and vector that fit best to the
+/// samples around it.
+fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[&Reference]) {
+    let mut candidates = vec![(references[0], MotionVector::default())];
+    // The neighbours, each with its block at the middle of the shared edge.
+    let neighbours = [
+        (around.left, 7),
+        (around.right, 4),
+        (around.above, 13),
+        (around.below, 1),
+    ];
+    for (neighbour, block) in neighbours {
+        let Some(neighbour) = neighbour else { continue };
+        let mb = &picture.macroblocks[neighbour];
+        for list in 0..2 {
+            let (index, vector) = mb.motion(list, block);
+            let id = mb.ref_ids[list][block / 8 * 2 + block % 4 / 2];
+            let reference = references.iter().find(|r| index >= 0 && r.id == id);
+            if let Some(reference) = reference {
+                let is_new = |(r, v): &(&Reference, _)| (r.id, *v) != (id, vector);
+                if candidates.iter().all(is_new) {
+                    candidates.push((reference, vector));
+                }
+            }
+        }
+    }
+
+    let width = picture.width_in_mbs;
+    let area = Area {
+        x: address % width * 16,
+        y: address / width * 16,
+        width: 16,
+        height: 16,
+    };
+    let stride = picture.stride(0);
+    let mut predict = |(reference, vector): (&Reference, MotionVector)| {
+        let sources = [Some((&*reference.planes, vector)), None];
+        inter::predict(&mut picture.planes, stride, area, sources, None);
+        mismatch(&picture.planes[0], stride, area, around)
+    };
+    let mut best = candidates[0];
+    if candidates.len() > 1 {
+        let costs = candidates.iter().map(|c| (predict(*c), *c));
+        best = costs.min_by_key(|(cost, _)| *cost).map_or(best, |c| c.1);
+    }
+    predict(best);
+    let (reference, vector) = best;
+    let mut mb = Macroblock::new(None);
+    mb.ref_idx[0] = [0; 4];
+    mb.ref_ids[0] = [reference.id; 4];
+    mb.vectors[0] = [vector; 16];
+    picture.macroblocks[address] = mb;
+    picture.uses_damaged_reference |= reference.damaged;
+}
+
+/// How much the luma samples along the edges of a macroblock differ from
+/// those across.
+fn mismatch(plane: &[u8], stride: usize, area: Area, around: &Around) -> u32 {
+    let at = area.y * stride + area.x;
+    let edge = |is_there: bool, inside: usize, distance: isize, step: usize| -> u32 {
+        if !is_there {
+            return 0;
+        }
+        let pair = |i: usize| {
+            let inside = inside + i * step;
+            plane[inside].abs_diff(plane[inside.wrapping_add_signed(distance)])
+        };
+        (0..16).map(|i| u32::from(pair(i))).sum()
+    };
+    let row = stride as isize;
+    edge(around.left.is_some(), at, -1, stride)
+        + edge(around.right.is_some(), at + 15, 1, stride)
+        + edge(around.above.is_some(), at, -row, 1)
+        + edge(around.below.is_some(), at + 15 * stride, row, 1)
+}
+
+/// Fills a macroblock with a mix of the samples next to its four sides, in
+/// which the closer ones count more.
+fn spread(picture: &mut Picture, address: usize, around: &Around) {
+    for plane in 0..3 {
+        let size = if plane == 0 { 16 } else { 8 };
+        let (at, stride) = picture.origin(address, plane);
+        let samples = &mut picture.planes[plane];
+        for y in 0..size {
+            for x in 0..size {
+                let here = at + y * stride + x;
+                let sides = [
+                    around.left.map(|_| (here - x - 1, x)),
+                    around.right.map(|_| (here - x + size, size - 1 - x)),
+                    around.above.map(|_| (at + x - stride, y)),
+                    around.below.map(|_| (at + x + size * stride, size - 1 - y)),
+                ];
+                let (mut sum, mut weights) = (0, 0);
+                for (other, distance) in sides.into_iter().flatten() {
+                    let weight = (size - distance) as u32;
+                    sum += u32::from(samples[other]) * weight;
+                    weights += weight;
+                }
+                // Without anything around it stays grey.
+                if let Some(mean) = (sum + weights / 2).checked_div(weights) {
+                    samples[here] = mean as u8;
+                }
+            }
+        }
+    }
+}
