@@ -12,6 +12,7 @@ use crate::sample::MAX_BIT_DEPTH;
 use crate::shared::{Publisher, SharedPicture};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
+use crate::slice_groups::GroupMap;
 use crate::sps::Sps;
 
 /// Decodes a sequence of NAL units into frames.
@@ -263,16 +264,18 @@ impl Decoder {
         let sps = self.sps[usize::from(pps.seq_parameter_set_id)]
             .clone()
             .ok_or(Error::MissingParameterSet)?;
-        check_supported(&sps, &pps)?;
+        check_supported(&sps)?;
         let (header, reader) = SliceHeader::parse(&nal, &sps, &pps)?;
         let start = reader.position();
-        if header.redundant_pic_cnt > 0 {
-            // A spare copy of a slice of the primary picture.
-            return Ok(());
-        }
-
         if let Some(picture) = &self.picture {
-            if !picture.first_header.same_picture(&header) {
+            let first = &picture.first_header;
+            // The copy of an IDR picture does not have to be one. It is no use
+            // then, because the references are not the same.
+            let is_other_kind = header.idr != first.idr || !Arc::ptr_eq(&sps, &picture.sps);
+            if header.redundant_pic_cnt > 0 && is_other_kind {
+                return Ok(());
+            }
+            if !first.same_picture(&header) {
                 self.finish_picture();
             }
         }
@@ -292,6 +295,14 @@ impl Decoder {
                 self.timestamp,
             )
         });
+        // Without threads, all that comes before a copy is decoded already.
+        if self.pool.is_none() && header.redundant_pic_cnt > 0 && !picture.needs_copy(&header) {
+            return Ok(());
+        }
+        let groups = match &pps.slice_groups {
+            Some(groups) => Some(GroupMap::new(&sps, groups, &header)?),
+            None => None,
+        };
         let order_count = picture.order_count;
         let references = self.dpb.reference_lists(&sps, &header, order_count);
         let context = SliceContext::new(&sps, &pps, &header, references, order_count);
@@ -303,6 +314,7 @@ impl Decoder {
             pps,
             context,
             field_contexts,
+            groups,
             rbsp: nal.rbsp,
             start,
         };
@@ -314,8 +326,8 @@ impl Decoder {
     }
 }
 
-/// Whether the decoder has every feature the parameter sets ask for.
-fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
+/// Whether the decoder has every feature the parameter set asks for.
+fn check_supported(sps: &Sps) -> Result<()> {
     let missing = [
         (sps.chroma_format_idc > 1, "chroma formats besides 4:2:0"),
         (
@@ -326,7 +338,6 @@ fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
             sps.qpprime_y_zero_transform_bypass_flag,
             "lossless transform bypass",
         ),
-        (pps.slice_groups.is_some(), "slice groups"),
     ];
     match missing.iter().find(|(present, _)| *present) {
         Some((_, feature)) => Err(Error::Unsupported(feature)),

@@ -10,6 +10,7 @@ use crate::picture::{Kind, Macroblock, Picture};
 use crate::sample::{Sample, grey, qp_offset, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
+use crate::slice_groups::GroupMap;
 use crate::syntax::{Entropy, ResidualBlock};
 use crate::transform::{
     add_residual_4x4, add_residual_8x8, chroma_dc, chroma_qp, luma_dc, scale_4x4, scale_8x8,
@@ -31,12 +32,14 @@ pub(crate) fn decode_slice(picture: &mut Picture, slice: &Slice, reader: BitRead
     };
     let mut decoder = SliceDecoder::new(picture, number, &slice.context, entropy, header.slice_qp);
     decoder.field_contexts = slice.field_contexts.as_deref();
+    decoder.groups = slice.groups.as_ref();
     // How many macroblocks come first in decoding order.
     let mut position = decoder.picture.start_of(header);
     decoder.picture.make_room(position);
     loop {
         let goes_on = if decoder.picture.has_pairs {
-            decoder.next_pair(&mut position)?;
+            decoder.next_pair(position)?;
+            position = decoder.after(position + 1);
             decoder.has_more_pairs()
         } else {
             decoder.next_macroblocks(&mut position)?
@@ -65,6 +68,8 @@ pub(crate) struct SliceDecoder<'a> {
     frame_context: &'a SliceContext,
     /// For field macroblocks in a frame, the top field first.
     pub field_contexts: Option<&'a [SliceContext; 2]>,
+    /// `None` when there is a single slice group.
+    groups: Option<&'a GroupMap>,
     /// Whether the current macroblock is one of those.
     is_field: bool,
     pub entropy: Entropy<'a>,
@@ -123,6 +128,7 @@ impl<'a> SliceDecoder<'a> {
             context,
             frame_context: context,
             field_contexts: None,
+            groups: None,
             is_field: false,
             entropy,
             qp,
@@ -131,27 +137,33 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
+    /// The number of the macroblock that follows another one in the slice.
+    fn after(&self, position: usize) -> usize {
+        self.groups
+            .map_or(position + 1, |groups| groups.next(position))
+    }
+
     /// Decodes the next macroblock, after any skipped ones that share a
     /// `mb_skip_run` with it. Returns whether the slice goes on after it.
-    fn next_macroblocks(&mut self, address: &mut usize) -> Result<bool> {
+    fn next_macroblocks(&mut self, position: &mut usize) -> Result<bool> {
         let has_skipped = self.context.slice_type != SliceType::I;
         if let Entropy::Cavlc(reader) = &mut self.entropy {
             if has_skipped {
                 let run = reader.ue()?;
                 let is_end = run > 0 && !reader.more_rbsp_data();
                 for _ in 0..run {
-                    self.decode_at(*address, SliceDecoder::skipped_macroblock)?;
-                    *address += 1;
+                    self.decode_at(*position, SliceDecoder::skipped_macroblock)?;
+                    *position = self.after(*position);
                 }
                 if is_end {
                     return Ok(false);
                 }
             }
-            self.decode_at(*address, SliceDecoder::macroblock)?;
+            self.decode_at(*position, SliceDecoder::macroblock)?;
         } else {
-            self.decode_at(*address, SliceDecoder::cabac_macroblock)?;
+            self.decode_at(*position, SliceDecoder::cabac_macroblock)?;
         }
-        *address += 1;
+        *position = self.after(*position);
         Ok(match &mut self.entropy {
             Entropy::Cavlc(reader) => reader.more_rbsp_data(),
             Entropy::Cabac(cabac) => !cabac.terminate(),
@@ -160,11 +172,11 @@ impl<'a> SliceDecoder<'a> {
 
     /// Decodes the next two macroblocks of a frame in which each pair can
     /// consist of field or of frame macroblocks.
-    pub fn next_pair(&mut self, position: &mut usize) -> Result<()> {
-        if *position >= self.picture.macroblocks.len() {
+    pub fn next_pair(&mut self, position: usize) -> Result<()> {
+        if position >= self.picture.macroblocks.len() {
             return Err(Error::Invalid("macroblock address"));
         }
-        let [top, bottom] = [0, 1].map(|i| self.picture.address(*position + i));
+        let [top, bottom] = [0, 1].map(|i| self.picture.address(position + i));
         let is_there = |address: usize| self.picture.macroblocks[address].slice.is_some();
         if is_there(top) || is_there(bottom) {
             return Err(Error::Invalid("macroblock coded twice"));
@@ -195,14 +207,11 @@ impl<'a> SliceDecoder<'a> {
         };
         self.select(top, is_field);
         self.decode_at(top, decode(is_top_skipped))?;
-        *position += 1;
         self.select(bottom, is_field);
         if !is_top_skipped {
             is_bottom_skipped = self.is_skipped(bottom)?;
         }
-        self.decode_at(bottom, decode(is_bottom_skipped))?;
-        *position += 1;
-        Ok(())
+        self.decode_at(bottom, decode(is_bottom_skipped))
     }
 
     /// Whether the slice goes on after a pair.

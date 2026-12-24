@@ -23,16 +23,17 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Weighted prediction | Explicit and implicit |
 | Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
 | Output | In display order |
-| Slices | Several per picture, in any order |
+| Slices | Several per picture, in any order, slice groups (FMO), redundant slices |
 | Deblocking | Complete for the above |
 
-That covers ordinary Baseline video, and Main, High and High 10 video, which is
-what **most video files** contain. Everything else is reported as
+That covers all of the Baseline, Main, High and High 10 profiles, which is what
+**most video files** contain. Everything else is reported as
 `Error::Unsupported`. All parameter sets and slice headers are parsed already,
 also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
-with the next one. Lost macroblocks are filled in from other frames, with motion
+with the next one. If the stream has a redundant slice for a lost one, that takes
+its place. Other lost macroblocks are filled in from other frames, with motion
 like that around them, or from what surrounds them. The frame counts them, and
 frames that were predicted from damaged ones say so too. When one field of a
 frame is not in the stream, the frame shows the other one with its lines doubled.
@@ -47,9 +48,8 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 5. **Robustness** (done): conformance streams, long fuzzing runs, concealing lost
    macroblocks.
 6. **Speed** (done): benchmarks and tuning, threads.
-7. **Later**: 10-bit video (done), pictures from MP4 and MKV files (done),
-   interlaced video (done), and the Baseline features that are rare in practice
-   (slice groups, redundant slices).
+7. **Later** (done): 10-bit video, pictures from MP4 and MKV files, interlaced
+   video, slice groups and redundant slices.
 
 ## Use
 
@@ -110,7 +110,8 @@ cargo run --release --example bench -- --threads 4 clip.h264
 
 `cargo test` needs nothing but Rust. The streams in `tests/data` were made with
 `tests/data/generate.sh` from synthetic pictures, and the checksums are those
-of FFmpeg's decoder.
+of FFmpeg's decoder, or of OpenH264 for slice groups, which FFmpeg does not
+have.
 
 Larger tests run on request. Two compare with FFmpeg:
 
@@ -124,11 +125,18 @@ cargo test --release matches_ffmpeg -- --ignored
   every macroblock type, every CAVLC code and rare uses of reference pictures,
   fields, pairs of macroblocks and prediction weights.
 
+Another one compares random streams with slice groups with the `h264dec` program
+of OpenH264:
+
+```sh
+R264_OPENH264=path/to/h264dec cargo test --release openh264 -- --ignored
+```
+
 `tests/conformance.rs` checks the official conformance streams, which have to be
-downloaded first. All that use only supported features match: 130 of the 135 in
+downloaded first. All that use only supported features match: 133 of the 135 in
 the main set and 46 of the 51 tested in the High profile set. Nine High 10
-streams come without decoded frames, and match FFmpeg. The others use slice
-groups, SP slices or 4:2:2 chroma.
+streams come without decoded frames, and match FFmpeg. The others use SP slices
+or 4:2:2 chroma.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:

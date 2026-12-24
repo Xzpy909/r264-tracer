@@ -57,6 +57,7 @@ mod scaling;
 mod shared;
 pub mod slice;
 mod slice_context;
+mod slice_groups;
 pub mod sps;
 mod syntax;
 mod transform;
