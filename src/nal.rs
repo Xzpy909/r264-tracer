@@ -1,0 +1,182 @@
+//! NAL units: finding them in a byte stream and unpacking them
+//! (clause 7.3.1, 7.4.1 and Annex B).
+
+use crate::error::{Error, Result};
+
+/// The `nal_unit_type` values this crate gives a name to (Table 7-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NalType {
+    /// Slice of a non-IDR picture.
+    Slice,
+    /// Slice data partition A, B or C (Extended profile).
+    DataPartition,
+    /// Slice of an IDR picture.
+    IdrSlice,
+    /// Supplemental enhancement information.
+    Sei,
+    /// Sequence parameter set.
+    Sps,
+    /// Picture parameter set.
+    Pps,
+    /// Access unit delimiter.
+    AccessUnitDelimiter,
+    /// End of sequence.
+    EndOfSequence,
+    /// End of stream.
+    EndOfStream,
+    /// Filler data.
+    Filler,
+    /// Any other type, including extensions such as SVC and MVC.
+    Other(u8),
+}
+
+/// A NAL unit with its header decoded and its payload unpacked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NalUnit {
+    /// `nal_ref_idc`: 0 means that no other picture refers to this one.
+    pub ref_idc: u8,
+    /// What the NAL unit holds.
+    pub kind: NalType,
+    /// The payload without emulation prevention bytes.
+    pub rbsp: Vec<u8>,
+}
+
+impl NalUnit {
+    /// Unpacks one NAL unit, given without its start code.
+    pub fn parse(data: &[u8]) -> Result<NalUnit> {
+        let (&header, payload) = data.split_first().ok_or(Error::UnexpectedEnd)?;
+        if header & 0x80 != 0 {
+            return Err(Error::Invalid("forbidden_zero_bit"));
+        }
+        let kind = match header & 0x1f {
+            1 => NalType::Slice,
+            2..=4 => NalType::DataPartition,
+            5 => NalType::IdrSlice,
+            6 => NalType::Sei,
+            7 => NalType::Sps,
+            8 => NalType::Pps,
+            9 => NalType::AccessUnitDelimiter,
+            10 => NalType::EndOfSequence,
+            11 => NalType::EndOfStream,
+            12 => NalType::Filler,
+            other => NalType::Other(other),
+        };
+        Ok(NalUnit {
+            ref_idc: (header >> 5) & 3,
+            kind,
+            rbsp: unescape(payload),
+        })
+    }
+}
+
+/// Removes `emulation_prevention_three_byte`s.
+fn unescape(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut copied = 0;
+    let mut i = 2;
+    while i < payload.len() {
+        if payload[i] > 3 {
+            // Neither this byte nor the next two can be the 3 of "0 0 3".
+            i += 3;
+        } else if payload[i] == 3 && payload[i - 1] == 0 && payload[i - 2] == 0 {
+            out.extend_from_slice(&payload[copied..i]);
+            copied = i + 1;
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&payload[copied..]);
+    out
+}
+
+/// Iterates over the NAL units of an Annex B byte stream, without their start
+/// codes. Bytes before the first start code are ignored.
+pub fn annex_b_units(stream: &[u8]) -> AnnexBUnits<'_> {
+    let rest = match find_start_code(stream) {
+        Some(at) => &stream[at + 3..],
+        None => &[],
+    };
+    AnnexBUnits { rest }
+}
+
+/// Iterator returned by [`annex_b_units`].
+#[derive(Debug, Clone)]
+pub struct AnnexBUnits<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for AnnexBUnits<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        while !self.rest.is_empty() {
+            let (unit, rest) = match find_start_code(self.rest) {
+                Some(at) => (&self.rest[..at], &self.rest[at + 3..]),
+                None => (self.rest, &[][..]),
+            };
+            self.rest = rest;
+            // A NAL unit never ends in a zero byte: these are padding or the
+            // first byte of a four-byte start code.
+            let len = unit.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            if len > 0 {
+                return Some(&unit[..len]);
+            }
+        }
+        None
+    }
+}
+
+/// Finds the first `00 00 01`.
+fn find_start_code(data: &[u8]) -> Option<usize> {
+    let mut i = 2;
+    while i < data.len() {
+        match data[i] {
+            0 => i += 1,
+            1 if data[i - 1] == 0 && data[i - 2] == 0 => return Some(i - 2),
+            _ => i += 3,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_annex_b() {
+        let stream = [
+            9, 0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 0, 1, 0, 0, 1, 0x65, 0, 1, 7,
+        ];
+        let units: Vec<_> = annex_b_units(&stream).collect();
+        assert_eq!(units, [&[0x67, 1, 2][..], &[0x68, 3], &[0x65, 0, 1, 7]]);
+        assert_eq!(annex_b_units(&[1, 2, 3]).count(), 0);
+        assert_eq!(annex_b_units(&[0, 0, 1]).count(), 0);
+        assert_eq!(annex_b_units(&[]).count(), 0);
+    }
+
+    #[test]
+    fn removes_emulation_prevention() {
+        let cases: [(&[u8], &[u8]); 6] = [
+            (&[0, 0, 3, 1], &[0, 0, 1]),
+            (&[0, 0, 3, 0, 0, 3, 0], &[0, 0, 0, 0, 0]),
+            (&[0, 0, 3, 3], &[0, 0, 3]),
+            (&[5, 0, 3, 0, 0, 3], &[5, 0, 3, 0, 0]),
+            (&[0, 3, 0, 0, 0, 3, 2], &[0, 3, 0, 0, 0, 2]),
+            (&[7], &[7]),
+        ];
+        for (escaped, plain) in cases {
+            assert_eq!(unescape(escaped), plain, "{escaped:?}");
+        }
+    }
+
+    #[test]
+    fn header() {
+        let unit = NalUnit::parse(&[0x65, 0xaa]).unwrap();
+        assert_eq!((unit.ref_idc, unit.kind), (3, NalType::IdrSlice));
+        assert!(NalUnit::parse(&[0x80]).is_err());
+        assert!(NalUnit::parse(&[]).is_err());
+    }
+}

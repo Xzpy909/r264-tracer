@@ -1,0 +1,171 @@
+//! Decodes the streams in `tests/data` and damaged versions of them.
+
+mod common;
+
+use r264_tracer::{Decoder, Frame, nal};
+
+macro_rules! stream {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("data/", $name, ".h264")).as_slice(),
+            include_str!(concat!("data/", $name, ".crc32")),
+        )
+    };
+}
+
+const STREAMS: [(&str, &[u8], &str); 4] = [
+    stream!("slices"),
+    stream!("sliced-deblocking"),
+    stream!("noise"),
+    stream!("random"),
+];
+
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
+/// Decodes whatever can be decoded. Returns the frames and the error count.
+fn decode_damaged<'a>(units: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Frame>, usize) {
+    let mut decoder = Decoder::new();
+    let errors = units
+        .into_iter()
+        .filter(|unit| decoder.decode_nal(unit).is_err())
+        .count();
+    decoder.flush();
+    (
+        std::iter::from_fn(|| decoder.next_frame()).collect(),
+        errors,
+    )
+}
+
+fn is_slice(unit: &[u8]) -> bool {
+    matches!(unit[0] & 0x1f, 1 | 5)
+}
+
+#[test]
+fn frames_match_the_reference() {
+    for (name, stream, checksums) in STREAMS {
+        let frames = common::decode(stream);
+        let actual: Vec<_> = frames
+            .iter()
+            .map(|f| format!("{:08x}", crc32(&f.to_i420())))
+            .collect();
+        let expected: Vec<_> = checksums.lines().collect();
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+fn slices_can_come_in_any_order() {
+    for (name, stream, _) in STREAMS {
+        let mut units: Vec<_> = nal::annex_b_units(stream).collect();
+        for picture in units.chunk_by_mut(|a, b| is_slice(a) && is_slice(b) && !starts_picture(b)) {
+            picture.reverse();
+        }
+        let (frames, errors) = decode_damaged(units);
+        assert_eq!(errors, 0, "{name}");
+        assert!(frames == common::decode(stream), "{name}");
+    }
+}
+
+/// Whether `first_mb_in_slice` is 0, which is a single one bit.
+fn starts_picture(slice: &[u8]) -> bool {
+    slice[1] & 0x80 != 0
+}
+
+#[test]
+fn a_lost_slice_leaves_the_rest_intact() {
+    let (_, stream, _) = STREAMS[0];
+    let units: Vec<_> = nal::annex_b_units(stream).collect();
+    let lost = units
+        .iter()
+        .position(|u| is_slice(u) && !starts_picture(u))
+        .unwrap();
+    let kept = units
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != lost)
+        .map(|(_, u)| *u);
+    let (frames, errors) = decode_damaged(kept);
+    let intact = common::decode(stream);
+    assert_eq!(errors, 0);
+    assert_eq!(frames.len(), intact.len());
+    assert!(frames[0].missing_macroblocks() > 0);
+    // The rows of the first slice are far enough from the missing one.
+    assert!(frames[0].rows(0).take(8).eq(intact[0].rows(0).take(8)));
+    assert!(frames[1..] == intact[1..]);
+}
+
+#[test]
+fn damaged_streams_do_not_panic() {
+    let mut state = 1u32;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as usize % below
+    };
+    for (_, stream, _) in STREAMS {
+        for round in 0..60 {
+            let mut damaged = stream.to_vec();
+            if round % 4 == 0 {
+                damaged.truncate(random(stream.len()));
+            }
+            for _ in 0..round % 12 {
+                // Every third round hits the parameter sets and first header.
+                let range = if round % 3 == 0 { 60 } else { damaged.len() };
+                if let Some(byte) = damaged.get_mut(random(range.max(1))) {
+                    *byte ^= 1 << random(8);
+                }
+            }
+            decode_damaged(nal::annex_b_units(&damaged));
+        }
+    }
+}
+
+#[test]
+fn headers_of_random_bytes_do_not_panic() {
+    use r264_tracer::{nal::NalUnit, pps::Pps, slice::SliceHeader, sps::Sps};
+
+    let mut state = 7u32;
+    let mut valid = [0; 3];
+    for _ in 0..20_000 {
+        let mut bytes = [0u8; 48];
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Mostly ones, which stand for small values.
+            *byte = (state >> 24 | state >> 16) as u8;
+        }
+        bytes[0] = [66, 77, 100, 244][(state >> 9) as usize % 4];
+        let Ok(sps) = Sps::parse(&bytes) else {
+            continue;
+        };
+        valid[0] += 1;
+        let Ok(pps) = Pps::parse(&bytes[9..], |_| sps.chroma_format_idc) else {
+            continue;
+        };
+        valid[1] += 1;
+        let nal = NalUnit::parse(&[&[0x41], &bytes[20..]].concat()).unwrap();
+        valid[2] += usize::from(SliceHeader::parse(&nal, &sps, &pps).is_ok());
+    }
+    assert!(valid.iter().all(|&n| n > 50), "{valid:?}");
+}
+
+#[test]
+fn missing_parameter_sets_and_unsupported_features_are_errors() {
+    use r264_tracer::Error;
+
+    let mut decoder = Decoder::new();
+    let (_, stream, _) = STREAMS[0];
+    let slice = nal::annex_b_units(stream).find(|u| is_slice(u)).unwrap();
+    assert_eq!(decoder.decode_nal(slice), Err(Error::MissingParameterSet));
+    assert!(matches!(
+        decoder.decode_nal(&[2, 0x80]),
+        Err(Error::Unsupported(_))
+    ));
+    decoder.flush();
+    assert!(decoder.next_frame().is_none());
+}
