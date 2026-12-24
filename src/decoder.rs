@@ -13,7 +13,7 @@ use crate::sps::Sps;
 
 /// Decodes a sequence of NAL units into frames.
 pub struct Decoder {
-    sps: [Option<Arc<Sps>>; 32],
+    pub(crate) sps: [Option<Arc<Sps>>; 32],
     pps: Vec<Option<Arc<Pps>>>,
     picture: Option<Picture>,
     pub(crate) dpb: Dpb,
@@ -141,7 +141,7 @@ impl Decoder {
 fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
     let missing = [
         (!sps.frame_mbs_only_flag, "interlaced video"),
-        (sps.chroma_array_type() != 1, "chroma formats besides 4:2:0"),
+        (sps.chroma_format_idc > 1, "chroma formats besides 4:2:0"),
         (
             sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8,
             "more than 8 bits per sample",
@@ -150,11 +150,6 @@ fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
             sps.qpprime_y_zero_transform_bypass_flag,
             "lossless transform bypass",
         ),
-        (
-            sps.scaling_matrix.is_some() || pps.scaling_matrix.is_some(),
-            "scaling matrices",
-        ),
-        (pps.transform_8x8_mode_flag, "8x8 transform"),
         (pps.slice_groups.is_some(), "slice groups"),
     ];
     match missing.iter().find(|(present, _)| *present) {

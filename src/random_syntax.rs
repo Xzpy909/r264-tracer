@@ -84,12 +84,11 @@ impl Script {
         bin
     }
 
-    pub fn pcm_samples(&mut self) -> [u8; 384] {
-        std::array::from_fn(|_| {
-            let sample = self.random.below(256) as u8;
-            self.bins.push(Bin::Sample(sample));
-            sample
-        })
+    pub fn pcm_samples(&mut self, out: &mut [u8]) {
+        for sample in out {
+            *sample = self.random.below(256) as u8;
+            self.bins.push(Bin::Sample(*sample));
+        }
     }
 }
 
@@ -257,6 +256,8 @@ struct Generator<'a> {
     sps: Arc<Sps>,
     /// Whether to use what the Main profile adds to Baseline.
     is_main: bool,
+    /// Whether to use what the High profile adds to that.
+    is_high: bool,
     /// `frame_num` of the previous reference picture.
     ref_frame_num: u32,
     /// `MaxLongTermFrameIdx + 1`.
@@ -282,18 +283,65 @@ struct PictureKind {
     marking: Bits,
 }
 
+/// Whether there is a scaling matrix, and the matrix.
+fn scaling_matrix(random: &mut Random, bits: &mut Bits, count_8x8: u32) {
+    let is_present = random.below(2) as u32;
+    bits.u(1, is_present);
+    if is_present == 0 {
+        return;
+    }
+    for i in 0..6 + count_8x8 {
+        let kind = random.below(4);
+        bits.u(1, u32::from(kind > 0));
+        match kind {
+            // The fall-back rule.
+            0 => {}
+            // The default list.
+            1 => {
+                bits.se(-8);
+            }
+            _ => {
+                let size = if i < 6 { 16 } else { 64 };
+                let count = 1 + random.below(size);
+                let end = if random.below(4) == 0 { 255 } else { 40 };
+                let mut last = 8;
+                for _ in 0..count {
+                    let value = 1 + random.below(end) as i32;
+                    bits.se(i32::from((value - last) as i8));
+                    last = value;
+                }
+                if count < size {
+                    // Zero stands for repeating the last value.
+                    bits.se(i32::from(-last as i8));
+                }
+            }
+        }
+    }
+}
+
 const LOG2_MAX_FRAME_NUM: usize = 4;
 const LOG2_MAX_ORDER: usize = 6;
 
 impl<'a> Generator<'a> {
     fn new(random: &'a mut Random) -> Self {
-        let is_main = random.below(3) > 0;
+        let (is_main, is_high) = match random.below(6) {
+            0 | 1 => (false, false),
+            2 => (true, false),
+            _ => (true, true),
+        };
+        let profile = match (is_main, is_high) {
+            (_, true) => 100,
+            (true, _) => 77,
+            _ => 66,
+        };
         // Level 3.
         let mut bits = Bits::default();
-        bits.u(8, if is_main { 77 } else { 66 })
-            .u(8, 0)
-            .u(8, 30)
-            .ue(0);
+        bits.u(8, profile).u(8, 0).u(8, 30).ue(0);
+        if is_high {
+            let chroma_format = random.below(5).min(1) as u32;
+            bits.ue(chroma_format).ue(0).ue(0).u(1, 0);
+            scaling_matrix(random, &mut bits, 2);
+        }
         bits.ue(LOG2_MAX_FRAME_NUM as u32 - 4);
         let order_type = random.below(3) as u32;
         bits.ue(order_type);
@@ -326,6 +374,7 @@ impl<'a> Generator<'a> {
             stream: Vec::new(),
             sps: Arc::new(Sps::parse(&bits.pack(true)).unwrap()),
             is_main,
+            is_high,
             ref_frame_num: 0,
             long_term_limit: 0,
             orders: Vec::new(),
@@ -366,9 +415,15 @@ impl<'a> Generator<'a> {
         bits.u(1, weighted).u(2, weighted_b);
         bits.se(0).se(0).se(self.random.below(25) as i32 - 12);
         bits.u(1, 1).u(1, self.random.below(2) as u32).u(1, 0);
+        if self.is_high && !self.chance(6) {
+            let transform_8x8 = self.random.below(4).min(1) as u32;
+            bits.u(1, transform_8x8);
+            scaling_matrix(self.random, &mut bits, 2 * transform_8x8);
+            bits.se(self.random.below(25) as i32 - 12);
+        }
         // This also makes the decoder finish the previous picture.
         self.nal(0x68, &bits);
-        let pps = Pps::parse(&bits.pack(true), |_| 1).unwrap();
+        let pps = Pps::parse(&bits.pack(true), |_| self.sps.chroma_format_idc).unwrap();
 
         let by_order = matches!(self.sps.pic_order_cnt, PicOrderCntType::Lsb { .. });
         let idr = number == 0 || (self.orders.is_empty() && self.chance(12));
@@ -542,7 +597,10 @@ impl<'a> Generator<'a> {
         let mut bits = Bits::default();
         let is_b = slice_type == SliceType::B;
         if is_b {
-            bits.u(1, self.random.below(2) as u32);
+            // Temporal direct prediction in FFmpeg mixes up references that
+            // have the same `frame_num`, as an old long-term one can.
+            let is_spatial = self.random.below(2) == 1 || self.decoder.dpb.shares_frame_num();
+            bits.u(1, is_spatial.into());
         }
         let count = numbers[0].len() + numbers[1].len();
         let mut active = Vec::new();
@@ -566,10 +624,13 @@ impl<'a> Generator<'a> {
         // than 128, or 127 with denominators of 2^7.
         let end = if is_b { 7 } else { 8 };
         let limit = if is_b { 64 } else { 128 };
+        let has_chroma = self.sps.chroma_array_type() != 0;
         bits.ue(self.random.below(end) as u32);
-        bits.ue(self.random.below(end) as u32);
+        if has_chroma {
+            bits.ue(self.random.below(end) as u32);
+        }
         for _ in 0..active.iter().sum() {
-            for components in [1, 2] {
+            for components in if has_chroma { 1..=2 } else { 1..=1 } {
                 let present = self.random.below(2) as u32;
                 bits.u(1, present);
                 for _ in 0..components * present {
@@ -881,7 +942,8 @@ fn compare(seed: u64, path: &Path) {
     let stream = random_stream(&mut Random(seed), PICTURES);
     std::fs::write(path, &stream).unwrap();
     let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-threads", "1", "-i"])
+        // Its assembly code rounds large scaling factors differently.
+        .args(["-v", "error", "-cpuflags", "0", "-threads", "1", "-i"])
         .arg(path)
         .args(["-fps_mode", "passthrough", "-f", "rawvideo", "-"])
         .output()
@@ -894,9 +956,11 @@ fn compare(seed: u64, path: &Path) {
         decoder.decode_nal(unit).unwrap();
     }
     decoder.flush();
-    let mut expected = output
-        .stdout
-        .chunks((WIDTH_IN_MBS * HEIGHT_IN_MBS * 384) as usize);
+    // Without chroma, FFmpeg leaves some values in the chroma planes.
+    let sps = decoder.sps[0].as_ref().unwrap();
+    let compared = if sps.chroma_format_idc == 0 { 256 } else { 384 };
+    let mb_count = (WIDTH_IN_MBS * HEIGHT_IN_MBS) as usize;
+    let mut expected = output.stdout.chunks(mb_count * 384);
     for number in 0..PICTURES {
         let frame = decoder.next_frame().unwrap();
         assert!(!frame.is_damaged());
@@ -905,6 +969,7 @@ fn compare(seed: u64, path: &Path) {
             .to_i420()
             .iter()
             .zip(expected)
+            .take(mb_count * compared)
             .position(|(a, b)| a != b)
         {
             panic!("seed {seed}: picture {number} differs at byte {at}");

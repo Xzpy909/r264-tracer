@@ -15,19 +15,20 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), or single NAL units |
-| Pictures | Progressive, 8-bit 4:2:0, with I, P and B slices |
+| Pictures | Progressive, 8-bit 4:2:0 or black-and-white, with I, P and B slices |
 | Entropy coding | CAVLC and CABAC |
-| Macroblocks | Intra 4x4, Intra 16x16, I_PCM, all inter partitions, direct prediction |
+| Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
+| Transform | 4x4 and 8x8, with scaling matrices |
 | Weighted prediction | Explicit and implicit |
 | Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
 | Output | In display order |
 | Slices | Several per picture, in any order |
 | Deblocking | Complete for the above |
 
-That covers ordinary Baseline video and progressive Main video. Everything else
-is reported as `Error::Unsupported`. The 8x8 transform of the High profile is
-the important one, because **most video files use it**. All parameter sets and slice headers are parsed
-already, also for features that are not decoded.
+That covers ordinary Baseline video and progressive Main and High video, which
+is what **most video files** contain. Everything else is reported as
+`Error::Unsupported`. All parameter sets and slice headers are parsed already,
+also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. Lost macroblocks are grey and counted in the frame. Frames
@@ -39,7 +40,7 @@ that were predicted from damaged ones say so too.
 2. **Baseline** (done): P slices, motion compensation, reference pictures,
    output order.
 3. **Main** (done): CABAC, B slices, weighted prediction.
-4. **High**: 8x8 transform, Intra 8x8, scaling matrices.
+4. **High** (done): 8x8 transform, Intra 8x8, scaling matrices.
 5. **Robustness**: conformance streams, long fuzzing runs, concealing lost
    macroblocks.
 6. **Speed**: benchmarks and tuning, threads.
@@ -84,7 +85,7 @@ Larger tests run on request. Two compare with FFmpeg:
 cargo test --release matches_ffmpeg -- --ignored
 ```
 
-- `tests/ffmpeg_sweep.rs` encodes 1152 small streams with x264 at different
+- `tests/ffmpeg_sweep.rs` encodes 1584 small streams with x264 at different
   quantizers, slice layouts, prediction and filter settings.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures
@@ -92,7 +93,8 @@ cargo test --release matches_ffmpeg -- --ignored
 
 `tests/conformance.rs` checks the official conformance streams, which have to be
 downloaded first. All that use only supported features match: 78 of the 135 in
-the main set. Most of the others are interlaced.
+the main set and 25 of the 51 tested in the High profile set. Most of the others
+are interlaced.
 
 ## License
 

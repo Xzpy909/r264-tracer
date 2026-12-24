@@ -5,7 +5,8 @@ use crate::sps::Crop;
 /// Samples of the coded picture, before cropping: Y, Cb, Cr.
 pub(crate) type Planes = [Vec<u8>; 3];
 
-/// A decoded frame: 8-bit 4:2:0 planes in the order Y, Cb, Cr.
+/// A decoded frame: 8-bit 4:2:0 planes in the order Y, Cb, Cr. Cb and Cr of
+/// black-and-white video are 128 everywhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     /// Shared with the reference pictures.

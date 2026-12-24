@@ -4,6 +4,7 @@ use crate::dpb::{Reference, distance_scale};
 use crate::error::{Error, Result};
 use crate::inter::Weights;
 use crate::pps::Pps;
+use crate::scaling::LevelScale;
 use crate::slice::{PredWeightTable, SliceHeader, SliceType};
 use crate::sps::Sps;
 
@@ -20,6 +21,10 @@ pub(crate) struct SliceContext {
     pub direct_8x8_inference: bool,
     pub chroma_qp_index_offset: [i8; 2],
     pub constrained_intra_pred: bool,
+    /// Whether there is chroma at all.
+    pub has_chroma: bool,
+    pub transform_8x8_mode: bool,
+    pub level_scale: LevelScale,
     weighting: Weighting,
 }
 
@@ -53,6 +58,9 @@ impl SliceContext {
             direct_8x8_inference: sps.direct_8x8_inference_flag,
             chroma_qp_index_offset: pps.chroma_qp_index_offset,
             constrained_intra_pred: pps.constrained_intra_pred_flag,
+            has_chroma: sps.chroma_array_type() != 0,
+            transform_8x8_mode: pps.transform_8x8_mode_flag,
+            level_scale: LevelScale::new(sps.scaling_matrix.as_ref(), pps.scaling_matrix.as_ref()),
             weighting,
         }
     }

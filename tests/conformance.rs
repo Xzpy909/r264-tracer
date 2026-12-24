@@ -1,7 +1,8 @@
 //! Checks the official conformance streams (ITU-T H.264.1). They are not part
 //! of this repository. To run the test, unpack each archive of
-//! <https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/AVCv1/> into
-//! a directory of its own, all in one place:
+//! <https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/> (`AVCv1` for
+//! the main set and `FRExt` for the High profiles) into a directory of its own,
+//! all in one place:
 //!
 //! ```sh
 //! R264_CONFORMANCE=path/to/them cargo test --release --test conformance -- --ignored --nocapture
@@ -39,11 +40,18 @@ fn check(dir: &Path) -> Outcome {
     // Some streams come with two versions, for example with and without
     // repeated frames. A decoder may produce either.
     let references = find(dir, &["yuv", "qcif"]);
-    let [stream] = &streams[..] else {
+    let stream = match &streams[..] {
+        [stream] => Some(stream),
+        // Several in one archive: take the one that has a reference.
+        _ => streams
+            .iter()
+            .find(|s| references.iter().any(|r| r.file_stem() == s.file_stem())),
+    };
+    let Some(stream) = stream else {
         return Outcome::Failure(format!("streams: {streams:?}"));
     };
     let stream = std::fs::read(stream).unwrap();
-    let mut outcome = Outcome::Failure("no reference".to_string());
+    let mut outcome = compare(&stream, &[]);
     for reference in &references {
         outcome = compare(&stream, &std::fs::read(reference).unwrap());
         if !matches!(outcome, Outcome::Failure(_)) {

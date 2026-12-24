@@ -18,8 +18,13 @@ encode noise 2 "color=gray:size=64x48:rate=5,noise=alls=100:allf=t" 8 keyint=1:s
 encode inter 12 "testsrc2=size=150x86:rate=5" 28 keyint=6:min-keyint=6:scenecut=0:ref=3:slices=2:partitions=all:subme=8
 encode main 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=3:b-adapt=0:b-pyramid=normal:ref=3:slices=2:partitions=all:direct=temporal:weightp=2 main
 encode main-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=2:b-adapt=0:cabac=0:direct=spatial:ref=2 main
+encode high 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:8x8dct=1:partitions=all:cqm=jvt:direct=spatial high
+encode high-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=1:b-adapt=0:cabac=0:8x8dct=1:partitions=all:direct=temporal high
 
 for stream in *.h264; do
-    ffmpeg -v error -y -i "$stream" -fps_mode passthrough -pix_fmt yuv420p \
+    # Without chroma in the stream, FFmpeg leaves some values in its planes.
+    filter=null
+    [ "$stream" = random-grey.h264 ] && filter=hue=s=0
+    ffmpeg -v error -y -i "$stream" -vf "$filter" -fps_mode passthrough -pix_fmt yuv420p \
         -f framehash -hash crc32 - | grep -v '^#' | sed 's/.*, *//' >"${stream%.h264}.crc32"
 done

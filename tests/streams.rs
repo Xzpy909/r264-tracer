@@ -14,7 +14,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 11] = [
+const STREAMS: [(&str, &[u8], &str); 15] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -29,6 +29,12 @@ const STREAMS: [(&str, &[u8], &str); 11] = [
     stream!("main-cavlc"),
     stream!("random-main"),
     stream!("random-main-2"),
+    // The 8x8 transform and scaling matrices.
+    stream!("high"),
+    stream!("high-cavlc"),
+    stream!("random-high"),
+    // No chroma.
+    stream!("random-grey"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {

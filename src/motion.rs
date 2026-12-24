@@ -120,21 +120,23 @@ type NeighbourMotions = [Option<NeighbourMotion>; 3];
 
 impl SliceDecoder<'_> {
     /// Reads and derives the motion data of an inter macroblock and predicts
-    /// its samples.
+    /// its samples. Returns whether the macroblock can have the 8x8 transform,
+    /// which needs partitions that are not smaller.
     pub(crate) fn inter_prediction(
         &mut self,
         address: usize,
         neighbours: &Neighbours,
         current: &mut Macroblock,
         mb_type: u8,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Shape and lists of the partitions, unless there are four of 8x8.
         let large = match (self.context.is_b(), mb_type) {
             (false, 0..3) => Some((usize::from(mb_type), [L0; 2])),
             (true, 0) => {
                 current.kind = Kind::Direct;
                 self.direct_motion(address, neighbours, current, 0b1111)?;
-                return self.predict_samples(address, current);
+                self.predict_samples(address, current)?;
+                return Ok(self.context.direct_8x8_inference);
             }
             (true, 1..4) => Some((0, [mb_type; 2])),
             (true, 4..22) => Some((
@@ -143,6 +145,7 @@ impl SliceDecoder<'_> {
             )),
             _ => None,
         };
+        let mut allows_8x8 = true;
         if let Some((shape, lists)) = large {
             let partitions = LARGE_PARTITIONS[shape];
             for list in 0..2 {
@@ -165,20 +168,22 @@ impl SliceDecoder<'_> {
             }
         } else {
             let p_8x8ref0 = !self.context.is_b() && mb_type == 4;
-            self.sub_macroblocks(address, neighbours, current, p_8x8ref0)?;
+            allows_8x8 = self.sub_macroblocks(address, neighbours, current, p_8x8ref0)?;
         }
-        self.predict_samples(address, current)
+        self.predict_samples(address, current)?;
+        Ok(allows_8x8)
     }
 
     /// `sub_mb_pred()`. In P_8x8ref0 macroblocks the reference indices are
-    /// left out because all are 0.
+    /// left out because all are 0. Returns whether no partition is smaller
+    /// than 8x8.
     fn sub_macroblocks(
         &mut self,
         address: usize,
         neighbours: &Neighbours,
         current: &mut Macroblock,
         only_ref_0: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Shape and lists of each 8x8 block; no lists for direct prediction.
         let mut types = [(0, 0); 4];
         for (i, entry) in types.iter_mut().enumerate() {
@@ -226,7 +231,8 @@ impl SliceDecoder<'_> {
                 }
             }
         }
-        Ok(())
+        let direct_allows = current.direct_blocks == 0 || self.context.direct_8x8_inference;
+        Ok(direct_allows && types.iter().all(|(shape, _)| *shape == 0))
     }
 
     /// Predicts a P_Skip (clause 8.4.1.1) or B_Skip macroblock.
