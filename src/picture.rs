@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::deblock;
 use crate::dpb::OrderCount;
 use crate::frame::{Frame, Planes};
 use crate::inter::MotionVector;
@@ -140,6 +139,20 @@ impl Picture {
         self.slices.len() as u32 - 1
     }
 
+    /// Takes back macroblocks of an earlier slice from the one at `address` on,
+    /// where another slice starts. The earlier one was damaged and went on
+    /// after its end.
+    pub fn make_room(&mut self, address: usize) {
+        let slice = self.macroblocks.get(address).and_then(|mb| mb.slice);
+        if slice.is_some() {
+            for mb in &mut self.macroblocks[address..] {
+                if mb.slice == slice {
+                    *mb = Macroblock::new(None);
+                }
+            }
+        }
+    }
+
     /// Distance between the rows of a plane.
     pub fn stride(&self, plane: usize) -> usize {
         self.width_in_mbs * if plane == 0 { 16 } else { 8 }
@@ -164,10 +177,9 @@ impl Picture {
         }
     }
 
-    /// Deblocks the picture and turns it into a frame. The macroblocks are
-    /// for the direct prediction of later pictures.
-    pub fn finish(mut self) -> (Frame, Arc<Vec<Macroblock>>) {
-        deblock::deblock(&mut self);
+    /// Turns the picture into a frame. The macroblocks are for the direct
+    /// prediction of later pictures.
+    pub fn finish(self) -> (Frame, Arc<Vec<Macroblock>>) {
         let coded_width = self.width_in_mbs * 16;
         let frame = Frame {
             coded_width,

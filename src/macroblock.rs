@@ -35,6 +35,7 @@ pub(crate) fn decode_slice(
     };
     let mut decoder = SliceDecoder::new(picture, slice, context, entropy, qp);
     let mut address = header.first_mb_in_slice as usize;
+    decoder.picture.make_room(address);
     while decoder.next_macroblocks(&mut address)? {}
     Ok(())
 }
