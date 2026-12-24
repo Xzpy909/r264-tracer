@@ -1,6 +1,6 @@
 //! The deblocking filter (clause 8.7) for progressive pictures.
 
-use crate::picture::Picture;
+use crate::picture::{Macroblock, Picture};
 use crate::transform::chroma_qp;
 
 /// Table 8-16, alpha, from indexA 16. Below that the filter is off.
@@ -72,16 +72,31 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
         return;
     }
     let qp = current.qp;
-    // The QPY of the macroblock across an outer edge, if it is to be filtered.
+    // The macroblock across an outer edge, if that edge is to be filtered.
     let across = |exists: bool, distance: usize| {
         let other = &picture.macroblocks[address.checked_sub(distance).filter(|_| exists)?];
         let filtered = other.slice? == slice || info.disable_deblocking_filter_idc == 0;
-        filtered.then_some(other.qp)
+        filtered.then_some(other)
     };
-    let neighbour_qp = [
+    let outer = [
         across(address % width > 0, 1),
         across(address >= width, width),
     ];
+    let outer_qp = outer.map(|mb| mb.map_or(0, |mb| mb.qp));
+    // bS of each quarter of the four edges in each direction.
+    let mut strengths = [[[0; 4]; 4]; 2];
+    for (direction, strengths) in strengths.iter_mut().enumerate() {
+        for (edge, strengths) in strengths.iter_mut().enumerate() {
+            let other = if edge > 0 {
+                Some(current)
+            } else {
+                outer[direction]
+            };
+            if let Some(other) = other {
+                *strengths = edge_strengths(other, current, direction, edge);
+            }
+        }
+    }
 
     for plane in 0..3 {
         let is_chroma = plane != 0;
@@ -92,17 +107,15 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
             _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1]),
         };
         // Vertical edges from left to right, then horizontal ones downwards.
-        for (across, along, outer_qp) in
-            [(1, stride, neighbour_qp[0]), (stride, 1, neighbour_qp[1])]
-        {
+        for (direction, (across, along)) in [(1, stride), (stride, 1)].into_iter().enumerate() {
             for offset in (0..size).step_by(4) {
-                let (other_qp, strength) = if offset > 0 {
-                    (qp, 3)
-                } else if let Some(outer_qp) = outer_qp {
-                    (outer_qp, 4)
-                } else {
+                // Chroma has the edges of the luma samples it belongs to.
+                let edge = offset * 4 / size;
+                let strengths = strengths[direction][edge];
+                if strengths == [0; 4] {
                     continue;
-                };
+                }
+                let other_qp = if edge > 0 { qp } else { outer_qp[direction] };
                 let average = (plane_qp(qp) + plane_qp(other_qp) + 1) >> 1;
                 let Some(thresholds) = Thresholds::new(average, info.filter_offsets) else {
                     continue;
@@ -116,12 +129,38 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                 .filter(
                     &mut picture.planes[plane],
                     &thresholds,
-                    [strength; 4],
+                    strengths,
                     is_chroma,
                 );
             }
         }
     }
+}
+
+/// Derives bS for each quarter of an edge of `q` (clause 8.7.2.1). `p` is the
+/// macroblock on the other side, which is `q` itself for inner edges.
+/// Direction 0 stands for vertical edges and 1 for horizontal ones.
+fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize) -> [u8; 4] {
+    if p.is_intra() || q.is_intra() {
+        return [if edge == 0 { 4 } else { 3 }; 4];
+    }
+    std::array::from_fn(|i| {
+        let block = |edge: usize| {
+            if direction == 0 {
+                i * 4 + edge
+            } else {
+                edge * 4 + i
+            }
+        };
+        let (p_block, q_block) = (block((edge + 3) % 4), block(edge));
+        if p.total_coeff[p_block] > 0 || q.total_coeff[q_block] > 0 {
+            return 2;
+        }
+        let picture = |mb: &Macroblock, block: usize| mb.ref_ids[block / 8 * 2 + block % 4 / 2];
+        let (v, w) = (p.vectors[p_block], q.vectors[q_block]);
+        let moved = v.x.abs_diff(w.x) >= 4 || v.y.abs_diff(w.y) >= 4;
+        u8::from(moved || picture(p, p_block) != picture(q, q_block))
+    })
 }
 
 /// The sample thresholds for an edge.

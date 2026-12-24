@@ -1,13 +1,20 @@
+use std::sync::Arc;
+
 use crate::sps::Crop;
+
+/// Samples of the coded picture, before cropping: Y, Cb, Cr.
+pub(crate) type Planes = [Vec<u8>; 3];
 
 /// A decoded frame: 8-bit 4:2:0 planes in the order Y, Cb, Cr.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub(crate) planes: [Vec<u8>; 3],
+    /// Shared with the reference pictures.
+    pub(crate) planes: Arc<Planes>,
     pub(crate) coded_width: usize,
     pub(crate) coded_height: usize,
     pub(crate) crop: Crop,
     pub(crate) missing_macroblocks: usize,
+    pub(crate) uses_damaged_reference: bool,
 }
 
 impl Frame {
@@ -45,6 +52,12 @@ impl Frame {
     /// Number of macroblocks that were lost or damaged. They are grey.
     pub fn missing_macroblocks(&self) -> usize {
         self.missing_macroblocks
+    }
+
+    /// Whether parts of the frame may look wrong, because macroblocks are
+    /// missing here or in a frame that this one was predicted from.
+    pub fn is_damaged(&self) -> bool {
+        self.missing_macroblocks > 0 || self.uses_damaged_reference
     }
 
     /// The visible picture as planar I420 bytes without padding.

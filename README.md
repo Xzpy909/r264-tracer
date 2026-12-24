@@ -8,24 +8,28 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), or single NAL units |
-| Pictures | Progressive, 8-bit 4:2:0, intra only (I slices) |
+| Pictures | Progressive, 8-bit 4:2:0, with I and P slices |
 | Entropy coding | CAVLC |
-| Macroblocks | Intra 4x4, Intra 16x16, I_PCM |
+| Macroblocks | Intra 4x4, Intra 16x16, I_PCM, all inter partitions |
+| Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
+| Output | In display order |
 | Slices | Several per picture, in any order |
-| Deblocking | Complete for intra pictures |
+| Deblocking | Complete for the above |
 
-Everything else is reported as `Error::Unsupported`. P and B frames are the
-important ones: **ordinary video does not play yet**. All parameter sets and
-slice headers are parsed already, also for features that are not decoded.
+That covers ordinary Baseline video. Everything else is reported as
+`Error::Unsupported`. CABAC and B slices are the important ones, because
+**most video files use them**. All parameter sets and slice headers are parsed
+already, also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
-with the next one. Lost macroblocks are grey and counted in the frame.
+with the next one. Lost macroblocks are grey and counted in the frame. Frames
+that were predicted from damaged ones say so too.
 
 ## Plan
 
-1. **Intra pictures**: headers, CAVLC, intra prediction, deblocking.
-2. **Baseline**: P slices, motion compensation, reference pictures, output
-   order.
+1. **Intra pictures** (done): headers, CAVLC, intra prediction, deblocking.
+2. **Baseline** (done): P slices, motion compensation, reference pictures,
+   output order.
 3. **Main**: CABAC, B slices, weighted prediction.
 4. **High**: 8x8 transform, Intra 8x8, scaling matrices.
 5. **Robustness**: conformance streams, long fuzzing runs, concealing lost
@@ -66,16 +70,20 @@ cargo run --release --example decode -- clip.h264 clip.yuv
 `tests/data/generate.sh` from synthetic pictures, and the checksums are those
 of FFmpeg's decoder.
 
-Two larger comparisons with FFmpeg run on request:
+Larger tests run on request. Two compare with FFmpeg:
 
 ```sh
-cargo test --release -- --ignored
+cargo test --release matches_ffmpeg -- --ignored
 ```
 
-- `tests/ffmpeg_sweep.rs` encodes 324 small streams with x264 at different
+- `tests/ffmpeg_sweep.rs` encodes 648 small streams with x264 at different
   quantizers, slice layouts and filter settings.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
-  every macroblock type and every CAVLC code.
+  every macroblock type, every CAVLC code and rare uses of reference pictures.
+
+`tests/conformance.rs` checks the official conformance streams, which have to be
+downloaded first. All that use only supported features match: 39 of the 135 in
+the main set.
 
 ## License
 

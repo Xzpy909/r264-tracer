@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::macroblock;
@@ -15,7 +15,7 @@ pub struct Decoder {
     sps: [Option<Arc<Sps>>; 32],
     pps: Vec<Option<Arc<Pps>>>,
     picture: Option<Picture>,
-    frames: VecDeque<Frame>,
+    pub(crate) dpb: Dpb,
 }
 
 impl Default for Decoder {
@@ -31,7 +31,7 @@ impl Decoder {
             sps: [const { None }; 32],
             pps: vec![None; 256],
             picture: None,
-            frames: VecDeque::new(),
+            dpb: Dpb::default(),
         }
     }
 
@@ -73,20 +73,32 @@ impl Decoder {
         }
     }
 
-    /// Takes the next finished frame. A frame is finished when the first NAL
-    /// unit after it arrives, or when [`Decoder::flush`] is called.
+    /// Takes the next frame in output order.
+    ///
+    /// A frame can come once the first NAL unit after it has arrived. It may
+    /// have to wait for frames that are shown before it but come later in the
+    /// stream. [`Decoder::flush`] makes the last ones available.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        self.frames.pop_front()
+        self.dpb.next_frame()
     }
 
-    /// Finishes the last picture at the end of the stream.
+    /// Finishes the last picture and outputs all frames, at the end of the
+    /// stream.
     pub fn flush(&mut self) {
         self.finish_picture();
+        self.dpb.output_all();
     }
 
     fn finish_picture(&mut self) {
         if let Some(picture) = self.picture.take() {
-            self.frames.push_back(picture.finish());
+            let sps = picture.sps.clone();
+            let header = picture.first_header.clone();
+            let order_count = picture.order_count;
+            // A picture of which nothing was decoded would be all grey.
+            let show = picture.macroblocks.iter().any(|mb| mb.slice.is_some());
+            let frame = picture.finish();
+            self.dpb
+                .finish_picture(&sps, &header, order_count, frame, show);
         }
     }
 
@@ -110,13 +122,23 @@ impl Decoder {
                 self.finish_picture();
             }
         }
-        if header.slice_type != SliceType::I {
-            return Err(Error::Unsupported("P, B, SP and SI slices"));
+        match header.slice_type {
+            SliceType::I => {}
+            SliceType::P if pps.weighted_pred_flag => {
+                return Err(Error::Unsupported("weighted prediction"));
+            }
+            SliceType::P => {}
+            _ => return Err(Error::Unsupported("B, SP and SI slices")),
         }
-        let picture = self
-            .picture
-            .get_or_insert_with(|| Picture::new(sps, header.clone()));
-        macroblock::decode_slice(picture, &header, &pps, reader)
+        let picture = self.picture.get_or_insert_with(|| {
+            let order_count = self.dpb.start_picture(&sps, &header);
+            Picture::new(sps.clone(), header.clone(), order_count)
+        });
+        let references = match header.slice_type {
+            SliceType::I => Vec::new(),
+            _ => self.dpb.list_0(&sps, &header),
+        };
+        macroblock::decode_slice(picture, &header, &pps, &references, reader)
     }
 }
 

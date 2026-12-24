@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use crate::deblock;
-use crate::frame::Frame;
+use crate::dpb::OrderCount;
+use crate::frame::{Frame, Planes};
+use crate::inter::MotionVector;
 use crate::pps::Pps;
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
@@ -20,6 +22,31 @@ pub(crate) struct Macroblock {
     pub total_coeff: [u8; 24],
     /// `Intra4x4PredMode` in raster order; 2 (DC) in other macroblock types.
     pub intra_4x4_modes: [u8; 16],
+    /// Reference index of each 8x8 block, all -1 in intra macroblocks.
+    pub ref_idx: [i8; 4],
+    /// The pictures these indices stand for.
+    pub ref_ids: [u32; 4],
+    /// Motion vector of each 4x4 block in raster order.
+    pub vectors: [MotionVector; 16],
+}
+
+impl Macroblock {
+    /// A macroblock without residual, prediction modes or motion.
+    pub fn new(slice: Option<u32>) -> Macroblock {
+        Macroblock {
+            slice,
+            qp: 0,
+            total_coeff: [0; 24],
+            intra_4x4_modes: [2; 16],
+            ref_idx: [-1; 4],
+            ref_ids: [0; 4],
+            vectors: [MotionVector::default(); 16],
+        }
+    }
+
+    pub fn is_intra(&self) -> bool {
+        self.ref_idx[0] < 0
+    }
 }
 
 /// What the deblocking filter needs to know about a slice.
@@ -37,30 +64,28 @@ pub(crate) struct Picture {
     pub sps: Arc<Sps>,
     /// Header of the first slice, to tell when the next picture starts.
     pub first_header: SliceHeader,
+    pub order_count: OrderCount,
     pub width_in_mbs: usize,
-    pub planes: [Vec<u8>; 3],
+    pub planes: Planes,
     pub macroblocks: Vec<Macroblock>,
     pub slices: Vec<SliceInfo>,
+    pub uses_damaged_reference: bool,
 }
 
 impl Picture {
-    pub fn new(sps: Arc<Sps>, first_header: SliceHeader) -> Picture {
+    pub fn new(sps: Arc<Sps>, first_header: SliceHeader, order_count: OrderCount) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
         let count = width_in_mbs * sps.frame_height_in_mbs() as usize;
         let plane = |mb_size: usize| vec![GREY; count * mb_size];
-        let empty = Macroblock {
-            slice: None,
-            qp: 0,
-            total_coeff: [0; 24],
-            intra_4x4_modes: [2; 16],
-        };
         Picture {
             sps,
             first_header,
+            order_count,
             width_in_mbs,
             planes: [plane(256), plane(64), plane(64)],
-            macroblocks: vec![empty; count],
+            macroblocks: vec![Macroblock::new(None); count],
             slices: Vec::new(),
+            uses_damaged_reference: false,
         }
     }
 
@@ -111,7 +136,8 @@ impl Picture {
                 .iter()
                 .filter(|mb| mb.slice.is_none())
                 .count(),
-            planes: self.planes,
+            planes: Arc::new(self.planes),
+            uses_damaged_reference: self.uses_damaged_reference,
         }
     }
 }

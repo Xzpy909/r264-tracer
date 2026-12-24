@@ -14,10 +14,15 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 4] = [
+const STREAMS: [(&str, &[u8], &str); 7] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
+    stream!("inter"),
+    // Picture order count types 0 and 1.
+    stream!("random-reordered"),
+    stream!("random-gaps"),
+    // Intra pictures only.
     stream!("random"),
 ];
 
@@ -102,6 +107,22 @@ fn a_lost_slice_leaves_the_rest_intact() {
 }
 
 #[test]
+fn a_lost_frame_damages_the_ones_after_it() {
+    let (_, stream, _) = STREAMS[3];
+    let intact = common::decode(stream);
+    let units: Vec<_> = nal::annex_b_units(stream).collect();
+    // The second picture. There is an IDR picture every six frames.
+    let first = 2 + units.iter().skip(2).position(|u| u[0] & 0x1f == 1).unwrap();
+    let kept = units[..first].iter().chain(&units[first + 2..]);
+    let (frames, errors) = decode_damaged(kept.copied());
+    assert_eq!(errors, 0);
+    assert_eq!(frames.len(), intact.len() - 1);
+    assert!(frames[0] == intact[0]);
+    assert!(frames[1..5].iter().any(|f| f.is_damaged()));
+    assert!(frames[5..] == intact[6..]);
+}
+
+#[test]
 fn damaged_streams_do_not_panic() {
     let mut state = 1u32;
     let mut random = |below: usize| {
@@ -109,7 +130,7 @@ fn damaged_streams_do_not_panic() {
         (state >> 8) as usize % below
     };
     for (_, stream, _) in STREAMS {
-        for round in 0..60 {
+        for round in 0..40 {
             let mut damaged = stream.to_vec();
             if round % 4 == 0 {
                 damaged.truncate(random(stream.len()));

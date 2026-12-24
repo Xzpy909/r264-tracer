@@ -5,7 +5,7 @@
 //!
 //! # Status
 //!
-//! Decodes progressive 8-bit 4:2:0 intra pictures (I slices) coded with CAVLC.
+//! Decodes progressive 8-bit 4:2:0 video with I and P slices coded with CAVLC.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!
@@ -35,10 +35,13 @@ mod bits;
 mod cavlc;
 mod deblock;
 mod decoder;
+mod dpb;
 mod error;
 mod frame;
+mod inter;
 mod intra;
 mod macroblock;
+mod motion;
 pub mod nal;
 mod picture;
 pub mod pps;

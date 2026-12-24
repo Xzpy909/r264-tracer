@@ -8,6 +8,6 @@ pub fn decode(stream: &[u8]) -> Vec<Frame> {
     }
     decoder.flush();
     let frames: Vec<_> = std::iter::from_fn(|| decoder.next_frame()).collect();
-    assert!(frames.iter().all(|f| f.missing_macroblocks() == 0));
+    assert!(frames.iter().all(|f| !f.is_damaged()));
     frames
 }
