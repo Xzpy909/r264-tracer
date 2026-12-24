@@ -104,6 +104,9 @@ impl Frame {
 
     /// Number of macroblocks that were lost or damaged. They are filled in
     /// from other frames or from what is around them.
+    ///
+    /// When an interlaced frame has only one field, the other one counts as
+    /// missing. Its lines are those of the field that is there.
     pub fn missing_macroblocks(&self) -> usize {
         self.picture.outcome().missing_macroblocks
     }

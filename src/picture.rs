@@ -103,6 +103,7 @@ pub(crate) struct SliceInfo {
     pub chroma_qp_index_offset: [i8; 2],
 }
 
+/// A frame, or a field that is coded on its own.
 pub(crate) struct Picture {
     pub sps: Arc<Sps>,
     /// Header of the first slice, to tell when the next picture starts.
@@ -139,10 +140,13 @@ impl Picture {
         timestamp: Option<i64>,
     ) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
-        let count = width_in_mbs * sps.frame_height_in_mbs() as usize;
+        let is_field = first_header.field_pic_flag;
+        let height_in_mbs = sps.frame_height_in_mbs() as usize >> usize::from(is_field);
+        let count = width_in_mbs * height_in_mbs;
         let bit_depths = sps.bit_depths();
-        let height = sps.frame_height_in_mbs() as usize * 16;
-        let shared = SharedPicture::new((width_in_mbs * 16, height), bit_depths, in_chunks);
+        let has_fields = !sps.frame_mbs_only_flag && !is_field;
+        let size = (width_in_mbs * 16, height_in_mbs * 16);
+        let shared = SharedPicture::new(size, bit_depths, in_chunks, has_fields);
         Picture {
             sps,
             first_header,
@@ -221,7 +225,7 @@ impl Picture {
     /// Remembers that the picture is predicted from this one.
     pub fn use_reference(&mut self, reference: &Reference) {
         self.uses_damaged_reference |= reference.damaged;
-        let picture = &reference.picture;
+        let picture = &reference.view.picture;
         if !self.used.iter().any(|used| Arc::ptr_eq(used, picture)) {
             self.used.push(picture.clone());
         }

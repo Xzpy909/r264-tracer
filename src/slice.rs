@@ -311,6 +311,13 @@ impl SliceHeader {
         Ok((header, reader))
     }
 
+    /// Which field of the frame it is: 0 for the top field, 1 for the bottom
+    /// field and `None` for the whole frame.
+    pub(crate) fn parity(&self) -> Option<usize> {
+        self.field_pic_flag
+            .then_some(usize::from(self.bottom_field_flag))
+    }
+
     /// Whether this slice and `other` belong to the same primary coded
     /// picture (clause 7.4.1.2.4).
     pub fn same_picture(&self, other: &SliceHeader) -> bool {

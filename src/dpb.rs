@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::frame::Frame;
 use crate::sample::BitDepths;
-use crate::shared::SharedPicture;
+use crate::shared::{SharedPicture, View};
 use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
 use crate::slice_context::ReferenceLists;
 use crate::sps::{PicOrderCntType, Sps};
@@ -14,13 +14,35 @@ use crate::sps::{PicOrderCntType, Sps};
 /// A picture that inter prediction can read from.
 #[derive(Clone)]
 pub(crate) struct Reference {
-    /// Tells pictures apart, whatever their place in a list.
+    /// Tells pictures apart, whatever their place in a list. See
+    /// [`reference_id`].
     pub id: u32,
-    pub picture: Arc<SharedPicture>,
+    pub view: View,
+    /// Which field of its frame it is, or `None` for a frame.
+    pub parity: Option<usize>,
+    /// For frames that were coded as two fields.
+    pub fields: Option<[Field; 2]>,
     pub poc: i32,
     pub is_long_term: bool,
     /// Whether it stands in for a picture that is missing.
     pub damaged: bool,
+}
+
+/// A field that was coded on its own.
+#[derive(Clone)]
+pub(crate) struct Field {
+    pub picture: Arc<SharedPicture>,
+    pub poc: i32,
+}
+
+/// The id of a frame or one of its fields as a [`Reference`].
+pub(crate) fn reference_id(frame: u32, parity: Option<usize>) -> u32 {
+    frame << 2 | parity.map_or(0, |parity| parity as u32 + 1)
+}
+
+/// The frame that such an id belongs to.
+pub(crate) fn frame_of(reference_id: u32) -> u32 {
+    reference_id >> 2
 }
 
 /// `DistScaleFactor`: where the picture order count `current` lies between two
@@ -46,15 +68,24 @@ enum Marking {
     LongTerm(u32),
 }
 
+/// A frame in the buffer.
 #[derive(Clone)]
 struct Entry {
+    /// Tells its pictures apart from others. A stand-in has that of the frame
+    /// it shows.
+    id: u32,
     frame_num: u32,
-    marking: Marking,
-    poc: i32,
+    /// Of the top and the bottom field.
+    marking: [Marking; 2],
+    /// The same. `None` for a field that was not in the stream.
+    poc: [Option<i32>; 2],
     /// Whether it stands for a skipped value of `frame_num`.
     fills_gap: bool,
     /// `None` for a missing frame that nothing can stand in for.
-    reference: Option<Reference>,
+    picture: Option<Arc<SharedPicture>>,
+    /// The fields, if it was coded that way. While there is only one, the
+    /// frame is not going to be complete.
+    fields: [Option<Arc<SharedPicture>>; 2],
     /// Whether there is nothing to see in it, because it was lost before any
     /// other picture was there.
     is_empty: bool,
@@ -62,7 +93,117 @@ struct Entry {
     waiting: Option<Frame>,
 }
 
-/// Picture order counts of the two fields of a frame.
+impl Entry {
+    /// `PicOrderCnt` of the frame, or of its only field.
+    fn poc(&self) -> i32 {
+        self.poc.iter().flatten().copied().min().unwrap_or(0)
+    }
+
+    fn is_reference(&self) -> bool {
+        self.marking != [Marking::Unused; 2]
+    }
+
+    fn is_short_term(&self) -> bool {
+        self.marking.contains(&Marking::ShortTerm)
+    }
+
+    fn long_term_index(&self) -> Option<u32> {
+        self.marking.iter().find_map(|marking| match marking {
+            Marking::LongTerm(index) => Some(*index),
+            _ => None,
+        })
+    }
+
+    /// `FrameNumWrap`.
+    fn frame_num_wrap(&self, frame_num: u32, sps: &Sps) -> i32 {
+        if self.frame_num > frame_num {
+            self.frame_num as i32 - (1 << sps.log2_max_frame_num)
+        } else {
+            self.frame_num as i32
+        }
+    }
+}
+
+/// A frame in the buffer or one of its fields.
+#[derive(Clone, Copy)]
+struct Item<'a> {
+    entry: &'a Entry,
+    parity: Option<usize>,
+}
+
+impl PartialEq for Item<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.entry, other.entry) && self.parity == other.parity
+    }
+}
+
+impl Item<'_> {
+    /// A frame has a marking if both fields do.
+    fn marking(self) -> Marking {
+        match (self.parity, self.entry.marking) {
+            (Some(parity), marking) => marking[parity],
+            (None, [top, bottom]) if top == bottom => top,
+            _ => Marking::Unused,
+        }
+    }
+
+    fn is_long_term(self) -> bool {
+        matches!(self.marking(), Marking::LongTerm(_))
+    }
+
+    /// `PicNum` or `LongTermPicNum`, from `FrameNumWrap` or
+    /// `LongTermFrameIdx`. `current` is the parity of the current picture.
+    fn number(self, of_frame: i64, current: Option<usize>) -> i64 {
+        match self.parity {
+            None => of_frame,
+            parity => 2 * of_frame + i64::from(parity == current),
+        }
+    }
+
+    /// `None` for a missing frame that nothing can stand in for.
+    fn reference(self) -> Option<Reference> {
+        let entry = self.entry;
+        let field = |parity: usize| {
+            // If one field is missing, the other one has to do.
+            let parity = match entry.fields[parity] {
+                Some(_) => parity,
+                None => 1 - parity,
+            };
+            let picture = entry.fields[parity].clone()?;
+            let poc = entry.poc[parity]?;
+            Some((parity, Field { picture, poc }))
+        };
+        let mut reference = Reference {
+            id: reference_id(entry.id, self.parity),
+            view: View::whole(entry.picture.clone()?),
+            parity: self.parity,
+            fields: None,
+            poc: entry.poc(),
+            is_long_term: self.is_long_term(),
+            damaged: entry.fills_gap,
+        };
+        match (self.parity, field(0), field(1)) {
+            (None, Some((_, top)), Some((_, bottom))) => reference.fields = Some([top, bottom]),
+            (None, ..) => {}
+            (Some(wanted), Some(top), Some(bottom)) => {
+                let (parity, field) = if wanted == 0 { top } else { bottom };
+                reference.view = View::whole(field.picture);
+                reference.poc = field.poc;
+                reference.id = reference_id(entry.id, Some(parity));
+                reference.parity = Some(parity);
+                reference.damaged |= parity != wanted;
+            }
+            (Some(parity), ..) => {
+                reference.view = View::field(reference.view.picture, parity);
+                reference.poc = entry.poc[parity]?;
+            }
+        }
+        Some(reference)
+    }
+}
+
+/// Picture order counts of the two fields of a frame. If the picture is one of
+/// the fields, both are the count of that field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OrderCount {
     top: i32,
@@ -88,6 +229,24 @@ struct Previous {
     ref_frame_num: u32,
 }
 
+/// A frame of which only the first field is there.
+#[derive(Clone, Copy)]
+struct Open {
+    is_reference: bool,
+    is_idr: bool,
+}
+
+/// A decoded picture on its way into the buffer.
+pub(crate) struct Decoded {
+    /// The frame that it is or belongs to.
+    pub frame: Arc<SharedPicture>,
+    /// The picture itself if it is a field.
+    pub field: Option<Arc<SharedPicture>>,
+    /// Whether it is worth output.
+    pub show: bool,
+    pub timestamp: Option<i64>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Dpb {
     entries: Vec<Entry>,
@@ -96,6 +255,8 @@ pub(crate) struct Dpb {
     bit_depths: BitDepths,
     /// `None` until the first picture.
     previous: Option<Previous>,
+    /// Set while the second field of the last entry can still come.
+    open: Option<Open>,
     next_id: u32,
     ready: VecDeque<Frame>,
 }
@@ -105,6 +266,36 @@ impl Dpb {
     pub fn next_frame(&mut self) -> Option<Frame> {
         let is_complete = self.ready.front()?.picture.is_complete();
         is_complete.then(|| self.ready.pop_front())?
+    }
+
+    /// Whether a picture is the second field of the frame that was started
+    /// last.
+    pub fn completes_frame(&self, sps: &Sps, header: &SliceHeader) -> bool {
+        let (Some(open), Some(first), Some(parity)) =
+            (self.open, self.entries.last(), header.parity())
+        else {
+            return false;
+        };
+        let unmarks_all = match &header.dec_ref_pic_marking {
+            RefPicMarking::Adaptive(operations) => {
+                operations.contains(&MarkingOperation::UnmarkAll)
+            }
+            _ => false,
+        };
+        first.poc[parity].is_none()
+            && first.frame_num == header.frame_num
+            && open.is_reference == (header.nal_ref_idc != 0)
+            && (open.is_idr || !header.idr)
+            && !unmarks_all
+            && self.size_in_mbs == (sps.pic_width_in_mbs, sps.frame_height_in_mbs())
+            && self.bit_depths == sps.bit_depths()
+    }
+
+    /// Takes note that no second field will come for the last frame.
+    pub fn close_frame(&mut self, sps: &Sps) {
+        if self.open.take().is_some() {
+            self.output(sps);
+        }
     }
 
     /// Prepares for a new picture and derives its picture order count.
@@ -118,7 +309,9 @@ impl Dpb {
             self.size_in_mbs = size;
             self.bit_depths = sps.bit_depths();
         }
-        if header.idr {
+        if self.open.is_some() {
+            // The second field goes with the first one.
+        } else if header.idr {
             self.previous = Some(Previous::default());
         } else {
             self.fill_frame_num_gap(sps, header);
@@ -145,21 +338,31 @@ impl Dpb {
                 frame_num: header.frame_num.wrapping_sub(i) % max,
                 nal_ref_idc: 1,
                 delta_pic_order_cnt: [0; 2],
+                field_pic_flag: false,
+                bottom_field_flag: false,
                 ..header.clone()
             };
             let order_count = self.order_count(sps, &missing);
             self.slide_window(sps, missing.frame_num);
-            let newest = self.entries.iter().filter_map(|e| e.reference.as_ref());
-            let stand_in = newest.max_by_key(|r| r.id).cloned();
-            self.entries.push(Entry {
+            let shown = self.entries.iter().filter(|e| e.picture.is_some());
+            let stand_in = shown.max_by_key(|e| e.id).cloned();
+            let mut entry = Entry {
+                id: 0,
                 frame_num: missing.frame_num,
-                marking: Marking::ShortTerm,
-                poc: order_count.frame(),
+                marking: [Marking::ShortTerm; 2],
+                poc: [Some(order_count.top), Some(order_count.bottom)],
                 fills_gap: true,
-                reference: stand_in.map(|r| Reference { damaged: true, ..r }),
+                picture: None,
+                fields: [None, None],
                 is_empty: false,
                 waiting: None,
-            });
+            };
+            if let Some(stand_in) = stand_in {
+                entry.id = stand_in.id;
+                entry.picture = stand_in.picture;
+                entry.fields = stand_in.fields;
+            }
+            self.entries.push(entry);
         }
         // The value in the header is not theirs.
         self.previous = self.previous.map(|p| Previous {
@@ -169,7 +372,7 @@ impl Dpb {
         });
     }
 
-    /// Clause 8.2.1, for frames.
+    /// Clause 8.2.1.
     fn order_count(&mut self, sps: &Sps, header: &SliceHeader) -> OrderCount {
         let previous = self.previous.get_or_insert_default();
         let is_reference = header.nal_ref_idc != 0;
@@ -203,6 +406,7 @@ impl Dpb {
                     previous.poc_msb = msb;
                     previous.poc_lsb = lsb;
                 }
+                // The delta is 0 for fields.
                 let top = msb.wrapping_add(lsb);
                 OrderCount {
                     top,
@@ -229,12 +433,18 @@ impl Dpb {
                 if !is_reference {
                     expected = expected.wrapping_add(*offset_for_non_ref_pic);
                 }
+                // The second delta is 0 for fields.
                 let top = expected.wrapping_add(header.delta_pic_order_cnt[0]);
-                OrderCount {
-                    top,
-                    bottom: top
-                        .wrapping_add(*offset_for_top_to_bottom_field)
-                        .wrapping_add(header.delta_pic_order_cnt[1]),
+                let bottom = top
+                    .wrapping_add(*offset_for_top_to_bottom_field)
+                    .wrapping_add(header.delta_pic_order_cnt[1]);
+                match header.parity() {
+                    None => OrderCount { top, bottom },
+                    Some(0) => OrderCount { top, bottom: top },
+                    Some(_) => OrderCount {
+                        top: bottom,
+                        bottom,
+                    },
                 }
             }
             PicOrderCntType::DecodingOrder => {
@@ -257,46 +467,58 @@ impl Dpb {
         order_count: OrderCount,
     ) -> ReferenceLists {
         let poc = order_count.frame();
-        let max_pic_num = 1i32 << sps.log2_max_frame_num;
-        let mut short_term: Vec<_> = self.with_marking(|m| m == Marking::ShortTerm).collect();
-        let mut long_term: Vec<_> = self
-            .with_marking(|m| matches!(m, Marking::LongTerm(_)))
-            .collect();
-        long_term.sort_by_key(|e| match e.marking {
-            Marking::LongTerm(index) => index,
-            _ => 0,
-        });
+        let parity = header.parity();
+        // Frames in which something is marked that can be referred to. A frame
+        // needs both fields for that.
+        let frames = |is_long_term: bool| -> Vec<Item> {
+            let entries = self
+                .entries
+                .iter()
+                .filter(|e| match (parity, is_long_term) {
+                    (Some(_), false) => e.is_short_term(),
+                    (Some(_), true) => e.long_term_index().is_some(),
+                    (None, _) => {
+                        let frame = Item {
+                            entry: e,
+                            parity: None,
+                        };
+                        frame.marking() != Marking::Unused && frame.is_long_term() == is_long_term
+                    }
+                });
+            let item = |entry| Item {
+                entry,
+                parity: None,
+            };
+            entries.map(item).collect()
+        };
+        let mut short_term = frames(false);
+        let mut long_term = frames(true);
+        long_term.sort_by_key(|item| item.entry.long_term_index());
 
         let initial = match header.slice_type {
-            // Clause 8.2.4.2.1: from the newest picture to the oldest.
+            // Clause 8.2.4.2.1 and 8.2.4.2.2: from the newest picture to the
+            // oldest.
             SliceType::P | SliceType::Sp => {
-                short_term.sort_by_key(|e| -pic_num(e, header.frame_num, max_pic_num));
-                short_term.extend(long_term);
-                [short_term, Vec::new()]
+                short_term.sort_by_key(|i| -i.entry.frame_num_wrap(header.frame_num, sps));
+                [initial_list(&short_term, &long_term, parity), Vec::new()]
             }
-            // Clause 8.2.4.2.3: list 0 starts with the pictures shown before
-            // the current one and list 1 with those after it, nearest first.
+            // Clause 8.2.4.2.3 and 8.2.4.2.4: list 0 starts with the pictures
+            // shown before the current one and list 1 with those after it,
+            // nearest first.
             SliceType::B => {
                 if matches!(sps.pic_order_cnt, PicOrderCntType::Lsb { .. }) {
                     // Their picture order count is not known.
-                    short_term.retain(|e| !e.fills_gap);
+                    short_term.retain(|i| !i.entry.fills_gap);
                 }
-                short_term.sort_by_key(|e| e.poc);
-                let split = short_term.partition_point(|e| e.poc < poc);
-                let (before, after) = short_term.split_at(split);
-                let before = || before.iter().rev();
-                let list_0: Vec<_> = before().chain(after).chain(&long_term).copied().collect();
-                let mut list_1: Vec<_> = after
-                    .iter()
-                    .chain(before())
-                    .chain(&long_term)
-                    .copied()
-                    .collect();
-                let is_same = list_0
-                    .iter()
-                    .zip(&list_1)
-                    .all(|(a, b)| std::ptr::eq(*a, *b));
-                if list_1.len() > 1 && is_same {
+                short_term.sort_by_key(|i| i.entry.poc());
+                // The first field of the frame counts as before the second.
+                let limit = i64::from(poc) + i64::from(parity.is_some());
+                let split = short_term.partition_point(|i| i64::from(i.entry.poc()) < limit);
+                let (before, after) = short_term.split_at_mut(split);
+                before.reverse();
+                let list_0 = initial_list(&[&*before, &*after].concat(), &long_term, parity);
+                let mut list_1 = initial_list(&[&*after, &*before].concat(), &long_term, parity);
+                if list_1.len() > 1 && list_0 == list_1 {
                     list_1.swap(0, 1);
                 }
                 [list_0, list_1]
@@ -306,7 +528,7 @@ impl Dpb {
         let mut lists = [Vec::new(), Vec::new()];
         for (list, initial) in initial.into_iter().enumerate() {
             if list == 0 || header.slice_type == SliceType::B {
-                lists[list] = self.modified_list(header, order_count, list, initial, max_pic_num);
+                lists[list] = self.modified_list(sps, header, order_count, list, initial);
             }
         }
         lists
@@ -315,104 +537,126 @@ impl Dpb {
     /// Applies the modifications in the slice header to an initial list.
     fn modified_list(
         &self,
+        sps: &Sps,
         header: &SliceHeader,
         order_count: OrderCount,
         list: usize,
-        initial: Vec<&Entry>,
-        max_pic_num: i32,
+        initial: Vec<Item>,
     ) -> Vec<Option<Reference>> {
         let active = usize::from(header.num_ref_idx_active[list]);
         let modifications = &header.ref_pic_list_modification[list];
-        let mut list: Vec<Option<&Entry>> = initial.into_iter().map(Some).collect();
+        let mut list: Vec<Option<Item>> = initial.into_iter().map(Some).collect();
         list.resize(active, None);
 
         // Modifications (clause 8.2.4.3).
-        let mut predicted = header.frame_num as i32;
+        let (current, max_pic_num) = picture_number(sps, header);
+        let mut predicted = current;
         for (index, command) in modifications.iter().enumerate() {
-            let wrap = |n: i64| n.rem_euclid(i64::from(max_pic_num)) as i32;
             let found = match *command {
-                ListModification::LongTerm { long_term_pic_num } => self
-                    .with_marking(|m| m == Marking::LongTerm(long_term_pic_num))
-                    .next(),
+                ListModification::LongTerm { long_term_pic_num } => {
+                    self.long_term(header, long_term_pic_num)
+                }
                 ListModification::Subtract(n) | ListModification::Add(n) => {
                     let n = i64::from(n);
                     let subtract = matches!(command, ListModification::Subtract(_));
-                    predicted = wrap(i64::from(predicted) + if subtract { -n } else { n });
-                    let wanted = if predicted > header.frame_num as i32 {
+                    predicted = (predicted + if subtract { -n } else { n }).rem_euclid(max_pic_num);
+                    let wanted = if predicted > current {
                         predicted - max_pic_num
                     } else {
                         predicted
                     };
-                    self.with_marking(|m| m == Marking::ShortTerm)
-                        .find(|e| pic_num(e, header.frame_num, max_pic_num) == wanted)
+                    self.short_term(sps, header, wanted)
                 }
             };
             if index >= active {
                 break;
             }
             // The picture moves here from its later place, if it has one.
-            let later = list[index..].iter().position(|e| match (e, found) {
-                (Some(e), Some(found)) => std::ptr::eq(*e, found),
-                _ => false,
-            });
+            let later = list[index..]
+                .iter()
+                .position(|item| item.is_some() && *item == found);
             list.remove(later.map_or(active - 1, |at| index + at));
             list.insert(index, found);
         }
         // Where a picture is missing, the nearest one stands in for it.
-        let stand_in = match list.iter().any(|entry| entry.is_none()) {
-            true => self.nearest(header, order_count).first().copied(),
+        let stand_in = match list.iter().any(|item| item.is_none()) {
+            true => self.nearest(header, order_count).into_iter().next(),
             false => None,
         };
         list.into_iter()
-            .map(|entry| {
-                let Some(entry) = entry else {
-                    return stand_in.map(|r| Reference {
-                        damaged: true,
-                        ..r.clone()
-                    });
-                };
-                Some(Reference {
-                    poc: entry.poc,
-                    is_long_term: entry.marking != Marking::ShortTerm,
-                    ..entry.reference.clone()?
-                })
+            .map(|item| match item {
+                Some(item) => item.reference(),
+                None => stand_in.clone().map(|r| Reference { damaged: true, ..r }),
             })
             .collect()
     }
 
     /// The pictures in the buffer that show something, from the one shown
-    /// closest to the current picture to the one that is furthest away.
-    pub fn nearest(&self, header: &SliceHeader, order_count: OrderCount) -> Vec<&Reference> {
+    /// closest to the current picture to the one that is furthest away. They
+    /// are fields if the current picture is one.
+    pub fn nearest(&self, header: &SliceHeader, order_count: OrderCount) -> Vec<Reference> {
         let entries = self.entries.iter().filter(|e| !e.fills_gap && !e.is_empty);
-        let mut found: Vec<_> = entries
-            .filter_map(|e| Some((e.poc, e.reference.as_ref()?)))
-            .collect();
+        let mut found: Vec<_> = entries.collect();
         // Counting starts again with an IDR picture, after all others.
-        let poc = match header.idr {
+        let poc = match header.idr && self.open.is_none() {
             true => i32::MAX,
             false => order_count.frame(),
         };
-        found.sort_by_key(|(other, _)| other.abs_diff(poc));
-        found.into_iter().map(|(_, reference)| reference).collect()
+        found.sort_by_key(|e| e.poc().abs_diff(poc));
+        let parities = match header.parity() {
+            None => vec![None],
+            // The other field helps when that fits better to what is known.
+            Some(parity) => vec![Some(parity), Some(1 - parity)],
+        };
+        let mut references: Vec<Reference> = Vec::new();
+        for entry in found {
+            for &parity in &parities {
+                let reference = Item { entry, parity }.reference();
+                references.extend(reference.filter(|r| references.iter().all(|o| o.id != r.id)));
+            }
+        }
+        references
     }
 
-    fn with_marking(&self, test: impl Fn(Marking) -> bool) -> impl Iterator<Item = &Entry> {
-        self.entries.iter().filter(move |e| test(e.marking))
+    /// The frames in the buffer, or all fields if the current picture is a
+    /// field.
+    fn items(&self, header: &SliceHeader) -> impl Iterator<Item = Item<'_>> {
+        let parities: &[_] = match header.field_pic_flag {
+            false => &[None],
+            true => &[Some(0), Some(1)],
+        };
+        let items = |entry| parities.iter().map(move |&parity| Item { entry, parity });
+        self.entries.iter().flat_map(items)
     }
 
-    /// Stores a picture whose slices have all arrived: updates the reference marking and outputs
-    /// the frames whose turn it is.
-    ///
-    /// `show` is false for a picture that is not worth output.
+    /// The short-term reference picture with a certain `PicNum`.
+    fn short_term(&self, sps: &Sps, header: &SliceHeader, number: i64) -> Option<Item<'_>> {
+        self.items(header).find(|item| {
+            let wrap = i64::from(item.entry.frame_num_wrap(header.frame_num, sps));
+            item.marking() == Marking::ShortTerm && item.number(wrap, header.parity()) == number
+        })
+    }
+
+    /// The long-term reference picture with a certain `LongTermPicNum`.
+    fn long_term(&self, header: &SliceHeader, number: u32) -> Option<Item<'_>> {
+        self.items(header).find(|item| match item.marking() {
+            Marking::LongTerm(index) => {
+                item.number(index.into(), header.parity()) == i64::from(number)
+            }
+            _ => false,
+        })
+    }
+
+    /// Stores a picture whose slices have all arrived: updates the reference
+    /// marking and outputs the frames whose turn it is.
     pub fn finish_picture(
         &mut self,
         sps: &Sps,
         header: &SliceHeader,
         mut order_count: OrderCount,
-        picture: Arc<SharedPicture>,
-        show: bool,
-        timestamp: Option<i64>,
+        decoded: Decoded,
     ) {
+        let is_second = self.open.is_some();
         let mut frame_num = header.frame_num;
         let marking = match &header.dec_ref_pic_marking {
             RefPicMarking::NotReference => Marking::Unused,
@@ -420,10 +664,12 @@ impl Dpb {
                 long_term_reference_flag,
                 ..
             } => {
-                // `no_output_of_prior_pics_flag` is ignored: it allows frames
-                // to be dropped, and nothing is gained by that here.
-                self.output_all();
-                self.entries.clear();
+                if !is_second {
+                    // `no_output_of_prior_pics_flag` is ignored: it allows
+                    // frames to be dropped, and nothing is gained by that here.
+                    self.output_all();
+                    self.entries.clear();
+                }
                 if *long_term_reference_flag {
                     Marking::LongTerm(0)
                 } else {
@@ -454,28 +700,61 @@ impl Dpb {
             }
         };
 
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
-        self.entries.push(Entry {
-            frame_num,
-            marking,
-            poc: order_count.frame(),
-            fills_gap: false,
-            reference: Some(Reference {
-                id,
-                picture: picture.clone(),
-                poc: order_count.frame(),
-                is_long_term: false,
-                damaged: false,
-            }),
-            is_empty: !show,
-            waiting: show.then_some(Frame {
-                picture,
-                crop: sps.crop,
-                timestamp,
-            }),
+        let Decoded {
+            frame,
+            field,
+            show,
+            timestamp,
+        } = decoded;
+        let poc = [order_count.top, order_count.bottom];
+        match (header.parity(), self.entries.last_mut()) {
+            (Some(parity), Some(entry)) if is_second => {
+                entry.marking[parity] = marking;
+                entry.poc[parity] = Some(poc[parity]);
+                entry.fields[parity] = field;
+                entry.is_empty &= !show;
+            }
+            (parity, _) => {
+                let is_there = |field: usize| parity.is_none_or(|parity| parity == field);
+                let mut fields = [None, None];
+                if let Some(parity) = parity {
+                    fields[parity] = field;
+                }
+                self.entries.push(Entry {
+                    id: self.next_id,
+                    frame_num,
+                    marking: [0, 1].map(|field| match is_there(field) {
+                        true => marking,
+                        false => Marking::Unused,
+                    }),
+                    poc: [0, 1].map(|field| is_there(field).then_some(poc[field])),
+                    fills_gap: false,
+                    picture: Some(frame.clone()),
+                    fields,
+                    is_empty: !show,
+                    waiting: Some(Frame {
+                        picture: frame,
+                        crop: sps.crop,
+                        timestamp,
+                    }),
+                });
+                self.next_id = self.next_id.wrapping_add(1);
+            }
+        }
+        self.open = (header.field_pic_flag && !is_second).then_some(Open {
+            is_reference: header.nal_ref_idc != 0,
+            is_idr: header.idr,
         });
+        if self.open.is_none() {
+            self.output(sps);
+        }
+    }
 
+    /// Outputs the frames whose turn it is after the last one was completed.
+    fn output(&mut self, sps: &Sps) {
+        if let Some(entry) = self.entries.last_mut().filter(|e| e.is_empty) {
+            entry.waiting = None;
+        }
         let (capacity, reorder) = output_limits(sps);
         self.remove_unused();
         while self.entries.iter().filter(|e| e.waiting.is_some()).count() > reorder
@@ -495,77 +774,100 @@ impl Dpb {
         header: &SliceHeader,
         operations: &[MarkingOperation],
     ) -> Marking {
-        let max_pic_num = 1i32 << sps.log2_max_frame_num;
+        let (current_number, _) = picture_number(sps, header);
         let mut current = Marking::ShortTerm;
         for &operation in operations {
-            let short_term = |entries: &[Entry], difference: u32| {
-                let wanted = i64::from(header.frame_num) - i64::from(difference);
-                entries.iter().position(|e| {
-                    e.marking == Marking::ShortTerm
-                        && i64::from(pic_num(e, header.frame_num, max_pic_num)) == wanted
-                })
+            // Finds a picture by its difference from the current one.
+            let short_term = |dpb: &Dpb, difference: u32| {
+                let item = dpb.short_term(sps, header, current_number - i64::from(difference))?;
+                dpb.place(item)
             };
             match operation {
                 MarkingOperation::UnmarkShortTerm {
                     difference_of_pic_nums,
                 } => {
-                    if let Some(i) = short_term(&self.entries, difference_of_pic_nums) {
-                        self.entries[i].marking = Marking::Unused;
-                    }
+                    let place = short_term(self, difference_of_pic_nums);
+                    self.mark(place, Marking::Unused);
                 }
                 MarkingOperation::UnmarkLongTerm { long_term_pic_num } => {
-                    self.unmark(|m| m == Marking::LongTerm(long_term_pic_num));
+                    let item = self.long_term(header, long_term_pic_num);
+                    let place = item.and_then(|item| self.place(item));
+                    self.mark(place, Marking::Unused);
                 }
                 MarkingOperation::ShortTermToLongTerm {
                     difference_of_pic_nums,
                     long_term_frame_idx,
                 } => {
-                    let marking = Marking::LongTerm(long_term_frame_idx);
-                    if let Some(i) = short_term(&self.entries, difference_of_pic_nums) {
-                        self.unmark(|m| m == marking);
-                        self.entries[i].marking = marking;
+                    let place = short_term(self, difference_of_pic_nums);
+                    if let Some((index, _)) = place {
+                        self.free_long_term_index(long_term_frame_idx, Some(index));
                     }
+                    self.mark(place, Marking::LongTerm(long_term_frame_idx));
                 }
                 MarkingOperation::SetMaxLongTermIndex(max) => {
-                    self.unmark(|m| match m {
+                    self.unmark(|_, m| match m {
                         Marking::LongTerm(index) => max.is_none_or(|max| index > max),
                         _ => false,
                     });
                 }
-                MarkingOperation::UnmarkAll => self.unmark(|_| true),
+                MarkingOperation::UnmarkAll => self.unmark(|_, _| true),
                 MarkingOperation::CurrentToLongTerm {
                     long_term_frame_idx,
                 } => {
                     current = Marking::LongTerm(long_term_frame_idx);
-                    self.unmark(|m| m == current);
+                    let first_field = self.open.map(|_| self.entries.len() - 1);
+                    self.free_long_term_index(long_term_frame_idx, first_field);
                 }
             }
         }
         current
     }
 
-    fn unmark(&mut self, test: impl Fn(Marking) -> bool) {
-        for entry in self.entries.iter_mut().filter(|e| test(e.marking)) {
-            entry.marking = Marking::Unused;
+    /// Where a picture is: the index of its entry and its parity.
+    fn place(&self, item: Item) -> Option<(usize, Option<usize>)> {
+        let is_same = |entry: &Entry| std::ptr::eq(entry, item.entry);
+        Some((self.entries.iter().position(is_same)?, item.parity))
+    }
+
+    /// Changes the marking of a picture, if there is one.
+    fn mark(&mut self, place: Option<(usize, Option<usize>)>, marking: Marking) {
+        match place {
+            Some((index, None)) => self.entries[index].marking = [marking; 2],
+            Some((index, Some(parity))) => self.entries[index].marking[parity] = marking,
+            None => {}
+        }
+    }
+
+    /// Takes a `LongTermFrameIdx` away from all frames but the one in entry
+    /// `except`, whose other field can have the same.
+    fn free_long_term_index(&mut self, long_term_index: u32, except: Option<usize>) {
+        self.unmark(|index, m| Some(index) != except && m == Marking::LongTerm(long_term_index));
+    }
+
+    /// Unmarks fields, given the index of their entry and their marking.
+    fn unmark(&mut self, test: impl Fn(usize, Marking) -> bool) {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            for marking in entry.marking.iter_mut().filter(|m| test(index, **m)) {
+                *marking = Marking::Unused;
+            }
         }
     }
 
     /// Makes room for one more reference by dropping the oldest short-term
     /// ones (clause 8.2.5.3).
     fn slide_window(&mut self, sps: &Sps, frame_num: u32) {
-        let max_pic_num = 1i32 << sps.log2_max_frame_num;
-        while self.with_marking(|m| m != Marking::Unused).count() >= max_references(sps) {
-            let oldest = self
-                .entries
-                .iter_mut()
-                .filter(|e| e.marking != Marking::Unused)
-                // Long-term pictures only go when damage left nothing else.
-                .min_by_key(|e| match e.marking {
-                    Marking::LongTerm(index) => (true, index as i32),
-                    _ => (false, pic_num(e, frame_num, max_pic_num)),
-                });
+        // A first field has its place already and shares it with the second.
+        let count = self.entries.len() - usize::from(self.open.is_some());
+        let others = &mut self.entries[..count];
+        while others.iter().filter(|e| e.is_reference()).count() >= max_references(sps) {
+            let references = others.iter_mut().filter(|e| e.is_reference());
+            // Long-term pictures only go when damage left nothing else.
+            let oldest = references.min_by_key(|e| match e.is_short_term() {
+                true => (false, e.frame_num_wrap(frame_num, sps)),
+                false => (true, e.long_term_index().unwrap_or(0) as i32),
+            });
             if let Some(entry) = oldest {
-                entry.marking = Marking::Unused;
+                entry.marking = [Marking::Unused; 2];
             }
         }
         self.remove_unused();
@@ -573,7 +875,7 @@ impl Dpb {
 
     fn remove_unused(&mut self) {
         self.entries
-            .retain(|e| e.marking != Marking::Unused || e.waiting.is_some());
+            .retain(|e| e.is_reference() || e.waiting.is_some());
     }
 
     /// Outputs the waiting frame that comes first, if there is one.
@@ -582,7 +884,7 @@ impl Dpb {
             .entries
             .iter_mut()
             .filter(|e| e.waiting.is_some())
-            .min_by_key(|e| e.poc);
+            .min_by_key(|e| e.poc());
         match first.and_then(|e| e.waiting.take()) {
             Some(frame) => {
                 self.ready.push_back(frame);
@@ -603,38 +905,111 @@ impl Dpb {
 impl Dpb {
     /// `PicNum` of each short-term and `LongTermPicNum` of each long-term
     /// reference, for making streams that refer to them. Each comes with
-    /// whether it is a frame that was really decoded.
-    pub fn numbers(&self, sps: &Sps, frame_num: u32) -> [Vec<(i32, bool)>; 2] {
-        let max_pic_num = 1 << sps.log2_max_frame_num;
+    /// whether it is a picture that was really decoded.
+    pub fn numbers(&self, sps: &Sps, header: &SliceHeader) -> [Vec<(i64, bool)>; 2] {
         let mut numbers = [Vec::new(), Vec::new()];
-        for entry in &self.entries {
-            let exists = entry.reference.as_ref().is_some_and(|r| !r.damaged);
-            match entry.marking {
-                Marking::Unused => {}
-                Marking::ShortTerm => {
-                    numbers[0].push((pic_num(entry, frame_num, max_pic_num), exists));
-                }
-                Marking::LongTerm(index) => numbers[1].push((index as i32, exists)),
-            }
+        for item in self.items(header) {
+            let exists = item.reference().is_some_and(|r| !r.damaged);
+            let wrap = item.entry.frame_num_wrap(header.frame_num, sps);
+            let (list, number) = match item.marking() {
+                Marking::Unused => continue,
+                Marking::ShortTerm => (0, i64::from(wrap)),
+                Marking::LongTerm(index) => (1, i64::from(index)),
+            };
+            numbers[list].push((item.number(number, header.parity()), exists));
         }
         numbers
     }
 
+    /// For each reference its `frame_num` and the marking of its fields: `None`
+    /// for unused ones, -1 for short-term ones, or else the long-term index.
+    /// If a second field is due, the frame of the first one comes last,
+    /// whatever its marking is.
+    pub fn marks(&self) -> Vec<(u32, [Option<i32>; 2])> {
+        let last = self.entries.len().wrapping_sub(1);
+        let entries = self.entries.iter().enumerate();
+        entries
+            .filter(|(i, entry)| entry.is_reference() || (*i == last && self.open.is_some()))
+            .map(|(_, entry)| {
+                let marks = entry.marking.map(|marking| match marking {
+                    Marking::Unused => None,
+                    Marking::ShortTerm => Some(-1),
+                    Marking::LongTerm(index) => Some(index as i32),
+                });
+                (entry.frame_num, marks)
+            })
+            .collect()
+    }
+
+    /// Whether the second field of a frame is due.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    pub fn apply(&mut self, sps: &Sps, header: &SliceHeader, operation: MarkingOperation) {
+        self.apply_operations(sps, header, &[operation]);
+    }
+
     /// Whether two reference pictures have the same `frame_num`.
     pub fn shares_frame_num(&self) -> bool {
-        let references = self.with_marking(|marking| marking != Marking::Unused);
+        let references = self.entries.iter().filter(|e| e.is_reference());
         let mut numbers: Vec<_> = references.map(|entry| entry.frame_num).collect();
         numbers.sort();
         numbers.windows(2).any(|pair| pair[0] == pair[1])
     }
 }
 
-/// `PicNum` of a short-term frame, which equals `FrameNumWrap`.
-fn pic_num(entry: &Entry, frame_num: u32, max_pic_num: i32) -> i32 {
-    if entry.frame_num > frame_num {
-        entry.frame_num as i32 - max_pic_num
-    } else {
-        entry.frame_num as i32
+/// Turns lists of frames into the initial reference list for a frame or for a
+/// field of a certain parity.
+fn initial_list<'a>(
+    short_term: &[Item<'a>],
+    long_term: &[Item<'a>],
+    parity: Option<usize>,
+) -> Vec<Item<'a>> {
+    match parity {
+        None => [short_term, long_term].concat(),
+        Some(parity) => {
+            let mut list = alternate_fields(short_term, parity, false);
+            list.extend(alternate_fields(long_term, parity, true));
+            list
+        }
+    }
+}
+
+/// Clause 8.2.4.2.5: takes the fields of frames in turn, first one of the
+/// parity `first`, then one of the other. When one kind runs out, the rest of
+/// the other kind follows.
+fn alternate_fields<'a>(frames: &[Item<'a>], first: usize, is_long_term: bool) -> Vec<Item<'a>> {
+    let mut fields = [first, 1 - first].map(|parity| {
+        let fields = frames.iter().map(move |frame| Item {
+            entry: frame.entry,
+            parity: Some(parity),
+        });
+        fields
+            .filter(|field| {
+                field.marking() != Marking::Unused && field.is_long_term() == is_long_term
+            })
+            .peekable()
+    });
+    let mut out = Vec::new();
+    let mut turn = 0;
+    loop {
+        if fields[turn].peek().is_none() {
+            turn = 1 - turn;
+            out.extend(&mut fields[turn]);
+            return out;
+        }
+        out.extend(fields[turn].next());
+        turn = 1 - turn;
+    }
+}
+
+/// `CurrPicNum` and `MaxPicNum`.
+pub(crate) fn picture_number(sps: &Sps, header: &SliceHeader) -> (i64, i64) {
+    let (frame_num, max) = (i64::from(header.frame_num), 1 << sps.log2_max_frame_num);
+    match header.field_pic_flag {
+        false => (frame_num, max),
+        true => (2 * frame_num + 1, 2 * max),
     }
 }
 

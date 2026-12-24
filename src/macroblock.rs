@@ -528,7 +528,7 @@ fn reconstruct_luma<S: Sample>(
             }
             if current.coded_block_pattern >> i & 1 == 1 {
                 let mut coeffs = [0; 64];
-                scale_8x8(levels, scale, qp, &mut coeffs);
+                scale_8x8(levels, context.scan, scale, qp, &mut coeffs);
                 add_residual_8x8(&mut coeffs, plane, at, stride, depth);
             }
         }
@@ -544,7 +544,7 @@ fn reconstruct_luma<S: Sample>(
             depth,
         };
         intra::predict_16x16(&mut target, mode, neighbours.available())?;
-        dc = Some(luma_dc(&levels.luma_dc, scale, qp));
+        dc = Some(luma_dc(&levels.luma_dc, context.scan, scale, qp));
     }
     for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
         let (x, y) = (block % 4, block / 4);
@@ -553,14 +553,14 @@ fn reconstruct_luma<S: Sample>(
         let has_residual = match dc {
             Some(dc) => {
                 if current.total_coeff[block] > 0 {
-                    scale_4x4(&levels[..15], 1, scale, qp, &mut coeffs);
+                    scale_4x4(&levels[..15], 1, context.scan, scale, qp, &mut coeffs);
                 }
                 coeffs[0] = dc[block];
                 dc[block] != 0 || current.total_coeff[block] > 0
             }
             None if mode == LumaMode::Inter => {
                 if current.total_coeff[block] > 0 {
-                    scale_4x4(levels, 0, scale, qp, &mut coeffs);
+                    scale_4x4(levels, 0, context.scan, scale, qp, &mut coeffs);
                 }
                 current.total_coeff[block] > 0
             }
@@ -574,7 +574,7 @@ fn reconstruct_luma<S: Sample>(
                 };
                 let mode = current.intra_modes[block];
                 intra::predict_4x4(&mut target, mode, available, top_right)?;
-                scale_4x4(levels, 0, scale, qp, &mut coeffs);
+                scale_4x4(levels, 0, context.scan, scale, qp, &mut coeffs);
                 current.total_coeff[block] > 0
             }
         };
@@ -610,7 +610,14 @@ fn add_chroma<S: Sample>(
             continue;
         }
         let mut coeffs = [0; 16];
-        scale_4x4(&levels.chroma_ac[index][..15], 1, scale, qp, &mut coeffs);
+        scale_4x4(
+            &levels.chroma_ac[index][..15],
+            1,
+            context.scan,
+            scale,
+            qp,
+            &mut coeffs,
+        );
         coeffs[0] = dc;
         let at = origin + block / 2 * 4 * stride + block % 2 * 4;
         add_residual_4x4(&mut coeffs, plane, at, stride, depth);

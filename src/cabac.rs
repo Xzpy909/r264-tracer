@@ -47,6 +47,18 @@ const SIGNIFICANCE_8X8: [(usize, usize); 63] = [
     (10, 6), (9, 6), (11, 7), (12, 7), (13, 7), (11, 7), (14, 8), (10, 8), (12, 8),
 ];
 
+/// The same for field macroblocks.
+#[rustfmt::skip]
+const FIELD_SIGNIFICANCE_8X8: [(usize, usize); 63] = [
+    (0, 0), (1, 1), (1, 1), (2, 1), (2, 1), (3, 1), (3, 1), (4, 1), (5, 1),
+    (6, 1), (7, 1), (7, 1), (7, 1), (8, 1), (4, 1), (5, 1), (6, 2), (9, 2),
+    (10, 2), (10, 2), (8, 2), (11, 2), (12, 2), (11, 2), (9, 2), (9, 2), (10, 2),
+    (10, 2), (8, 2), (11, 2), (12, 2), (11, 2), (9, 3), (9, 3), (10, 3), (10, 3),
+    (8, 3), (11, 3), (12, 3), (11, 3), (9, 4), (9, 4), (10, 4), (10, 4), (8, 4),
+    (13, 4), (13, 4), (9, 4), (9, 5), (10, 5), (10, 5), (8, 5), (13, 6), (13, 6),
+    (9, 6), (9, 6), (10, 7), (10, 7), (14, 7), (14, 7), (14, 8), (14, 8), (14, 8),
+];
+
 /// `pStateIdx * 2 + valMPS` for each context.
 pub(crate) type Contexts = [u8; CONTEXT_COUNT];
 
@@ -256,16 +268,25 @@ impl<'a> Cabac<'a> {
 
     /// `residual_block_cabac()`: like the function for CAVLC, but `category`
     /// is `ctxBlockCat` and `increment` belongs to `coded_block_flag`.
+    /// `is_field` tells whether it is in a field macroblock.
     pub fn residual_block(
         &mut self,
         category: usize,
         increment: usize,
+        is_field: bool,
         coeffs: &mut [i32],
     ) -> Result<u8> {
         // Offsets for each category (Table 9-40).
         const CODED: [usize; 5] = [85, 89, 93, 97, 101];
-        const SIGNIFICANT: [usize; 6] = [105, 120, 134, 149, 152, 402];
-        const LAST: [usize; 6] = [166, 181, 195, 210, 213, 417];
+        /// For frame macroblocks, then for field macroblocks.
+        const SIGNIFICANT: [[usize; 6]; 2] = [
+            [105, 120, 134, 149, 152, 402],
+            [277, 292, 306, 321, 324, 436],
+        ];
+        const LAST: [[usize; 6]; 2] = [
+            [166, 181, 195, 210, 213, 417],
+            [338, 353, 367, 382, 385, 451],
+        ];
         const LEVEL: [usize; 6] = [227, 237, 247, 257, 266, 426];
         const CHROMA_DC: usize = 3;
         const LUMA_8X8: usize = 5;
@@ -274,6 +295,12 @@ impl<'a> Cabac<'a> {
         if category != LUMA_8X8 && !self.decision(CODED[category] + increment) {
             return Ok(0);
         }
+        let first_significant = SIGNIFICANT[usize::from(is_field)][category];
+        let first_last = LAST[usize::from(is_field)][category];
+        let significance_8x8 = match is_field {
+            false => &SIGNIFICANCE_8X8,
+            true => &FIELD_SIGNIFICANCE_8X8,
+        };
         let mut positions = [0u8; 64];
         let mut count = 0;
         let end = coeffs.len() - 1;
@@ -281,13 +308,13 @@ impl<'a> Cabac<'a> {
         while i < end {
             let (significant, last) = match category {
                 CHROMA_DC => (i.min(2), i.min(2)),
-                LUMA_8X8 => SIGNIFICANCE_8X8[i],
+                LUMA_8X8 => significance_8x8[i],
                 _ => (i, i),
             };
-            if self.decision(SIGNIFICANT[category] + significant) {
+            if self.decision(first_significant + significant) {
                 positions[count] = i as u8;
                 count += 1;
-                if self.decision(LAST[category] + last) {
+                if self.decision(first_last + last) {
                     break;
                 }
             }
