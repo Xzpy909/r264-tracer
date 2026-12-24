@@ -15,7 +15,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 23] = [
+const STREAMS: [(&str, &[u8], &str); 24] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -47,6 +47,8 @@ const STREAMS: [(&str, &[u8], &str); 23] = [
     stream!("interlaced-cavlc"),
     stream!("random-pairs"),
     stream!("random-pairs-high10"),
+    // Slice groups, slices in any order and redundant slices.
+    stream!("random-groups"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {
@@ -280,6 +282,69 @@ fn lost_slices_are_concealed() {
         let difference = difference(frame, original);
         assert!(difference < limit, "{stream}: {difference}");
     }
+}
+
+#[test]
+fn redundant_slices_replace_lost_ones() {
+    let (_, stream, _) = STREAMS
+        .into_iter()
+        .find(|s| s.0 == "random-groups")
+        .unwrap();
+    let intact = common::decode(stream);
+    // For each slice whether it is a redundant one, its picture and its first
+    // macroblock. Each picture has its own picture parameter set.
+    let (mut sps, mut pps, mut picture) = (None, None, 0);
+    let mut slices = Vec::new();
+    for unit in nal::annex_b_units(stream) {
+        let nal = NalUnit::parse(unit).unwrap();
+        slices.push(match nal.kind {
+            NalType::Sps => {
+                sps = Some(Sps::parse(&nal.rbsp).unwrap());
+                None
+            }
+            NalType::Pps => {
+                pps = Some(Pps::parse(&nal.rbsp, |_| 1).unwrap());
+                picture += 1;
+                None
+            }
+            _ => {
+                let (sps, pps) = (sps.as_ref().unwrap(), pps.as_ref().unwrap());
+                let (header, _) = SliceHeader::parse(&nal, sps, pps).unwrap();
+                let is_copy = header.redundant_pic_cnt > 0;
+                Some((is_copy, picture, header.first_mb_in_slice))
+            }
+        });
+    }
+    let has_copy = |slice: &Option<(bool, u32, u32)>| {
+        slice.is_some_and(|(is_copy, picture, first)| {
+            !is_copy && slices.contains(&Some((true, picture, first)))
+        })
+    };
+    let units = || nal::annex_b_units(stream).zip(&slices);
+    assert!(slices.iter().filter(|slice| has_copy(slice)).count() > 40);
+
+    // Every slice with a copy is lost.
+    let kept = || {
+        units()
+            .filter(|(_, slice)| !has_copy(slice))
+            .map(|(u, _)| u)
+    };
+    let (frames, errors) = decode_damaged(kept());
+    assert_eq!(errors, 0);
+    assert!(frames == intact);
+    assert!(decode_with_threads(kept(), 2) == intact);
+
+    // They end early.
+    let cut = || {
+        units().map(|(unit, slice)| match has_copy(slice) {
+            true => &unit[..unit.len() * 2 / 3],
+            false => unit,
+        })
+    };
+    let (frames, errors) = decode_damaged(cut());
+    assert!(errors > 0);
+    assert!(frames == intact);
+    assert!(decode_with_threads(cut(), 2) == intact);
 }
 
 #[test]

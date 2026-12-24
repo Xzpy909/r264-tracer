@@ -318,11 +318,13 @@ impl SliceHeader {
             .then_some(usize::from(self.bottom_field_flag))
     }
 
-    /// Whether this slice and `other` belong to the same primary coded
-    /// picture (clause 7.4.1.2.4).
+    /// Whether this slice and `other`, which comes later, belong to the same
+    /// primary coded picture (clause 7.4.1.2.4). `other` can also be a redundant
+    /// slice for that picture.
     pub fn same_picture(&self, other: &SliceHeader) -> bool {
         self.frame_num == other.frame_num
-            && self.pic_parameter_set_id == other.pic_parameter_set_id
+            && (self.pic_parameter_set_id == other.pic_parameter_set_id
+                || other.redundant_pic_cnt > 0)
             && self.field_pic_flag == other.field_pic_flag
             && self.bottom_field_flag == other.bottom_field_flag
             && (self.nal_ref_idc == 0) == (other.nal_ref_idc == 0)

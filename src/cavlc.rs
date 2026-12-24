@@ -389,6 +389,8 @@ pub(crate) fn residual_block(
         if prefix > 21 {
             return Err(Error::Invalid("level_prefix"));
         }
+        #[cfg(test)]
+        LONGEST_PREFIX.set(LONGEST_PREFIX.get().max(prefix));
         r.skip(prefix + 1)?;
         let suffix_size = match prefix {
             14 if suffix_length == 0 => 4,
@@ -439,6 +441,12 @@ pub(crate) fn residual_block(
         }
     }
     Ok(total as u8)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The highest `level_prefix`. Profiles below High end at 15.
+    pub(crate) static LONGEST_PREFIX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

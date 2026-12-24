@@ -14,6 +14,7 @@ use crate::pps::Pps;
 use crate::shared::{Publisher, SharedPicture, join_fields};
 use crate::slice::SliceHeader;
 use crate::slice_context::SliceContext;
+use crate::slice_groups::GroupMap;
 
 /// All that is needed to decode the macroblocks of a slice.
 pub(crate) struct Slice {
@@ -22,6 +23,8 @@ pub(crate) struct Slice {
     pub context: SliceContext,
     /// For field macroblocks in a frame, the top field first.
     pub field_contexts: Option<Box<[SliceContext; 2]>>,
+    /// `None` when there is a single slice group.
+    pub groups: Option<GroupMap>,
     pub rbsp: Vec<u8>,
     /// Position of the slice data in bits.
     pub start: usize,
@@ -31,7 +34,16 @@ impl Slice {
     pub fn decode(&self, picture: &mut Picture) -> Result<()> {
         let mut reader = BitReader::new(&self.rbsp);
         reader.skip(self.start as u32)?;
-        macroblock::decode_slice(picture, self, reader)
+        let result = macroblock::decode_slice(picture, self, reader);
+        if result.is_err() {
+            picture.mark_damaged_slice();
+        }
+        result
+    }
+
+    /// Whether its macroblocks are where the previous slice ends.
+    fn is_in_order(&self) -> bool {
+        self.groups.is_none() && self.header.redundant_pic_cnt == 0
     }
 }
 
@@ -94,10 +106,14 @@ impl Job {
             .iter()
             .map(|slice| picture.start_of(&slice.header))
             .collect();
-        if starts.windows(2).all(|pair| pair[0] < pair[1]) {
+        if slices.iter().all(Slice::is_in_order) && starts.windows(2).all(|pair| pair[0] < pair[1])
+        {
             picture.publish_early();
         }
         for (i, slice) in slices.iter().enumerate() {
+            if slice.header.redundant_pic_cnt > 0 && !picture.needs_copy(&slice.header) {
+                continue;
+            }
             picture.start_slice(starts[i], starts.get(i + 1).copied());
             // Errors show in the frame, as missing macroblocks.
             let _ = slice.decode(&mut picture);

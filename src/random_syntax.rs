@@ -4,6 +4,7 @@
 //! unused. Here every macroblock is random bits that happen to be valid,
 //! which reaches the rarest codes, I_PCM and every prediction mode.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
@@ -11,15 +12,17 @@ use std::process::Command;
 use std::sync::Arc;
 
 use crate::cabac::{Cabac, Contexts, next_context, range_lps};
+use crate::cavlc::LONGEST_PREFIX;
 use crate::dpb::{Dpb, picture_number};
 use crate::macroblock::{SliceDecoder, slice_contexts};
-use crate::nal::{self, NalUnit};
+use crate::nal::{self, NalType, NalUnit};
 use crate::neighbours::{Neighbours, Usable};
 use crate::picture::{Kind, Macroblock, Picture, SliceInfo};
 use crate::pps::Pps;
 use crate::sample::qp_offset;
 use crate::slice::{MarkingOperation, SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
+use crate::slice_groups::GroupMap;
 use crate::sps::{PicOrderCntType, Sps};
 use crate::syntax::Entropy;
 use crate::transform::LARGEST_MAGNITUDE;
@@ -269,6 +272,11 @@ struct Generator<'a> {
     is_main: bool,
     /// Whether to use what the High profile adds to that.
     is_high: bool,
+    /// Whether to use what only Baseline has and FFmpeg has not: slice
+    /// groups and redundant slices.
+    has_groups: bool,
+    /// Of slice groups. OpenH264 does not notice when they change.
+    run_lengths: [u32; 8],
     /// `frame_num` of the previous reference picture.
     ref_frame_num: u32,
     /// `MaxLongTermFrameIdx + 1`.
@@ -301,6 +309,8 @@ struct PictureKind {
     /// How much later the bottom field of a frame is shown than the top field,
     /// if the header tells.
     delta_bottom: Option<i32>,
+    /// Whether slice headers have a `redundant_pic_cnt`.
+    has_copies: bool,
     marking: Bits,
 }
 
@@ -344,8 +354,9 @@ const LOG2_MAX_FRAME_NUM: usize = 4;
 const LOG2_MAX_ORDER: usize = 6;
 
 impl<'a> Generator<'a> {
-    fn new(random: &'a mut Random) -> Self {
+    fn new(random: &'a mut Random, has_groups: bool) -> Self {
         let (is_main, is_high) = match random.below(6) {
+            _ if has_groups => (false, false),
             0 | 1 => (false, false),
             2 => (true, false),
             _ => (true, true),
@@ -387,7 +398,7 @@ impl<'a> Generator<'a> {
             _ => {}
         }
         bits.ue(1 + random.below(5) as u32); // max_num_ref_frames
-        bits.u(1, random.below(2) as u32); // gaps allowed
+        bits.u(1, random.below(if has_groups { 1 } else { 2 }) as u32); // gaps allowed
         bits.ue(WIDTH_IN_MBS - 1);
         let is_interlaced = is_main && random.below(2) == 1;
         if is_interlaced {
@@ -404,6 +415,10 @@ impl<'a> Generator<'a> {
         bits.ue(0).ue(0).ue(16).ue(16);
         bits.ue(if order_type == 0 { 2 } else { 0 }).ue(8);
 
+        let mut run_lengths = [1; 8];
+        if has_groups {
+            run_lengths = run_lengths.map(|length| length + random.below(9) as u32);
+        }
         let mut generator = Generator {
             random,
             decoder: Decoder::new(),
@@ -411,6 +426,8 @@ impl<'a> Generator<'a> {
             sps: Arc::new(Sps::parse(&bits.pack(true)).unwrap()),
             is_main,
             is_high,
+            has_groups,
+            run_lengths,
             ref_frame_num: 0,
             long_term_limit: 0,
             orders: Vec::new(),
@@ -472,10 +489,32 @@ impl<'a> Generator<'a> {
         let (cabac, weighted, weighted_b) = (below(4).min(1), below(2), below(3));
         let has_delta = !self.sps.frame_mbs_only_flag && below(2) == 1;
         bits.ue(0).ue(0).u(1, cabac).u(1, has_delta.into());
-        bits.ue(0).ue(0).ue(0);
+        if self.has_groups {
+            let count = 1 + self.random.below(8) as u32;
+            bits.ue(count - 1);
+            // OpenH264 has only these two of the seven types.
+            let map_type = self.random.below(2) as u32;
+            if count > 1 {
+                bits.ue(map_type);
+            }
+            if count > 1 && map_type == 0 {
+                for &length in &self.run_lengths[..count as usize] {
+                    bits.ue(length - 1);
+                }
+            }
+        } else {
+            bits.ue(0);
+        }
+        bits.ue(0).ue(0);
         bits.u(1, weighted).u(2, weighted_b);
-        bits.se(0).se(0).se(self.random.below(25) as i32 - 12);
-        bits.u(1, 1).u(1, self.random.below(2) as u32).u(1, 0);
+        // OpenH264 overlooks this offset when it deblocks I_PCM macroblocks,
+        // which makes no difference below 0.
+        let offsets = if self.has_groups { 13 } else { 25 };
+        bits.se(0).se(0);
+        bits.se(self.random.below(offsets) as i32 - 12);
+        bits.u(1, 1).u(1, self.random.below(2) as u32);
+        let has_copies = self.has_groups && self.chance(2);
+        bits.u(1, has_copies.into());
         if self.is_high && !self.chance(6) {
             let transform_8x8 = self.random.below(4).min(1) as u32;
             bits.u(1, transform_8x8);
@@ -529,7 +568,10 @@ impl<'a> Generator<'a> {
             self.orders = vec![0];
         } else if self.orders.is_empty() {
             // One to three pictures in any order.
-            let count = 1 + self.random.below(3) as u32;
+            let count = match self.has_groups {
+                true => 1,
+                false => 1 + self.random.below(3) as u32,
+            };
             self.orders = (self.order_end..self.order_end + count).collect();
             for i in (1..self.orders.len()).rev() {
                 self.orders
@@ -548,6 +590,7 @@ impl<'a> Generator<'a> {
             frame_num,
             order: order % (1 << LOG2_MAX_ORDER),
             delta_bottom: (has_delta && parity.is_none()).then(|| self.random.below(3) as i32 - 1),
+            has_copies,
             marking: Bits::default(),
         };
 
@@ -564,6 +607,7 @@ impl<'a> Generator<'a> {
         if idr {
             // For fields see `interlaced_marking`.
             let long_term = match parity {
+                None if self.has_groups => 0,
                 None => self.random.below(2) as u32,
                 Some(_) => 0,
             };
@@ -588,17 +632,29 @@ impl<'a> Generator<'a> {
         self.after_restart = restarted;
         self.restarted_since_idr = !idr && (self.restarted_since_idr || restarted);
 
-        // One to three slices.
+        // One to three slices, or one or two in each slice group.
         let height_in_mbs = self.sps.frame_height_in_mbs() >> u32::from(parity.is_some());
         let has_pairs = self.sps.mb_adaptive_frame_field_flag && parity.is_none();
         let step = 1 + usize::from(has_pairs);
         let total = (WIDTH_IN_MBS * height_in_mbs) as usize / step;
-        let mut starts = vec![0, total];
-        for _ in 0..self.random.below(3) {
-            starts.push(self.random.below(total as u64) as usize);
+        let mut slices = Vec::new();
+        for group in slice_groups(&self.sps, &pps, &header, total) {
+            let total = group.len();
+            let mut starts = vec![0, total];
+            for _ in 0..self.random.below(if self.has_groups { 2 } else { 3 }) {
+                starts.push(self.random.below(total as u64) as usize);
+            }
+            starts.sort();
+            starts.dedup();
+            let ranges = starts.windows(2);
+            slices.extend(ranges.map(|range| group[range[0]..range[1]].to_vec()));
         }
-        starts.sort();
-        starts.dedup();
+        if self.has_groups {
+            // They can come in any order.
+            for i in (1..slices.len()).rev() {
+                slices.swap(i, self.random.below(i as u64 + 1) as usize);
+            }
+        }
         // FFmpeg has no picture order count for frames that fill a gap. When a
         // P slice borders on a B slice, its deblocking overlooks list 1.
         let has_gap = numbers[0].iter().any(|(_, exists)| !exists);
@@ -616,7 +672,8 @@ impl<'a> Generator<'a> {
         // Above 8 bits, FFmpeg deblocks I_PCM macroblocks with the lowest
         // quantizer and not with 0. They only occur without deblocking then.
         let unfiltered = self.sps.bit_depth_luma > 8 && self.chance(3);
-        for range in starts.windows(2) {
+        let mut copies = Vec::new();
+        for units in slices {
             if !self.is_main {
                 lists = None;
                 inter = can_be_inter && !self.chance(6);
@@ -626,7 +683,8 @@ impl<'a> Generator<'a> {
                 true if has_b => SliceType::B,
                 true => SliceType::P,
             };
-            let mut bits = self.header_start(&kind, range[0] as u32, slice_type);
+            let mut bits = self.header_start(&kind, units[0] as u32, slice_type);
+            let start = bits.clone();
             if inter {
                 let lists = lists.get_or_insert_with(|| {
                     self.reference_lists(slice_type, &header, &numbers, &pps)
@@ -644,6 +702,8 @@ impl<'a> Generator<'a> {
             let within_slices = 2 * u32::from(parity.is_none());
             let filter = match unfiltered {
                 true => 1,
+                // OpenH264 filters each slice before it decodes the next one.
+                false if self.has_groups => 1 + self.random.below(2) as u32,
                 false if self.sps.bit_depth_luma > 8 => self.random.below(2) as u32 * within_slices,
                 false => [0, 1, within_slices][self.random.below(3) as usize],
             };
@@ -656,9 +716,27 @@ impl<'a> Generator<'a> {
             let references = dpb.reference_lists(&self.sps, &header, order_count);
             let context = SliceContext::new(&self.sps, &pps, &header, references, order_count);
             let fields = has_pairs.then(|| context.for_fields(order_count));
-            let range = range[0] * step..range[1] * step;
-            self.macroblocks(&header, &pps, &context, fields.as_ref(), range, &mut bits);
+            let numbers: Vec<_> = units.iter().map(|unit| unit * step).collect();
+            self.macroblocks(
+                &header,
+                &pps,
+                &context,
+                fields.as_ref(),
+                &numbers,
+                &mut bits,
+            );
             self.nal(kind.nal_header(), &bits);
+            if kind.has_copies && self.chance(2) {
+                // The code for 15 is 8 bits longer than the one for 0, so
+                // samples of I_PCM macroblocks stay aligned.
+                let mut copy = start.clone();
+                copy.0.pop();
+                copy.ue(15).0.push_str(&bits.0[start.0.len()..]);
+                copies.push(copy);
+            }
+        }
+        for copy in copies {
+            self.nal(kind.nal_header(), &copy);
         }
         if parity.is_some() && first_field.is_none() {
             self.first_field = Some(kind);
@@ -690,6 +768,9 @@ impl<'a> Generator<'a> {
             if let Some(delta) = kind.delta_bottom {
                 bits.se(delta);
             }
+        }
+        if kind.has_copies {
+            bits.ue(0);
         }
         bits
     }
@@ -810,7 +891,8 @@ impl<'a> Generator<'a> {
         let frame_num = i64::from(kind.frame_num);
         let is_old = |number: i64| frame_num - number > 8;
         let has_old = numbers[0].iter().any(|(number, _)| is_old(*number));
-        if !only_long_term && !has_old && self.chance(2) {
+        // OpenH264 loses pictures with most other operations.
+        if !only_long_term && !has_old && (self.has_groups || self.chance(2)) {
             kind.marking.u(1, 0);
             return false;
         }
@@ -1026,14 +1108,15 @@ impl<'a> Generator<'a> {
     }
 
     /// Appends random macroblocks to a slice header. `fields` is the context of
-    /// field macroblocks if there are pairs.
+    /// field macroblocks if there are pairs. `numbers` are those of the
+    /// macroblocks, or of the first one of each pair, in decoding order.
     fn macroblocks(
         &mut self,
         header: &SliceHeader,
         pps: &Pps,
         context: &SliceContext,
         fields: Option<&[SliceContext; 2]>,
-        range: Range<usize>,
+        numbers: &[usize],
         slice: &mut Bits,
     ) {
         let order_count = Dpb::default().start_picture(&self.sps, header);
@@ -1052,21 +1135,21 @@ impl<'a> Generator<'a> {
             let mut decoder = SliceDecoder::new(&mut picture, number, context, entropy, qp);
             decoder.field_contexts = fields;
             if fields.is_some() {
-                self.cabac_pairs(&mut decoder, context, range);
+                self.cabac_pairs(&mut decoder, context, numbers);
             } else {
-                self.cabac_macroblocks(&mut decoder, range);
+                self.cabac_macroblocks(&mut decoder, numbers);
             }
             Encoder::encode(slice, contexts, &script(&mut decoder).bins);
         } else if fields.is_some() {
-            self.cavlc_pairs(&mut picture, number, context, fields, range, qp, slice);
+            self.cavlc_pairs(&mut picture, number, context, fields, numbers, qp, slice);
         } else {
-            self.cavlc_macroblocks(&mut picture, number, context, range, qp, slice);
+            self.cavlc_macroblocks(&mut picture, number, context, numbers, qp, slice);
         }
     }
 
-    fn cabac_macroblocks(&mut self, decoder: &mut SliceDecoder, range: Range<usize>) {
+    fn cabac_macroblocks(&mut self, decoder: &mut SliceDecoder, numbers: &[usize]) {
         let context = decoder.context;
-        for address in range.clone() {
+        for (i, &address) in numbers.iter().enumerate() {
             let before = (decoder.qp, decoder.previous_qp_changed);
             let start = script(decoder).bins.len();
             loop {
@@ -1078,7 +1161,7 @@ impl<'a> Generator<'a> {
                 (decoder.qp, decoder.previous_qp_changed) = before;
                 script(decoder).bins.truncate(start);
             }
-            let is_last = address + 1 == range.end;
+            let is_last = i + 1 == numbers.len();
             script(decoder).bins.push(Bin::Terminate(is_last));
         }
     }
@@ -1088,22 +1171,22 @@ impl<'a> Generator<'a> {
         &mut self,
         decoder: &mut SliceDecoder,
         context: &SliceContext,
-        range: Range<usize>,
+        numbers: &[usize],
     ) {
-        for first in range.clone().step_by(2) {
+        for (i, &first) in numbers.iter().enumerate() {
             let addresses = [0, 1].map(|i| decoder.picture.address(first + i));
             let before = (decoder.qp, decoder.previous_qp_changed);
             let start = script(decoder).bins.len();
             loop {
                 script(decoder).ones_in_16 = 5 + self.random.below(8);
-                let result = decoder.next_pair(&mut first.clone());
+                let result = decoder.next_pair(first);
                 if is_usable(decoder.picture, context, &addresses, result.is_ok()) {
                     break;
                 }
                 (decoder.qp, decoder.previous_qp_changed) = before;
                 script(decoder).bins.truncate(start);
             }
-            let is_last = first + 2 == range.end;
+            let is_last = i + 1 == numbers.len();
             script(decoder).bins.push(Bin::Terminate(is_last));
         }
     }
@@ -1115,12 +1198,12 @@ impl<'a> Generator<'a> {
         number: u32,
         context: &SliceContext,
         fields: Option<&[SliceContext; 2]>,
-        range: Range<usize>,
+        numbers: &[usize],
         mut qp: i8,
         slice: &mut Bits,
     ) {
         let mut skip_run = None;
-        for first in range.step_by(2) {
+        for &first in numbers {
             let addresses = [0, 1].map(|i| picture.address(first + i));
             let start = slice.0.len();
             loop {
@@ -1132,7 +1215,7 @@ impl<'a> Generator<'a> {
                 let mut decoder = SliceDecoder::new(picture, number, context, entropy, qp);
                 decoder.field_contexts = fields;
                 decoder.skip_run = skip_run;
-                let result = decoder.next_pair(&mut first.clone());
+                let result = decoder.next_pair(first);
                 let Entropy::Cavlc(reader) = &decoder.entropy else {
                     unreachable!()
                 };
@@ -1163,29 +1246,32 @@ impl<'a> Generator<'a> {
         picture: &mut Picture,
         number: u32,
         context: &SliceContext,
-        range: Range<usize>,
+        numbers: &[usize],
         mut qp: i8,
         slice: &mut Bits,
     ) {
-        let mut address = range.start;
-        while address < range.end {
+        let mut numbers = numbers.iter().copied().peekable();
+        while numbers.peek().is_some() {
             if context.slice_type != SliceType::I {
                 let mut run = 0;
-                while address < range.end && self.chance(3) {
+                while let Some(&address) = numbers.peek() {
+                    if !self.chance(3) {
+                        break;
+                    }
                     let entropy = Entropy::Cavlc(BitReader::new(&[]));
                     let result = SliceDecoder::new(picture, number, context, entropy, qp)
                         .decode_at(address, SliceDecoder::skipped_macroblock);
                     if !is_usable(picture, context, &[address], result.is_ok()) {
                         break;
                     }
-                    address += 1;
+                    numbers.next();
                     run += 1;
                 }
                 slice.ue(run);
-                if address == range.end {
-                    break;
-                }
             }
+            let Some(address) = numbers.next() else {
+                break;
+            };
             let start = slice.0.len();
             loop {
                 self.random_bits(slice, 12_000);
@@ -1206,9 +1292,27 @@ impl<'a> Generator<'a> {
                     break;
                 }
             }
-            address += 1;
         }
     }
+}
+
+/// The macroblocks of each slice group, or the pairs if there are any.
+fn slice_groups(sps: &Sps, pps: &Pps, header: &SliceHeader, total: usize) -> Vec<Vec<usize>> {
+    let Some(groups) = &pps.slice_groups else {
+        return vec![(0..total).collect()];
+    };
+    let map = GroupMap::new(sps, groups, header).unwrap();
+    let mut is_taken = vec![false; total];
+    let mut groups = Vec::new();
+    while let Some(first) = is_taken.iter().position(|is_taken| !is_taken) {
+        let next = |number: &usize| Some(map.next(*number)).filter(|next| *next < total);
+        let group: Vec<_> = std::iter::successors(Some(first), next).collect();
+        for &number in &group {
+            is_taken[number] = true;
+        }
+        groups.push(group);
+    }
+    groups
 }
 
 fn script<'a>(decoder: &'a mut SliceDecoder) -> &'a mut Script {
@@ -1260,7 +1364,7 @@ fn is_usable(
     };
     let is_far = |mb: &Macroblock| {
         let mut vectors = mb.vectors.iter().flatten();
-        vectors.any(|v| v.x.abs() >= 8000 || v.y.abs() >= 2000)
+        vectors.any(|v| v.x.abs() >= 8000 || v.y.abs() >= 1023)
     };
     let in_range = !any(&is_far);
     let is_pcm = any(&|mb| mb.kind == Kind::Pcm);
@@ -1293,7 +1397,9 @@ fn is_usable(
         usable.left_middle != usable.left[1]
     };
     let is_corner_wrong = addresses.iter().any(is_corner_wrong);
+    let is_long = LONGEST_PREFIX.take() > 15 && picture.sps.profile_idc < 100;
     let is_usable = LARGEST_MAGNITUDE.take() < limit
+        && !is_long
         && is_ok
         && in_range
         && !damaged
@@ -1319,8 +1425,8 @@ impl PictureKind {
     }
 }
 
-fn random_stream(random: &mut Random, pictures: u32) -> Vec<u8> {
-    let mut generator = Generator::new(random);
+fn random_stream(random: &mut Random, pictures: u32, has_groups: bool) -> Vec<u8> {
+    let mut generator = Generator::new(random, has_groups);
     for number in 0..pictures {
         generator.frame(number);
     }
@@ -1331,25 +1437,100 @@ fn random_stream(random: &mut Random, pictures: u32) -> Vec<u8> {
 #[test]
 #[ignore = "needs ffmpeg"]
 fn matches_ffmpeg() {
+    in_directory("random", |dir| {
+        std::thread::scope(|scope| {
+            for seed in 1..=40 {
+                let path = dir.join(format!("random{seed}.h264"));
+                scope.spawn(move || compare(seed, &path));
+            }
+        });
+    });
+}
+
+/// Runs a test with the directory `R264_KEEP`, or else with one that is deleted
+/// at the end.
+fn in_directory(name: &str, test: impl FnOnce(&Path)) {
     let keep = std::env::var_os("R264_KEEP");
     let dir = match &keep {
         Some(dir) => dir.into(),
-        None => std::env::temp_dir().join(format!("r264-random-{}", std::process::id())),
+        None => std::env::temp_dir().join(format!("r264-{name}-{}", std::process::id())),
     };
     std::fs::create_dir_all(&dir).unwrap();
-    std::thread::scope(|scope| {
-        for seed in 1..=40 {
-            let path = dir.join(format!("random{seed}.h264"));
-            scope.spawn(move || compare(seed, &path));
-        }
-    });
+    test(&dir);
     if keep.is_none() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
+/// Slice groups, which FFmpeg does not have. Set `R264_OPENH264` to the
+/// program `h264dec` of OpenH264, and `R264_KEEP` to keep the streams.
+#[test]
+#[ignore = "needs OpenH264"]
+fn slice_groups_match_openh264() {
+    let program = std::env::var_os("R264_OPENH264").expect("R264_OPENH264 should be set");
+    in_directory("groups", |dir| {
+        std::thread::scope(|scope| {
+            for seed in 1..=40 {
+                let program = &program;
+                scope.spawn(move || compare_groups(seed, dir, program));
+            }
+        });
+    });
+}
+
+fn compare_groups(seed: u64, dir: &Path, program: &OsStr) {
+    let stream = random_stream(&mut Random(seed), PICTURES, true);
+    let path = dir.join(format!("groups{seed}.264"));
+    std::fs::write(&path, &stream).unwrap();
+    // OpenH264 has no use for redundant slices, and loses pictures after them.
+    let input = dir.join(format!("groups{seed}-primary.264"));
+    std::fs::write(&input, without_copies(&stream)).unwrap();
+    let output = input.with_extension("yuv");
+    let mut command = Command::new(program);
+    let result = command.arg(&input).arg(&output).output();
+    assert!(result.unwrap().status.success(), "seed {seed}");
+
+    let mut decoder = Decoder::new();
+    for unit in nal::annex_b_units(&stream) {
+        decoder.decode_nal(unit).unwrap();
+    }
+    decoder.flush();
+    let expected = std::fs::read(&output).unwrap();
+    let mut expected = expected.chunks((WIDTH_IN_MBS * HEIGHT_IN_MBS * 384) as usize);
+    for number in 0..PICTURES {
+        let frame = decoder.next_frame().unwrap();
+        assert!(!frame.is_damaged());
+        let is_same = expected.next() == Some(&frame.to_i420());
+        assert!(is_same, "seed {seed}: picture {number} differs");
+    }
+    assert!(decoder.next_frame().is_none() && expected.next().is_none());
+}
+
+/// Leaves out the redundant slices of a stream.
+fn without_copies(stream: &[u8]) -> Vec<u8> {
+    let (mut sps, mut pps) = (None, None);
+    let mut result = Vec::new();
+    for unit in nal::annex_b_units(stream) {
+        let nal = NalUnit::parse(unit).unwrap();
+        match nal.kind {
+            NalType::Sps => sps = Some(Sps::parse(&nal.rbsp).unwrap()),
+            NalType::Pps => pps = Some(Pps::parse(&nal.rbsp, |_| 1).unwrap()),
+            _ => {
+                let (sps, pps) = (sps.as_ref().unwrap(), pps.as_ref().unwrap());
+                let (header, _) = SliceHeader::parse(&nal, sps, pps).unwrap();
+                if header.redundant_pic_cnt > 0 {
+                    continue;
+                }
+            }
+        }
+        result.extend([0, 0, 0, 1]);
+        result.extend(unit);
+    }
+    result
+}
+
 fn compare(seed: u64, path: &Path) {
-    let stream = random_stream(&mut Random(seed), PICTURES);
+    let stream = random_stream(&mut Random(seed), PICTURES, false);
     std::fs::write(path, &stream).unwrap();
     let output = Command::new("ffmpeg")
         // Its assembly code rounds large scaling factors differently.

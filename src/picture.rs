@@ -105,6 +105,8 @@ pub(crate) struct SliceInfo {
     pub disable_deblocking_filter_idc: u8,
     pub filter_offsets: [i8; 2],
     pub chroma_qp_index_offset: [i8; 2],
+    /// Whether an error cut it short.
+    pub is_damaged: bool,
 }
 
 /// A frame, or a field that is coded on its own.
@@ -183,8 +185,29 @@ impl Picture {
             disable_deblocking_filter_idc: header.disable_deblocking_filter_idc,
             filter_offsets: header.filter_offsets,
             chroma_qp_index_offset: pps.chroma_qp_index_offset,
+            is_damaged: false,
         });
         self.slices.len() as u32 - 1
+    }
+
+    /// Takes note that an error cut the latest slice short.
+    pub fn mark_damaged_slice(&mut self) {
+        if let Some(slice) = self.slices.last_mut() {
+            slice.is_damaged = true;
+        }
+    }
+
+    /// Whether a redundant slice is of use, because the slice it is a copy of
+    /// is lost or damaged.
+    pub fn needs_copy(&self, header: &SliceHeader) -> bool {
+        let start = self.start_of(header);
+        if start >= self.macroblocks.len() {
+            return false;
+        }
+        match self.macroblocks[self.address(start)].slice {
+            Some(slice) => self.slices[slice as usize].is_damaged,
+            None => true,
+        }
     }
 
     /// How many macroblocks come before a slice in decoding order.
