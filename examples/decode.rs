@@ -1,32 +1,26 @@
-//! Decodes an MP4 or MKV file or a raw H.264 stream (Annex B) into a raw I420 file.
+//! Decodes a raw H.264 stream (Annex B) into a raw I420 file.
 //!
 //! Above 8 bits, each sample takes two bytes, low byte first. FFmpeg calls that
 //! `yuv420p10le`.
 //!
 //! ```sh
-//! cargo run --release --example decode -- clip.mp4 clip.yuv
+//! cargo run --release --example decode -- clip.h264 clip.yuv
 //! ```
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
-use r264_tracer::container::{self, VideoFile};
 use r264_tracer::{Decoder, nal};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [input, output] = args.as_slice() else {
-        eprintln!("usage: decode <input> <output.yuv>");
+        eprintln!("usage: decode <input.h264> <output.yuv>");
         return ExitCode::FAILURE;
     };
-    let run = || -> container::Result<(usize, usize)> {
-        let file = match VideoFile::open(File::open(input)?) {
-            Ok(file) => Some(file),
-            // It may be a raw stream.
-            Err(container::Error::UnknownFormat) => None,
-            Err(error) => return Err(error),
-        };
+    let run = || -> std::io::Result<(usize, usize)> {
+        let stream = std::fs::read(input)?;
         let mut out = BufWriter::new(File::create(output)?);
         let mut decoder = Decoder::new();
         let (mut frames, mut errors) = (0, 0);
@@ -44,22 +38,12 @@ fn main() -> ExitCode {
             }
             out.flush()
         };
-        let mut check = |result: r264_tracer::Result<()>| {
-            if let Err(error) = result {
+        for unit in nal::annex_b_units(&stream) {
+            if let Err(error) = decoder.decode_nal(unit) {
                 eprintln!("{error}");
                 errors += 1;
             }
-        };
-        if let Some(mut file) = file {
-            while let Some(packet) = file.next_packet()? {
-                check(decoder.decode_packet(&packet));
-                drain(&mut decoder)?;
-            }
-        } else {
-            for unit in nal::annex_b_units(&std::fs::read(input)?) {
-                check(decoder.decode_nal(unit));
-                drain(&mut decoder)?;
-            }
+            drain(&mut decoder)?;
         }
         decoder.flush();
         drain(&mut decoder)?;

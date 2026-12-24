@@ -1,12 +1,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::container::Packet;
 use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::job::{Job, Pool, Slice};
-use crate::nal::{NalType, NalUnit};
+use crate::nal::{self, AvcConfig, NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::sample::MAX_BIT_DEPTH;
@@ -26,6 +25,8 @@ pub struct Decoder {
     pub(crate) dpb: Dpb,
     /// For the next picture.
     timestamp: Option<i64>,
+    /// Bytes of the length before each NAL unit of a sample.
+    length_size: usize,
     pool: Option<Pool>,
     /// The latest pictures that went to the pool.
     in_progress: VecDeque<Arc<SharedPicture>>,
@@ -47,6 +48,7 @@ impl Decoder {
             slices: Vec::new(),
             dpb: Dpb::default(),
             timestamp: None,
+            length_size: 4,
             pool: None,
             in_progress: VecDeque::new(),
         }
@@ -108,18 +110,32 @@ impl Decoder {
         }
     }
 
-    /// Decodes a picture from a file. Its frame gets the time of the packet as
-    /// [`Frame::timestamp`].
-    ///
-    /// An error concerns a part of the packet only, and decoding can go on
-    /// with the next one. If there are several, this returns the first.
-    pub fn decode_packet(&mut self, packet: &Packet) -> Result<()> {
-        self.set_timestamp(Some(packet.time()));
+    /// Prepares for video from an MP4 or MKV file. `config` is the
+    /// `AVCDecoderConfigurationRecord` of its track: the contents of the `avcC`
+    /// box or of `CodecPrivate`.
+    pub fn configure(&mut self, config: &[u8]) -> Result<()> {
+        let config = AvcConfig::parse(config)?;
+        self.length_size = config.length_size;
         let mut result = Ok(());
-        for unit in packet.units() {
+        for unit in config.parameter_sets {
             result = result.and(self.decode_nal(unit));
         }
-        // A packet is a whole picture, so there is no need to wait.
+        result
+    }
+
+    /// Decodes a whole picture as an MP4 or MKV file stores it, after
+    /// [`Decoder::configure`]. Its frame gets the timestamp, in any unit.
+    ///
+    /// An error concerns a part of the picture only, and decoding can go on
+    /// with the next one. If there are several, this returns the first.
+    pub fn decode_sample(&mut self, data: &[u8], timestamp: Option<i64>) -> Result<()> {
+        self.finish_picture();
+        self.set_timestamp(timestamp);
+        let mut result = Ok(());
+        for unit in nal::length_prefixed_units(data, self.length_size) {
+            result = result.and(self.decode_nal(unit));
+        }
+        // Nothing more of this picture will come.
         self.finish_picture();
         result
     }

@@ -128,6 +128,60 @@ impl<'a> Iterator for AnnexBUnits<'a> {
     }
 }
 
+/// Iterates over NAL units that each come after their length, which has
+/// `length_size` bytes.
+pub(crate) fn length_prefixed_units(
+    data: &[u8],
+    length_size: usize,
+) -> impl Iterator<Item = &[u8]> {
+    let mut rest = data;
+    let units = std::iter::from_fn(move || {
+        let (length, after) = rest.split_at_checked(length_size)?;
+        let length = length.iter().fold(0, |n, &byte| n << 8 | usize::from(byte));
+        // Damaged data may end early.
+        let (unit, after) = after.split_at(length.min(after.len()));
+        rest = after;
+        Some(unit)
+    });
+    units.filter(|unit| !unit.is_empty())
+}
+
+/// `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15).
+pub(crate) struct AvcConfig<'a> {
+    /// Size in bytes of the length before each NAL unit.
+    pub length_size: usize,
+    /// NAL units with sequence and picture parameter sets.
+    pub parameter_sets: Vec<&'a [u8]>,
+}
+
+impl<'a> AvcConfig<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<AvcConfig<'a>> {
+        let mut rest = data;
+        let mut take = |count: usize| {
+            let (taken, after) = rest.split_at_checked(count).ok_or(Error::UnexpectedEnd)?;
+            rest = after;
+            Ok(taken)
+        };
+        // The version, profile and level come first.
+        let header = take(5)?;
+        if header[0] != 1 {
+            return Err(Error::Invalid("configurationVersion"));
+        }
+        let mut parameter_sets = Vec::new();
+        for mask in [0x1f, 0xff] {
+            for _ in 0..take(1)?[0] & mask {
+                let length = take(2)?;
+                let length = u16::from_be_bytes([length[0], length[1]]);
+                parameter_sets.push(take(length.into())?);
+            }
+        }
+        Ok(AvcConfig {
+            length_size: usize::from(header[4] & 3) + 1,
+            parameter_sets,
+        })
+    }
+}
+
 /// Finds the first `00 00 01`.
 fn find_start_code(data: &[u8]) -> Option<usize> {
     let mut i = 2;
@@ -155,6 +209,25 @@ mod tests {
         assert_eq!(annex_b_units(&[1, 2, 3]).count(), 0);
         assert_eq!(annex_b_units(&[0, 0, 1]).count(), 0);
         assert_eq!(annex_b_units(&[]).count(), 0);
+    }
+
+    #[test]
+    fn units_with_lengths() {
+        let units = |data, size| length_prefixed_units(data, size).collect::<Vec<_>>();
+        assert_eq!(units(&[0, 2, 7, 8, 0, 0, 0, 1, 9], 2), [&[7, 8][..], &[9]]);
+        // Too long, and a length that is cut off.
+        assert_eq!(units(&[3, 7, 8], 1), [&[7, 8]]);
+        assert_eq!(units(&[1, 7, 0], 1), [&[7]]);
+        assert!(units(&[0, 0], 4).is_empty());
+    }
+
+    #[test]
+    fn configuration() {
+        let config = AvcConfig::parse(&[1, 0, 0, 0, 0xfd, 0xe1, 0, 2, 7, 8, 1, 0, 1, 9]).unwrap();
+        assert_eq!(config.length_size, 2);
+        assert_eq!(config.parameter_sets, [&[7, 8][..], &[9]]);
+        assert!(AvcConfig::parse(&[1, 0, 0, 0, 0xff, 0xe1, 0, 2, 7]).is_err());
+        assert!(AvcConfig::parse(&[0; 20]).is_err());
     }
 
     #[test]

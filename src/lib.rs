@@ -14,7 +14,6 @@
 //! ```no_run
 //! use r264_tracer::{Decoder, nal};
 //!
-//! // For MP4 and MKV files, see the `container` module.
 //! let stream = std::fs::read("clip.h264").unwrap();
 //! let mut decoder = Decoder::new();
 //! for unit in nal::annex_b_units(&stream) {
@@ -37,7 +36,6 @@ mod cabac;
 mod cabac_tables;
 mod cavlc;
 mod conceal;
-pub mod container;
 mod deblock;
 mod decoder;
 mod dpb;

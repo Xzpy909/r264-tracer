@@ -57,10 +57,9 @@ impl Frame {
         self.picture.height - (self.crop.top + self.crop.bottom) as usize
     }
 
-    /// When to show the frame, in nanoseconds from the start of the video if
-    /// it comes from [`Decoder::decode_packet`](crate::Decoder::decode_packet),
-    /// or whatever was set with
-    /// [`Decoder::set_timestamp`](crate::Decoder::set_timestamp).
+    /// What was given to [`Decoder::decode_sample`](crate::Decoder::decode_sample)
+    /// or [`Decoder::set_timestamp`](crate::Decoder::set_timestamp) for this
+    /// frame.
     pub fn timestamp(&self) -> Option<i64> {
         self.timestamp
     }

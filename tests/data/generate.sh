@@ -22,21 +22,6 @@ encode high 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:re
 encode high-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=1:b-adapt=0:cabac=0:8x8dct=1:partitions=all:direct=temporal high
 encode high10 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:partitions=all:direct=temporal:weightp=2 high10 yuv420p10le
 
-# The same video as a stream and in files, for tests/files.rs.
-encode clip 18 "testsrc2=size=64x48:rate=5" 32 keyint=6:min-keyint=6:scenecut=0:bframes=2:b-adapt=0:ref=2 high
-into() { # name, options
-    name=$1
-    shift
-    ffmpeg -v error -y -f lavfi -i "testsrc2=size=64x48:rate=5" -frames:v 18 -pix_fmt yuv420p \
-        -c:v libx264 -profile:v high -qp 32 \
-        -x264-params keyint=6:min-keyint=6:scenecut=0:bframes=2:b-adapt=0:ref=2 \
-        -fflags +bitexact -flags:v +bitexact "$@" "$name"
-}
-into clip.mp4
-into clip-fragments.mp4 -movflags frag_keyframe+delay_moov+default_base_moof
-into clip.mkv
-into clip-live.mkv -live 1
-
 for stream in *.h264; do
     # Without chroma in the stream, FFmpeg leaves some values in its planes.
     filter=null

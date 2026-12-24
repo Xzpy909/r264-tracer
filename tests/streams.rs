@@ -148,6 +148,55 @@ fn a_decoder_with_threads_can_go_away_early() {
     }
 }
 
+/// Decodes a stream the way it would be stored in an MP4 or MKV file, with
+/// timestamps in display order, and starts again in the middle of it.
+#[test]
+fn samples_from_files() {
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "inter").unwrap();
+    let expected = common::decode(stream);
+    let mut config = vec![1, 0, 0, 0, 0xff];
+    let mut samples: Vec<Vec<u8>> = Vec::new();
+    for kind in [7, 8] {
+        let is_wanted = |unit: &&[u8]| unit[0] & 0x1f == kind;
+        let unit = nal::annex_b_units(stream).find(is_wanted).unwrap();
+        config.push(1);
+        config.extend((unit.len() as u16).to_be_bytes());
+        config.extend(unit);
+    }
+    for unit in nal::annex_b_units(stream).filter(|unit| is_slice(unit)) {
+        if starts_picture(unit) {
+            samples.push(Vec::new());
+        }
+        let sample = samples.last_mut().unwrap();
+        sample.extend((unit.len() as u32).to_be_bytes());
+        sample.extend(unit);
+    }
+    let is_key = |sample: &[u8]| sample[4] & 0x1f == 5;
+    assert!(is_key(&samples[6]));
+
+    for threads in [0, 3] {
+        let mut decoder = Decoder::with_threads(threads);
+        decoder.configure(&config).unwrap();
+        // The decoding order is the display order here.
+        for (time, sample) in samples.iter().enumerate().take(4) {
+            decoder.decode_sample(sample, Some(time as i64)).unwrap();
+        }
+        for first in [6, 0] {
+            decoder.reset();
+            for (time, sample) in samples.iter().enumerate().skip(first) {
+                decoder.decode_sample(sample, Some(time as i64)).unwrap();
+            }
+            decoder.flush();
+            let frames: Vec<_> = std::iter::from_fn(|| decoder.next_frame()).collect();
+            let times = frames.iter().map(|frame| frame.timestamp().unwrap());
+            assert!(times.eq(first as i64..expected.len() as i64));
+            for (frame, expected) in frames.iter().zip(&expected[first..]) {
+                assert!(common::raw(frame) == common::raw(expected));
+            }
+        }
+    }
+}
+
 #[test]
 fn slices_can_come_in_any_order() {
     for (name, stream, _) in STREAMS {
