@@ -8,6 +8,7 @@ use crate::nal::{NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::slice::{SliceHeader, SliceType};
+use crate::slice_context::SliceContext;
 use crate::sps::Sps;
 
 /// Decodes a sequence of NAL units into frames.
@@ -96,9 +97,9 @@ impl Decoder {
             let order_count = picture.order_count;
             // A picture of which nothing was decoded would be all grey.
             let show = picture.macroblocks.iter().any(|mb| mb.slice.is_some());
-            let frame = picture.finish();
+            let finished = picture.finish();
             self.dpb
-                .finish_picture(&sps, &header, order_count, frame, show);
+                .finish_picture(&sps, &header, order_count, finished, show);
         }
     }
 
@@ -122,23 +123,17 @@ impl Decoder {
                 self.finish_picture();
             }
         }
-        match header.slice_type {
-            SliceType::I => {}
-            SliceType::P if pps.weighted_pred_flag => {
-                return Err(Error::Unsupported("weighted prediction"));
-            }
-            SliceType::P => {}
-            _ => return Err(Error::Unsupported("B, SP and SI slices")),
+        if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
+            return Err(Error::Unsupported("SP and SI slices"));
         }
         let picture = self.picture.get_or_insert_with(|| {
             let order_count = self.dpb.start_picture(&sps, &header);
             Picture::new(sps.clone(), header.clone(), order_count)
         });
-        let references = match header.slice_type {
-            SliceType::I => Vec::new(),
-            _ => self.dpb.list_0(&sps, &header),
-        };
-        macroblock::decode_slice(picture, &header, &pps, &references, reader)
+        let poc = picture.order_count.frame();
+        let references = self.dpb.reference_lists(&sps, &header, poc);
+        let context = SliceContext::new(&sps, &pps, &header, references, poc);
+        macroblock::decode_slice(picture, &header, &pps, &context, reader)
     }
 }
 
@@ -159,7 +154,6 @@ fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
             sps.scaling_matrix.is_some() || pps.scaling_matrix.is_some(),
             "scaling matrices",
         ),
-        (pps.entropy_coding_mode_flag, "CABAC"),
         (pps.transform_8x8_mode_flag, "8x8 transform"),
         (pps.slice_groups.is_some(), "slice groups"),
     ];

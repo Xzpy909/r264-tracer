@@ -10,13 +10,16 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use crate::dpb::{Dpb, Reference};
-use crate::macroblock::SliceDecoder;
+use crate::cabac::{Cabac, Contexts, next_context, range_lps};
+use crate::dpb::Dpb;
+use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalUnit};
 use crate::picture::{Macroblock, Picture};
 use crate::pps::Pps;
 use crate::slice::{SliceHeader, SliceType};
+use crate::slice_context::SliceContext;
 use crate::sps::{PicOrderCntType, Sps};
+use crate::syntax::Entropy;
 use crate::transform::LARGE_RESIDUAL;
 use crate::{BitReader, Decoder};
 
@@ -25,7 +28,7 @@ const HEIGHT_IN_MBS: u32 = 5;
 const PICTURES: u32 = 150;
 
 /// A small xorshift generator.
-struct Random(u64);
+pub(crate) struct Random(u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -37,6 +40,155 @@ impl Random {
 
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
+    }
+}
+
+/// A symbol for the arithmetic coder.
+#[derive(Clone, Copy)]
+enum Bin {
+    Decision(usize, bool),
+    Bypass(bool),
+    Terminate(bool),
+    /// A sample of an I_PCM macroblock.
+    Sample(u8),
+}
+
+/// Makes up the symbols that a CABAC decoder asks for, and records them.
+pub(crate) struct Script {
+    random: Random,
+    ones_in_16: u64,
+    bins: Vec<Bin>,
+}
+
+impl Script {
+    fn bin(&mut self) -> bool {
+        self.random.below(16) < self.ones_in_16
+    }
+
+    pub fn decision(&mut self, context: usize) -> bool {
+        let bin = self.bin();
+        self.bins.push(Bin::Decision(context, bin));
+        bin
+    }
+
+    pub fn bypass(&mut self) -> bool {
+        let bin = self.bin();
+        self.bins.push(Bin::Bypass(bin));
+        bin
+    }
+
+    /// Only for `mb_type`. The end of the slice is not made up.
+    pub fn terminate(&mut self) -> bool {
+        let bin = self.random.below(4) == 0;
+        self.bins.push(Bin::Terminate(bin));
+        bin
+    }
+
+    pub fn pcm_samples(&mut self) -> [u8; 384] {
+        std::array::from_fn(|_| {
+            let sample = self.random.below(256) as u8;
+            self.bins.push(Bin::Sample(sample));
+            sample
+        })
+    }
+}
+
+/// The arithmetic encoder of clause 9.3.4, which writes at the end of a slice.
+struct Encoder<'a> {
+    bits: &'a mut Bits,
+    contexts: Contexts,
+    low: u32,
+    range: u32,
+    outstanding: usize,
+    is_first: bool,
+}
+
+impl Encoder<'_> {
+    fn encode(bits: &mut Bits, contexts: Contexts, bins: &[Bin]) {
+        let mut encoder = Encoder {
+            bits,
+            contexts,
+            low: 0,
+            range: 510,
+            outstanding: 0,
+            is_first: true,
+        };
+        encoder.bits.align('1');
+        for &bin in bins {
+            encoder.bin(bin);
+        }
+        // The last bit is the stop bit, which gets added later.
+        assert_eq!(encoder.bits.0.pop(), Some('1'));
+    }
+
+    fn bin(&mut self, bin: Bin) {
+        match bin {
+            Bin::Decision(context, bin) => {
+                let state = self.contexts[context];
+                let lps = range_lps(state, self.range);
+                self.range -= lps;
+                let is_mps = bin == (state & 1 == 1);
+                if !is_mps {
+                    self.low += self.range;
+                    self.range = lps;
+                }
+                self.contexts[context] = next_context(state, is_mps);
+                self.renormalize();
+            }
+            Bin::Bypass(bin) => {
+                self.low = self.low * 2 + if bin { self.range } else { 0 };
+                self.carry();
+            }
+            Bin::Terminate(bin) => {
+                self.range -= 2;
+                if !bin {
+                    return self.renormalize();
+                }
+                self.low += self.range;
+                self.range = 2;
+                self.renormalize();
+                self.put(self.low >> 9 & 1);
+                self.bits.u(2, self.low >> 7 & 3 | 1);
+                // In case samples follow.
+                (self.low, self.range, self.is_first) = (0, 510, true);
+            }
+            Bin::Sample(sample) => {
+                self.bits.align('0');
+                self.bits.u(8, sample.into());
+            }
+        }
+    }
+
+    fn renormalize(&mut self) {
+        while self.range < 256 {
+            self.range *= 2;
+            self.low *= 2;
+            self.carry();
+        }
+    }
+
+    /// Outputs the top bit of `low`, which has just been doubled, or puts it
+    /// off until it is known whether a carry will reach it.
+    fn carry(&mut self) {
+        let one = 1024;
+        if self.low >= one {
+            self.put(1);
+            self.low -= one;
+        } else if self.low < one / 2 {
+            self.put(0);
+        } else {
+            self.outstanding += 1;
+            self.low -= one / 2;
+        }
+    }
+
+    fn put(&mut self, bit: u32) {
+        if !std::mem::take(&mut self.is_first) {
+            self.bits.u(1, bit);
+        }
+        for _ in 0..std::mem::take(&mut self.outstanding) {
+            self.bits.u(1, 1 - bit);
+        }
     }
 }
 
@@ -58,6 +210,12 @@ impl Bits {
 
     fn se(&mut self, value: i32) -> &mut Self {
         self.ue(if value > 0 { 2 * value - 1 } else { -2 * value } as u32)
+    }
+
+    fn align(&mut self, with: char) {
+        while self.0.len() % 8 != 0 {
+            self.0.push(with);
+        }
     }
 
     /// Packs the bits, after a stop bit if there is to be one.
@@ -97,6 +255,8 @@ struct Generator<'a> {
     decoder: Decoder,
     stream: Vec<u8>,
     sps: Arc<Sps>,
+    /// Whether to use what the Main profile adds to Baseline.
+    is_main: bool,
     /// `frame_num` of the previous reference picture.
     ref_frame_num: u32,
     /// `MaxLongTermFrameIdx + 1`.
@@ -110,6 +270,7 @@ struct Generator<'a> {
     after_non_reference: bool,
     /// Whether the previous picture had operation 5.
     after_restart: bool,
+    restarted_since_idr: bool,
 }
 
 /// How a picture is to be coded.
@@ -126,9 +287,13 @@ const LOG2_MAX_ORDER: usize = 6;
 
 impl<'a> Generator<'a> {
     fn new(random: &'a mut Random) -> Self {
-        // Baseline profile, level 3.
+        let is_main = random.below(3) > 0;
+        // Level 3.
         let mut bits = Bits::default();
-        bits.u(8, 66).u(8, 0).u(8, 30).ue(0);
+        bits.u(8, if is_main { 77 } else { 66 })
+            .u(8, 0)
+            .u(8, 30)
+            .ue(0);
         bits.ue(LOG2_MAX_FRAME_NUM as u32 - 4);
         let order_type = random.below(3) as u32;
         bits.ue(order_type);
@@ -148,7 +313,8 @@ impl<'a> Generator<'a> {
         bits.ue(1 + random.below(5) as u32); // max_num_ref_frames
         bits.u(1, random.below(2) as u32); // gaps allowed
         bits.ue(WIDTH_IN_MBS - 1).ue(HEIGHT_IN_MBS - 1).u(1, 1);
-        bits.u(1, 1).u(1, 0);
+        // direct_8x8_inference_flag
+        bits.u(1, random.below(2) as u32).u(1, 0);
         // VUI with nothing but the bitstream restriction.
         bits.u(1, 1).u(8, 0).u(1, 1).u(1, 1);
         bits.ue(0).ue(0).ue(16).ue(16);
@@ -159,6 +325,7 @@ impl<'a> Generator<'a> {
             decoder: Decoder::new(),
             stream: Vec::new(),
             sps: Arc::new(Sps::parse(&bits.pack(true)).unwrap()),
+            is_main,
             ref_frame_num: 0,
             long_term_limit: 0,
             orders: Vec::new(),
@@ -166,6 +333,7 @@ impl<'a> Generator<'a> {
             order_end: 0,
             after_non_reference: false,
             after_restart: false,
+            restarted_since_idr: false,
         };
         assert!(generator.sps.vui.is_some());
         generator.nal(0x67, &bits);
@@ -186,7 +354,16 @@ impl<'a> Generator<'a> {
 
     fn picture(&mut self, number: u32) {
         let mut bits = Bits::default();
-        bits.ue(0).ue(0).u(1, 0).u(1, 0).ue(0).ue(0).ue(0).u(3, 0);
+        let mut below = |n: u64| {
+            if self.is_main {
+                self.random.below(n) as u32
+            } else {
+                0
+            }
+        };
+        let (cabac, weighted, weighted_b) = (below(4).min(1), below(2), below(3));
+        bits.ue(0).ue(0).u(1, cabac).u(1, 0).ue(0).ue(0).ue(0);
+        bits.u(1, weighted).u(2, weighted_b);
         bits.se(0).se(0).se(self.random.below(25) as i32 - 12);
         bits.u(1, 1).u(1, self.random.below(2) as u32).u(1, 0);
         // This also makes the decoder finish the previous picture.
@@ -242,11 +419,11 @@ impl<'a> Generator<'a> {
 
         // The reference pictures there will be when this picture starts.
         let mut dpb = self.decoder.dpb.clone();
-        let mut intra = self.header_start(&kind, 0, false);
+        let mut intra = self.header_start(&kind, 0, SliceType::I);
         // Ones are valid for what is left, and it does not matter here.
         intra.0.push_str("1111111111111111");
         let (header, _) = self.parse(&kind, &intra, &pps);
-        dpb.start_picture(&self.sps, &header);
+        let order_count = dpb.start_picture(&self.sps, &header);
         let numbers = dpb.numbers(&self.sps, frame_num);
 
         let mut restarted = false;
@@ -268,6 +445,7 @@ impl<'a> Generator<'a> {
         }
         self.after_non_reference = !is_reference;
         self.after_restart = restarted;
+        self.restarted_since_idr = !idr && (self.restarted_since_idr || restarted);
 
         // One to three slices.
         let total = (WIDTH_IN_MBS * HEIGHT_IN_MBS) as usize;
@@ -277,13 +455,37 @@ impl<'a> Generator<'a> {
         }
         starts.sort();
         starts.dedup();
+        // FFmpeg has no picture order count for frames that fill a gap. When a
+        // P slice borders on a B slice, its deblocking overlooks list 1.
+        let has_gap = numbers[0].iter().any(|(_, exists)| !exists);
+        // It also keeps the old count of a picture with operation 5.
+        let has_b = self.is_main && !has_gap && !self.restarted_since_idr && !self.chance(3);
+        // For direct prediction, FFmpeg remembers the reference lists of only
+        // one slice of each picture.
+        let mut lists = None;
+        let can_be_inter = !idr && numbers.iter().any(|n| !n.is_empty());
+        let mut inter = can_be_inter && !self.chance(6);
         for range in starts.windows(2) {
-            let inter = !idr && numbers.iter().any(|n| !n.is_empty()) && !self.chance(6);
-            let mut bits = self.header_start(&kind, range[0] as u32, inter);
+            if !self.is_main {
+                lists = None;
+                inter = can_be_inter && !self.chance(6);
+            }
+            let slice_type = match inter {
+                false => SliceType::I,
+                true if has_b => SliceType::B,
+                true => SliceType::P,
+            };
+            let mut bits = self.header_start(&kind, range[0] as u32, slice_type);
             if inter {
-                self.reference_list(&mut bits, frame_num, &numbers);
+                let lists = lists.get_or_insert_with(|| {
+                    self.reference_lists(slice_type, frame_num, &numbers, &pps)
+                });
+                bits.0.push_str(&lists.0);
             }
             bits.0.push_str(&kind.marking.0);
+            if pps.entropy_coding_mode_flag && inter {
+                bits.ue(self.random.below(3) as u32);
+            }
             bits.se(self.random.below(40) as i32 - 26);
             let filter = self.random.below(3) as u32;
             bits.ue(filter);
@@ -292,19 +494,24 @@ impl<'a> Generator<'a> {
                 bits.se(self.random.below(13) as i32 - 6);
             }
             let (header, _) = self.parse(&kind, &bits, &pps);
-            let references = match header.slice_type {
-                SliceType::P => dpb.list_0(&self.sps, &header),
-                _ => Vec::new(),
-            };
-            self.macroblocks(&header, &pps, &references, range[0]..range[1], &mut bits);
+            let poc = order_count.frame();
+            let references = dpb.reference_lists(&self.sps, &header, poc);
+            let context = SliceContext::new(&self.sps, &pps, &header, references, poc);
+            self.macroblocks(&header, &pps, &context, range[0]..range[1], &mut bits);
             self.nal(kind.nal_header(), &bits);
         }
     }
 
     /// The slice header up to the picture order count.
-    fn header_start(&self, kind: &PictureKind, first_mb: u32, inter: bool) -> Bits {
+    fn header_start(&self, kind: &PictureKind, first_mb: u32, slice_type: SliceType) -> Bits {
         let mut bits = Bits::default();
-        bits.ue(first_mb).ue(if inter { 0 } else { 2 }).ue(0);
+        bits.ue(first_mb);
+        bits.ue(match slice_type {
+            SliceType::P => 0,
+            SliceType::B => 1,
+            _ => 2,
+        });
+        bits.ue(0);
         bits.u(LOG2_MAX_FRAME_NUM, kind.frame_num);
         if let Some(id) = kind.idr {
             bits.ue(id);
@@ -323,11 +530,65 @@ impl<'a> Generator<'a> {
         (header, reader.position())
     }
 
-    /// `num_ref_idx_override_flag` and `ref_pic_list_modification()`.
-    fn reference_list(&mut self, bits: &mut Bits, frame_num: u32, numbers: &[Vec<(i32, bool)>; 2]) {
+    /// The slice header from `direct_spatial_mv_pred_flag` to
+    /// `pred_weight_table()`.
+    fn reference_lists(
+        &mut self,
+        slice_type: SliceType,
+        frame_num: u32,
+        numbers: &[Vec<(i32, bool)>; 2],
+        pps: &Pps,
+    ) -> Bits {
+        let mut bits = Bits::default();
+        let is_b = slice_type == SliceType::B;
+        if is_b {
+            bits.u(1, self.random.below(2) as u32);
+        }
         let count = numbers[0].len() + numbers[1].len();
-        let active = 1 + self.random.below(count as u64) as u32;
-        bits.u(1, 1).ue(active - 1);
+        let mut active = Vec::new();
+        bits.u(1, 1);
+        for _ in 0..if is_b { 2 } else { 1 } {
+            active.push(1 + self.random.below(count as u64) as u32);
+            bits.ue(active.last().unwrap() - 1);
+        }
+        for &active in &active {
+            self.list_modification(&mut bits, active, frame_num, numbers);
+        }
+        let is_weighted = if is_b {
+            pps.weighted_bipred_idc == 1
+        } else {
+            pps.weighted_pred_flag
+        };
+        if !is_weighted {
+            return bits;
+        }
+        // The two weights of a block in a B slice must not add up to more
+        // than 128, or 127 with denominators of 2^7.
+        let end = if is_b { 7 } else { 8 };
+        let limit = if is_b { 64 } else { 128 };
+        bits.ue(self.random.below(end) as u32);
+        bits.ue(self.random.below(end) as u32);
+        for _ in 0..active.iter().sum() {
+            for components in [1, 2] {
+                let present = self.random.below(2) as u32;
+                bits.u(1, present);
+                for _ in 0..components * present {
+                    bits.se(self.random.below(2 * limit) as i32 - limit as i32);
+                    bits.se(self.random.below(256) as i32 - 128);
+                }
+            }
+        }
+        bits
+    }
+
+    /// `ref_pic_list_modification()` for one list.
+    fn list_modification(
+        &mut self,
+        bits: &mut Bits,
+        active: u32,
+        frame_num: u32,
+        numbers: &[Vec<(i32, bool)>; 2],
+    ) {
         if self.chance(2) {
             bits.u(1, 0);
             return;
@@ -440,25 +701,78 @@ impl<'a> Generator<'a> {
         &mut self,
         header: &SliceHeader,
         pps: &Pps,
-        references: &[Option<Reference>],
+        context: &SliceContext,
         range: Range<usize>,
         slice: &mut Bits,
     ) {
         let order_count = Dpb::default().start_picture(&self.sps, header);
         let mut picture = Picture::new(self.sps.clone(), header.clone(), order_count);
         let number = picture.add_slice(header, pps);
-        let mut qp = header.slice_qp as u8;
-        let can_skip = matches!(references.first(), Some(Some(r)) if !r.damaged);
+        let qp = header.slice_qp as u8;
+        if pps.entropy_coding_mode_flag {
+            let contexts = slice_contexts(header);
+            let bins = self.cabac_macroblocks(&mut picture, number, context, range, qp, contexts);
+            Encoder::encode(slice, contexts, &bins);
+        } else {
+            self.cavlc_macroblocks(&mut picture, number, context, range, qp, slice);
+        }
+    }
 
+    fn cabac_macroblocks(
+        &mut self,
+        picture: &mut Picture,
+        number: u32,
+        context: &SliceContext,
+        range: Range<usize>,
+        qp: u8,
+        contexts: Contexts,
+    ) -> Vec<Bin> {
+        let mut cabac = Cabac::new(BitReader::new(&[0; 2]), contexts).unwrap();
+        cabac.script = Some(Script {
+            random: Random(1 + self.random.next()),
+            ones_in_16: 0,
+            bins: Vec::new(),
+        });
+        let entropy = Entropy::Cabac(cabac);
+        let mut decoder = SliceDecoder::new(picture, number, context, entropy, qp);
+        for address in range.clone() {
+            let before = (decoder.qp, decoder.previous_qp_changed);
+            let start = script(&mut decoder).bins.len();
+            loop {
+                script(&mut decoder).ones_in_16 = 5 + self.random.below(8);
+                let result = decoder.decode_at(address, SliceDecoder::cabac_macroblock);
+                if is_usable(decoder.picture, address, result.is_ok()) {
+                    break;
+                }
+                (decoder.qp, decoder.previous_qp_changed) = before;
+                script(&mut decoder).bins.truncate(start);
+            }
+            let is_last = address + 1 == range.end;
+            script(&mut decoder).bins.push(Bin::Terminate(is_last));
+        }
+        std::mem::take(&mut script(&mut decoder).bins)
+    }
+
+    fn cavlc_macroblocks(
+        &mut self,
+        picture: &mut Picture,
+        number: u32,
+        context: &SliceContext,
+        range: Range<usize>,
+        mut qp: u8,
+        slice: &mut Bits,
+    ) {
         let mut address = range.start;
         while address < range.end {
-            if !references.is_empty() {
+            if context.slice_type != SliceType::I {
                 let mut run = 0;
-                while can_skip && address < range.end && self.chance(3) {
-                    let reader = BitReader::new(&[]);
-                    SliceDecoder::new(&mut picture, number, pps, references, reader, qp)
-                        .skipped_macroblock(address)
-                        .unwrap();
+                while address < range.end && self.chance(3) {
+                    let entropy = Entropy::Cavlc(BitReader::new(&[]));
+                    let result = SliceDecoder::new(picture, number, context, entropy, qp)
+                        .decode_at(address, SliceDecoder::skipped_macroblock);
+                    if !is_usable(picture, address, result.is_ok()) {
+                        break;
+                    }
                     address += 1;
                     run += 1;
                 }
@@ -478,31 +792,50 @@ impl<'a> Generator<'a> {
                 let data = slice.pack(true);
                 let mut reader = BitReader::new(&data);
                 reader.skip(start as u32).unwrap();
-                let mut decoder =
-                    SliceDecoder::new(&mut picture, number, pps, references, reader, qp);
-                let result = decoder.macroblock(address);
-                let (end, new_qp) = (decoder.reader.position(), decoder.qp);
+                let entropy = Entropy::Cavlc(reader);
+                let mut decoder = SliceDecoder::new(picture, number, context, entropy, qp);
+                let result = decoder.decode_at(address, SliceDecoder::macroblock);
+                let Entropy::Cavlc(reader) = &decoder.entropy else {
+                    unreachable!()
+                };
+                let (end, new_qp) = (reader.position(), decoder.qp);
                 slice.0.truncate(start);
-                let in_range = picture.macroblocks[address]
-                    .vectors
-                    .iter()
-                    .all(|v| v.x.abs() < 8000 && v.y.abs() < 2000);
-                let damaged = std::mem::take(&mut picture.uses_damaged_reference);
-                if result.is_ok() && !LARGE_RESIDUAL.take() && in_range && !damaged {
+                if is_usable(picture, address, result.is_ok()) {
                     for i in start..end {
-                        slice
-                            .0
-                            .push(char::from(b'0' + (data[i / 8] >> (7 - i % 8) & 1)));
+                        let bit = data[i / 8] >> (7 - i % 8) & 1;
+                        slice.0.push(char::from(b'0' + bit));
                     }
                     qp = new_qp;
                     break;
                 }
-                picture.blank(address);
-                picture.macroblocks[address] = Macroblock::new(None);
             }
             address += 1;
         }
     }
+}
+
+fn script<'a>(decoder: &'a mut SliceDecoder) -> &'a mut Script {
+    match &mut decoder.entropy {
+        Entropy::Cabac(cabac) => cabac.script.as_mut().unwrap(),
+        Entropy::Cavlc(_) => unreachable!(),
+    }
+}
+
+/// Whether a macroblock can stay in the stream. Takes it out of the picture
+/// if not.
+fn is_usable(picture: &mut Picture, address: usize, is_ok: bool) -> bool {
+    let in_range = picture.macroblocks[address]
+        .vectors
+        .iter()
+        .flatten()
+        .all(|v| v.x.abs() < 8000 && v.y.abs() < 2000);
+    let damaged = std::mem::take(&mut picture.uses_damaged_reference);
+    let is_usable = !LARGE_RESIDUAL.take() && is_ok && in_range && !damaged;
+    if !is_usable {
+        picture.blank(address);
+        picture.macroblocks[address] = Macroblock::new(None);
+    }
+    is_usable
 }
 
 impl PictureKind {

@@ -156,11 +156,27 @@ fn edge_strengths(p: &Macroblock, q: &Macroblock, direction: usize, edge: usize)
         if p.total_coeff[p_block] > 0 || q.total_coeff[q_block] > 0 {
             return 2;
         }
-        let picture = |mb: &Macroblock, block: usize| mb.ref_ids[block / 8 * 2 + block % 4 / 2];
-        let (v, w) = (p.vectors[p_block], q.vectors[q_block]);
-        let moved = v.x.abs_diff(w.x) >= 4 || v.y.abs_diff(w.y) >= 4;
-        u8::from(moved || picture(p, p_block) != picture(q, q_block))
+        u8::from(motion_differs(p, p_block, q, q_block))
     })
+}
+
+/// Whether two inter blocks are predicted from different pictures or with
+/// vectors at least a whole sample apart.
+fn motion_differs(p: &Macroblock, p_block: usize, q: &Macroblock, q_block: usize) -> bool {
+    let pictures = |mb: &Macroblock, block: usize| {
+        let block = block / 8 * 2 + block % 4 / 2;
+        [0, 1].map(|list| (mb.ref_idx[list][block] >= 0).then_some(mb.ref_ids[list][block]))
+    };
+    let (p_pictures, q_pictures) = (pictures(p, p_block), pictures(q, q_block));
+    // Compares list 0 of one block with list `other` of the other one. The
+    // vectors of unused lists are zero.
+    let differs = |other: usize| {
+        [(0, other), (1, 1 - other)].into_iter().any(|(a, b)| {
+            let (v, w) = (p.vectors[a][p_block], q.vectors[b][q_block]);
+            p_pictures[a] != q_pictures[b] || v.x.abs_diff(w.x) >= 4 || v.y.abs_diff(w.y) >= 4
+        })
+    };
+    differs(0) && differs(1)
 }
 
 /// The sample thresholds for an edge.

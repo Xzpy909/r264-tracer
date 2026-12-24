@@ -1,10 +1,11 @@
-//! Motion data of P macroblocks: reading it (clause 7.3.5.1 and 7.3.5.2) and
-//! predicting motion vectors (clause 8.4.1).
+//! Motion data of P and B macroblocks: reading it (clause 7.3.5.1 and
+//! 7.3.5.2) and deriving motion vectors (clause 8.4.1).
 
+use crate::dpb::distance_scale;
 use crate::error::{Error, Result};
 use crate::inter::{self, Area, MotionVector};
 use crate::macroblock::{Neighbours, SliceDecoder};
-use crate::picture::Macroblock;
+use crate::picture::{Kind, Macroblock};
 
 /// A partition of a macroblock, in units of 4x4 blocks.
 #[derive(Debug, Clone, Copy)]
@@ -24,14 +25,44 @@ const fn partition(x: usize, y: usize, width: usize, height: usize) -> Partition
     }
 }
 
-/// `mb_type` 0 to 2 of P slices: 16x16, 16x8 and 8x16.
+impl Partition {
+    /// Raster position of the first 4x4 block.
+    fn block(self) -> usize {
+        self.y * 4 + self.x
+    }
+
+    /// The 8x8 block that contains it.
+    fn block_8x8(self) -> usize {
+        self.y / 2 * 2 + self.x / 2
+    }
+
+    /// Fills the partition in an array with one entry for each 4x4 block.
+    fn fill<T: Copy>(self, blocks: &mut [T; 16], value: T) {
+        for y in self.y..self.y + self.height {
+            blocks[y * 4 + self.x..][..self.width].fill(value);
+        }
+    }
+
+    /// The same with one entry for each 8x8 block.
+    fn fill_8x8<T: Copy>(self, blocks: &mut [T; 4], value: T) {
+        for y in self.y / 2..(self.y + self.height).div_ceil(2) {
+            for x in self.x / 2..(self.x + self.width).div_ceil(2) {
+                blocks[y * 2 + x] = value;
+            }
+        }
+    }
+}
+
+const WHOLE: Partition = partition(0, 0, 4, 4);
+
+/// 16x16, 16x8 and 8x16.
 const LARGE_PARTITIONS: [&[Partition]; 3] = [
-    &[partition(0, 0, 4, 4)],
+    &[WHOLE],
     &[partition(0, 0, 4, 2), partition(0, 2, 4, 2)],
     &[partition(0, 0, 2, 4), partition(2, 0, 2, 4)],
 ];
 
-/// `sub_mb_type` 0 to 3, relative to the 8x8 block: 8x8, 8x4, 4x8 and 4x4.
+/// 8x8, 8x4, 4x8 and 4x4, relative to the 8x8 block.
 const SMALL_PARTITIONS: [&[Partition]; 4] = [
     &[partition(0, 0, 2, 2)],
     &[partition(0, 0, 2, 1), partition(0, 1, 2, 1)],
@@ -44,13 +75,52 @@ const SMALL_PARTITIONS: [&[Partition]; 4] = [
     ],
 ];
 
-/// What a neighbouring block predicts from: reference index, or -1 if it is
-/// not inter predicted, and motion vector.
+/// Which reference lists a partition uses: bit 0 for list 0, bit 1 for 1.
+type Lists = u8;
+const L0: Lists = 1;
+const L1: Lists = 2;
+const BI: Lists = 3;
+
+/// `mb_type` 4 to 21 of B slices, in pairs of 16x8 and 8x16 (Table 7-14).
+const B_LISTS: [[Lists; 2]; 9] = [
+    [L0, L0],
+    [L1, L1],
+    [L0, L1],
+    [L1, L0],
+    [L0, BI],
+    [L1, BI],
+    [BI, L0],
+    [BI, L1],
+    [BI, BI],
+];
+
+/// `sub_mb_type` 1 to 12 of B slices: index of the shape in
+/// [`SMALL_PARTITIONS`] and the lists (Table 7-18).
+const B_SUB_TYPES: [(usize, Lists); 12] = [
+    (0, L0),
+    (0, L1),
+    (0, BI),
+    (1, L0),
+    (2, L0),
+    (1, L1),
+    (2, L1),
+    (1, BI),
+    (2, BI),
+    (3, L0),
+    (3, L1),
+    (3, BI),
+];
+
+/// What a neighbouring block predicts from in one list: reference index, or
+/// -1 if it does not use the list, and motion vector.
 type NeighbourMotion = (i8, MotionVector);
 
+/// Left, above, and above right or else above left.
+type NeighbourMotions = [Option<NeighbourMotion>; 3];
+
 impl SliceDecoder<'_> {
-    /// Reads the motion data of an inter macroblock and predicts its samples.
-    /// `mb_type` is below 5.
+    /// Reads and derives the motion data of an inter macroblock and predicts
+    /// its samples.
     pub(crate) fn inter_prediction(
         &mut self,
         address: usize,
@@ -58,128 +128,342 @@ impl SliceDecoder<'_> {
         current: &mut Macroblock,
         mb_type: u8,
     ) -> Result<()> {
-        // Bit n is set once block n, in raster order, has its motion vector.
-        let mut done = 0u16;
-        if let Some(partitions) = LARGE_PARTITIONS.get(usize::from(mb_type)) {
-            for part in *partitions {
-                let index = self.ref_idx()?;
-                self.set_reference(current, *part, index)?;
+        // Shape and lists of the partitions, unless there are four of 8x8.
+        let large = match (self.context.is_b(), mb_type) {
+            (false, 0..3) => Some((usize::from(mb_type), [L0; 2])),
+            (true, 0) => {
+                current.kind = Kind::Direct;
+                self.direct_motion(address, neighbours, current, 0b1111)?;
+                return self.predict_samples(address, current);
             }
-            for part in *partitions {
-                self.partition(address, neighbours, current, &mut done, *part, partitions)?;
+            (true, 1..4) => Some((0, [mb_type; 2])),
+            (true, 4..22) => Some((
+                1 + usize::from(mb_type % 2),
+                B_LISTS[usize::from(mb_type) / 2 - 2],
+            )),
+            _ => None,
+        };
+        if let Some((shape, lists)) = large {
+            let partitions = LARGE_PARTITIONS[shape];
+            for list in 0..2 {
+                for (part, lists) in partitions.iter().zip(lists) {
+                    if lists >> list & 1 == 1 {
+                        let index = self.ref_idx(neighbours, current, list, part.block_8x8())?;
+                        self.set_reference(current, list, *part, index)?;
+                    }
+                }
+            }
+            for list in 0..2 {
+                let mut done = 0;
+                for (part, lists) in partitions.iter().zip(lists) {
+                    if lists >> list & 1 == 1 {
+                        self.vector(neighbours, current, list, &mut done, *part, shape != 0)?;
+                    } else {
+                        mark_done(&mut done, *part);
+                    }
+                }
             }
         } else {
-            let mut sub_types = [0; 4];
-            for sub_type in &mut sub_types {
-                *sub_type = self.reader.ue_max(3, "sub_mb_type")? as usize;
+            let p_8x8ref0 = !self.context.is_b() && mb_type == 4;
+            self.sub_macroblocks(address, neighbours, current, p_8x8ref0)?;
+        }
+        self.predict_samples(address, current)
+    }
+
+    /// `sub_mb_pred()`. In P_8x8ref0 macroblocks the reference indices are
+    /// left out because all are 0.
+    fn sub_macroblocks(
+        &mut self,
+        address: usize,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+        only_ref_0: bool,
+    ) -> Result<()> {
+        // Shape and lists of each 8x8 block; no lists for direct prediction.
+        let mut types = [(0, 0); 4];
+        for (i, entry) in types.iter_mut().enumerate() {
+            let sub_type = usize::from(self.sub_mb_type()?);
+            *entry = if !self.context.is_b() {
+                (sub_type, L0)
+            } else if sub_type > 0 {
+                B_SUB_TYPES[sub_type - 1]
+            } else {
+                current.direct_blocks |= 1 << i;
+                (0, 0)
+            };
+        }
+        if current.direct_blocks != 0 {
+            // This only depends on other macroblocks, so it can come first.
+            self.direct_motion(address, neighbours, current, current.direct_blocks)?;
+        }
+        let block = |i: usize| partition(i % 2 * 2, i / 2 * 2, 2, 2);
+        for list in 0..2 {
+            for (i, (_, lists)) in types.into_iter().enumerate() {
+                if lists >> list & 1 == 1 {
+                    let index = if only_ref_0 {
+                        0
+                    } else {
+                        self.ref_idx(neighbours, current, list, i)?
+                    };
+                    self.set_reference(current, list, block(i), index)?;
+                }
             }
-            for i in 0..4 {
-                // P_8x8ref0 leaves out the indices because all are 0.
-                let index = if mb_type == 4 { 0 } else { self.ref_idx()? };
-                self.set_reference(current, partition(i % 2 * 2, i / 2 * 2, 2, 2), index)?;
-            }
-            for (i, sub_type) in sub_types.into_iter().enumerate() {
-                for part in SMALL_PARTITIONS[sub_type] {
+        }
+        for list in 0..2 {
+            let mut done = 0;
+            for (i, (shape, lists)) in types.into_iter().enumerate() {
+                if lists >> list & 1 == 0 {
+                    mark_done(&mut done, block(i));
+                    continue;
+                }
+                for part in SMALL_PARTITIONS[shape] {
                     let part = Partition {
-                        x: part.x + i % 2 * 2,
-                        y: part.y + i / 2 * 2,
+                        x: part.x + block(i).x,
+                        y: part.y + block(i).y,
                         ..*part
                     };
-                    self.partition(address, neighbours, current, &mut done, part, &[])?;
+                    self.vector(neighbours, current, list, &mut done, part, false)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Predicts a P_Skip macroblock (clause 8.4.1.1).
+    /// Predicts a P_Skip (clause 8.4.1.1) or B_Skip macroblock.
     pub(crate) fn skip_prediction(
         &mut self,
         address: usize,
         neighbours: &Neighbours,
         current: &mut Macroblock,
     ) -> Result<()> {
-        let whole = partition(0, 0, 4, 4);
-        self.set_reference(current, whole, 0)?;
+        if self.context.is_b() {
+            self.direct_motion(address, neighbours, current, 0b1111)?;
+            return self.predict_samples(address, current);
+        }
+        self.set_reference(current, 0, WHOLE, 0)?;
+        let motions = self.neighbour_motions(neighbours, current, 0, 0, WHOLE);
         let still = |motion: Option<NeighbourMotion>| match motion {
             Some(motion) => motion == (0, MotionVector::default()),
             None => true,
         };
-        let left = self.motion_at(neighbours, current, 0, -1, 0);
-        let above = self.motion_at(neighbours, current, 0, 0, -1);
-        let vector = if still(left) || still(above) {
-            MotionVector::default()
-        } else {
-            self.predict_vector(neighbours, current, 0, whole, &[])
+        if !still(motions[0]) && !still(motions[1]) {
+            current.vectors[0] = [median_prediction(motions, 0); 16];
+        }
+        self.predict_samples(address, current)
+    }
+
+    fn set_reference(
+        &self,
+        current: &mut Macroblock,
+        list: usize,
+        part: Partition,
+        index: u8,
+    ) -> Result<()> {
+        let id = self.context.reference(list, usize::from(index))?.id;
+        part.fill_8x8(&mut current.ref_idx[list], index as i8);
+        part.fill_8x8(&mut current.ref_ids[list], id);
+        Ok(())
+    }
+
+    /// Reads the motion vector of a partition. `is_half` is set for 16x8 and
+    /// 8x16 partitions, which have a preferred neighbour (clause 8.4.1.3).
+    fn vector(
+        &mut self,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+        list: usize,
+        done: &mut u16,
+        part: Partition,
+        is_half: bool,
+    ) -> Result<()> {
+        let wanted = current.ref_idx[list][part.block_8x8()];
+        let motions = self.neighbour_motions(neighbours, current, list, *done, part);
+        let preferred = match (part.width, part.x, part.y) {
+            _ if !is_half => None,
+            (4, _, 0) => motions[1],
+            (4, _, _) | (_, 0, _) => motions[0],
+            _ => motions[2],
         };
-        self.apply(address, current, whole, vector)
+        let predicted = match preferred {
+            Some((index, vector)) if index == wanted => vector,
+            _ => median_prediction(motions, wanted),
+        };
+        let [x, y] = self.motion_vector_difference(neighbours, current, list, part.block())?;
+        let vector = MotionVector {
+            x: predicted.x.wrapping_add(x as i16),
+            y: predicted.y.wrapping_add(y as i16),
+        };
+        part.fill(&mut current.vectors[list], vector);
+        // Larger values make no difference for the choice of contexts.
+        let sizes = [x, y].map(|d| d.unsigned_abs().min(255) as u8);
+        part.fill(&mut current.vector_differences[list], sizes);
+        mark_done(done, part);
+        Ok(())
     }
 
-    fn ref_idx(&mut self) -> Result<u8> {
-        let max = self.references.len() as u32 - 1;
-        // te(v)
-        Ok(match max {
-            0 => 0,
-            1 => u8::from(!self.reader.flag()?),
-            _ => self.reader.ue_max(max, "ref_idx_l0")? as u8,
-        })
+    /// Clause 8.4.1.3.2. Bit n of `done` is set if block n of the current
+    /// macroblock comes earlier in decoding order.
+    fn neighbour_motions(
+        &self,
+        neighbours: &Neighbours,
+        current: &Macroblock,
+        list: usize,
+        done: u16,
+        part: Partition,
+    ) -> NeighbourMotions {
+        let at = |x: isize, y: isize| -> Option<NeighbourMotion> {
+            let block = (y & 3) as usize * 4 + (x & 3) as usize;
+            let macroblock = match (x, y) {
+                (..0, ..0) => neighbours.d,
+                (0..4, ..0) => neighbours.b,
+                (_, ..0) => neighbours.c,
+                (..0, _) => neighbours.a,
+                _ => {
+                    let available = x < 4 && done >> block & 1 == 1;
+                    return available.then(|| current.motion(list, block));
+                }
+            };
+            Some(self.picture.macroblocks[macroblock?].motion(list, block))
+        };
+        let (x, y) = (part.x as isize, part.y as isize);
+        let right = x + part.width as isize;
+        [
+            at(x - 1, y),
+            at(x, y - 1),
+            at(right, y - 1).or_else(|| at(x - 1, y - 1)),
+        ]
     }
 
-    fn set_reference(&self, current: &mut Macroblock, part: Partition, index: u8) -> Result<()> {
-        let reference = self.references[usize::from(index)]
-            .as_ref()
-            .ok_or(Error::Invalid("missing reference picture"))?;
-        for y in part.y / 2..(part.y + part.height) / 2 {
-            for x in part.x / 2..(part.x + part.width) / 2 {
-                current.ref_idx[y * 2 + x] = index as i8;
-                current.ref_ids[y * 2 + x] = reference.id;
+    /// Derives the motion data of the 8x8 blocks in `blocks`, a bit mask, with
+    /// direct prediction (clause 8.4.1.2).
+    fn direct_motion(
+        &mut self,
+        address: usize,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+        blocks: u8,
+    ) -> Result<()> {
+        current.direct_blocks = blocks;
+        let context = self.context;
+        let second = context.reference(1, 0)?;
+        self.picture.uses_damaged_reference |= second.damaged;
+        let colocated = &second.macroblocks[address];
+
+        // Spatial prediction uses the same references and vectors for the
+        // whole macroblock, apart from vectors that are set to zero.
+        let mut spatial = [(-1, MotionVector::default()); 2];
+        if self.context.direct_spatial {
+            for (list, motion) in spatial.iter_mut().enumerate() {
+                let motions = self.neighbour_motions(neighbours, current, list, 0, WHOLE);
+                let index = motions
+                    .iter()
+                    .flatten()
+                    .map(|(index, _)| *index)
+                    .filter(|&index| index >= 0)
+                    .min();
+                if let Some(index) = index {
+                    *motion = (index, median_prediction(motions, index));
+                }
+            }
+            if spatial.iter().all(|(index, _)| *index < 0) {
+                spatial = [(0, MotionVector::default()); 2];
+            }
+        }
+
+        for block in (0..16).filter(|b| blocks >> (b / 8 * 2 + b % 4 / 2) & 1 == 1) {
+            let block_8x8 = block / 8 * 2 + block % 4 / 2;
+            let colocated_block = if self.context.direct_8x8_inference {
+                // The corner of the macroblock that is in the same 8x8 block.
+                [0, 3, 12, 15][block_8x8]
+            } else {
+                block
+            };
+            // Motion there: from list 0 if used, or else from list 1.
+            let (col_list, (col_index, col_vector)) = match colocated.motion(0, colocated_block) {
+                (..0, _) => (1, colocated.motion(1, colocated_block)),
+                motion => (0, motion),
+            };
+
+            let motion: [NeighbourMotion; 2] = if self.context.direct_spatial {
+                let is_still = !second.is_long_term
+                    && col_index == 0
+                    && col_vector.x.abs() <= 1
+                    && col_vector.y.abs() <= 1;
+                spatial.map(|(index, vector)| match index {
+                    0 if is_still => (0, MotionVector::default()),
+                    _ => (index, vector),
+                })
+            } else {
+                let index = if col_index < 0 {
+                    0
+                } else {
+                    let id = colocated.ref_ids[col_list][block_8x8];
+                    self.context.references[0]
+                        .iter()
+                        .position(|r| r.as_ref().is_some_and(|r| r.id == id))
+                        .ok_or(Error::Invalid("missing reference picture"))?
+                };
+                let first = self.context.reference(0, index)?;
+                let vectors = match distance_scale(self.context.poc, first, second) {
+                    None => [col_vector, MotionVector::default()],
+                    Some(scale) => {
+                        let scaled = |v: i16| ((scale * i32::from(v) + 128) >> 8) as i16;
+                        let (x, y) = (scaled(col_vector.x), scaled(col_vector.y));
+                        let rest = MotionVector {
+                            x: x.wrapping_sub(col_vector.x),
+                            y: y.wrapping_sub(col_vector.y),
+                        };
+                        [MotionVector { x, y }, rest]
+                    }
+                };
+                [(index as i8, vectors[0]), (0, vectors[1])]
+            };
+            for (list, (index, vector)) in motion.into_iter().enumerate() {
+                current.ref_idx[list][block_8x8] = index;
+                current.vectors[list][block] = vector;
+                if index >= 0 {
+                    current.ref_ids[list][block_8x8] =
+                        self.context.reference(list, index as usize)?.id;
+                }
             }
         }
         Ok(())
     }
 
-    /// Reads the motion vector of a partition and predicts its samples.
-    fn partition(
-        &mut self,
-        address: usize,
-        neighbours: &Neighbours,
-        current: &mut Macroblock,
-        done: &mut u16,
-        part: Partition,
-        siblings: &[Partition],
-    ) -> Result<()> {
-        let predicted = self.predict_vector(neighbours, current, *done, part, siblings);
-        let mut component = |predicted: i16| -> Result<i16> {
-            // The widest range any level allows is -2048 to 2047.75.
-            let difference = self.reader.se_range(-16384, 16383, "mvd_l0")?;
-            Ok(predicted.wrapping_add(difference as i16))
+    /// Predicts the samples of the macroblock from its motion data.
+    fn predict_samples(&mut self, address: usize, current: &Macroblock) -> Result<()> {
+        // Blocks with the same motion are predicted together.
+        let same = |blocks: &[usize]| {
+            blocks.windows(2).all(|pair| {
+                (0..2).all(|list| current.motion(list, pair[0]) == current.motion(list, pair[1]))
+            })
         };
-        let vector = MotionVector {
-            x: component(predicted.x)?,
-            y: component(predicted.y)?,
-        };
-        for y in part.y..part.y + part.height {
-            *done |= ((1 << part.width) - 1) << (y * 4 + part.x);
+        const BLOCKS_8X8: [[usize; 4]; 4] =
+            [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];
+        let is_uniform = BLOCKS_8X8.map(|blocks| same(&blocks));
+        if is_uniform == [true; 4] && same(&[0, 2, 8, 10]) {
+            return self.predict_partition(address, current, WHOLE);
         }
-        self.apply(address, current, part, vector)
+        for (blocks, is_uniform) in BLOCKS_8X8.into_iter().zip(is_uniform) {
+            if is_uniform {
+                let part = partition(blocks[0] % 4, blocks[0] / 4, 2, 2);
+                self.predict_partition(address, current, part)?;
+            } else {
+                for block in blocks {
+                    let part = partition(block % 4, block / 4, 1, 1);
+                    self.predict_partition(address, current, part)?;
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Stores a motion vector and predicts the samples with it.
-    fn apply(
+    fn predict_partition(
         &mut self,
         address: usize,
-        current: &mut Macroblock,
+        current: &Macroblock,
         part: Partition,
-        vector: MotionVector,
     ) -> Result<()> {
-        for y in part.y..part.y + part.height {
-            current.vectors[y * 4 + part.x..][..part.width].fill(vector);
-        }
-        let index = current.ref_idx[part.y / 2 * 2 + part.x / 2];
-        let reference = self.references[index as usize]
-            .as_ref()
-            .ok_or(Error::Invalid("missing reference picture"))?;
-        self.picture.uses_damaged_reference |= reference.damaged;
         let width_in_mbs = self.picture.width_in_mbs;
         let area = Area {
             x: address % width_in_mbs * 16 + part.x * 4,
@@ -187,92 +471,60 @@ impl SliceDecoder<'_> {
             width: part.width * 4,
             height: part.height * 4,
         };
+        let context = self.context;
+        let mut sources = [None; 2];
+        let mut damaged = false;
+        for (list, source) in sources.iter_mut().enumerate() {
+            let (index, vector) = current.motion(list, part.block());
+            if index >= 0 {
+                let reference = context.reference(list, index as usize)?;
+                damaged |= reference.damaged;
+                *source = Some((&*reference.planes, vector));
+            }
+        }
+        let indices = [0, 1].map(|list| current.ref_idx[list][part.block_8x8()]);
+        let weights = context.weights(indices);
         let stride = self.picture.stride(0);
         inter::predict(
             &mut self.picture.planes,
-            &reference.planes,
             stride,
             area,
-            vector,
+            sources,
+            weights.as_ref(),
         );
+        self.picture.uses_damaged_reference |= damaged;
         Ok(())
     }
+}
 
-    /// Clause 8.4.1.3. `siblings` are all the partitions of a macroblock that
-    /// is split in two, which have a preferred neighbour each.
-    fn predict_vector(
-        &self,
-        neighbours: &Neighbours,
-        current: &Macroblock,
-        done: u16,
-        part: Partition,
-        siblings: &[Partition],
-    ) -> MotionVector {
-        let (x, y) = (part.x as isize, part.y as isize);
-        let at = |x, y| self.motion_at(neighbours, current, done, x, y);
-        let a = at(x - 1, y);
-        let b = at(x, y - 1);
-        let c = at(x + part.width as isize, y - 1).or_else(|| at(x - 1, y - 1));
-        let wanted = current.ref_idx[part.y / 2 * 2 + part.x / 2];
-
-        if siblings.len() == 2 {
-            let preferred = match (part.width, part.x, part.y) {
-                (4, _, 0) => b,
-                (4, _, _) => a,
-                (_, 0, _) => a,
-                _ => c,
-            };
-            if let Some((index, vector)) = preferred {
-                if index == wanted {
-                    return vector;
-                }
-            }
-        }
-        if let (Some((_, vector)), None, None) = (a, b, c) {
-            return vector;
-        }
-        let candidates = [a, b, c].map(|m| m.unwrap_or((-1, MotionVector::default())));
-        let mut matching = candidates.iter().filter(|(index, _)| *index == wanted);
-        if let (Some((_, vector)), None) = (matching.next(), matching.next()) {
-            return *vector;
-        }
-        let median = |[a, b, c]: [i16; 3]| a.min(b).max(a.max(b).min(c));
-        MotionVector {
-            x: median(candidates.map(|(_, v)| v.x)),
-            y: median(candidates.map(|(_, v)| v.y)),
-        }
+fn mark_done(done: &mut u16, part: Partition) {
+    for y in part.y..part.y + part.height {
+        *done |= ((1 << part.width) - 1) << (y * 4 + part.x);
     }
+}
 
-    /// Motion of the 4x4 block at (`x`, `y`) relative to the macroblock, or
-    /// `None` if it is not available (clause 6.4.11.7).
-    fn motion_at(
-        &self,
-        neighbours: &Neighbours,
-        current: &Macroblock,
-        done: u16,
-        x: isize,
-        y: isize,
-    ) -> Option<NeighbourMotion> {
-        let block = (y & 3) as usize * 4 + (x & 3) as usize;
-        let macroblock = match (x, y) {
-            (..0, ..0) => neighbours.d,
-            (0..4, ..0) => neighbours.b,
-            (_, ..0) => neighbours.c,
-            (..0, _) => neighbours.a,
-            _ => {
-                let available = x < 4 && done >> block & 1 == 1;
-                return available.then(|| current.motion(block));
-            }
-        };
-        Some(self.picture.macroblocks[macroblock?].motion(block))
+/// Median prediction (clause 8.4.1.3.1) for the reference index `wanted`.
+fn median_prediction(motions: NeighbourMotions, wanted: i8) -> MotionVector {
+    if let [Some((_, vector)), None, None] = motions {
+        return vector;
+    }
+    let motions = motions.map(|m| m.unwrap_or((-1, MotionVector::default())));
+    let mut matching = motions.iter().filter(|(index, _)| *index == wanted);
+    if let (Some((_, vector)), None) = (matching.next(), matching.next()) {
+        return *vector;
+    }
+    let median = |[a, b, c]: [i16; 3]| a.min(b).max(a.max(b).min(c));
+    MotionVector {
+        x: median(motions.map(|(_, v)| v.x)),
+        y: median(motions.map(|(_, v)| v.y)),
     }
 }
 
 impl Macroblock {
-    fn motion(&self, block: usize) -> NeighbourMotion {
+    fn motion(&self, list: usize, block: usize) -> NeighbourMotion {
         (
-            self.ref_idx[block / 8 * 2 + block % 4 / 2],
-            self.vectors[block],
+            self.ref_idx[list][block / 8 * 2 + block % 4 / 2],
+            self.vectors[list][block],
         )
     }
 }

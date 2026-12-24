@@ -14,7 +14,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 7] = [
+const STREAMS: [(&str, &[u8], &str); 11] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -24,6 +24,11 @@ const STREAMS: [(&str, &[u8], &str); 7] = [
     stream!("random-gaps"),
     // Intra pictures only.
     stream!("random"),
+    // CABAC and B slices, with temporal direct prediction.
+    stream!("main"),
+    stream!("main-cavlc"),
+    stream!("random-main"),
+    stream!("random-main-2"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {
