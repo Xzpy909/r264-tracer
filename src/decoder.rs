@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::container::Packet;
 use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
@@ -23,6 +24,8 @@ pub struct Decoder {
     /// will be decoded on another thread.
     slices: Vec<Slice>,
     pub(crate) dpb: Dpb,
+    /// For the next picture.
+    timestamp: Option<i64>,
     pool: Option<Pool>,
     /// The latest pictures that went to the pool.
     in_progress: VecDeque<Arc<SharedPicture>>,
@@ -43,6 +46,7 @@ impl Decoder {
             picture: None,
             slices: Vec::new(),
             dpb: Dpb::default(),
+            timestamp: None,
             pool: None,
             in_progress: VecDeque::new(),
         }
@@ -104,6 +108,37 @@ impl Decoder {
         }
     }
 
+    /// Decodes a picture from a file. Its frame gets the time of the packet as
+    /// [`Frame::timestamp`].
+    ///
+    /// An error concerns a part of the packet only, and decoding can go on
+    /// with the next one. If there are several, this returns the first.
+    pub fn decode_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.set_timestamp(Some(packet.time()));
+        let mut result = Ok(());
+        for unit in packet.units() {
+            result = result.and(self.decode_nal(unit));
+        }
+        // A packet is a whole picture, so there is no need to wait.
+        self.finish_picture();
+        result
+    }
+
+    /// Sets what [`Frame::timestamp`] returns for the pictures that start from
+    /// now on, in any unit.
+    pub fn set_timestamp(&mut self, timestamp: Option<i64>) {
+        self.timestamp = timestamp;
+    }
+
+    /// Forgets all pictures, to go on at another place in the video. Frames
+    /// that were not taken yet are lost. Parameter sets stay.
+    pub fn reset(&mut self) {
+        self.picture = None;
+        self.slices.clear();
+        self.dpb = Dpb::default();
+        self.timestamp = None;
+    }
+
     /// Takes the next frame in output order.
     ///
     /// A frame can come once the first NAL unit after it has arrived. It may
@@ -130,6 +165,7 @@ impl Decoder {
         let sps = picture.sps.clone();
         let header = picture.first_header.clone();
         let order_count = picture.order_count;
+        let timestamp = picture.timestamp;
         let shared = picture.shared();
         let references: Vec<_> = self
             .dpb
@@ -159,7 +195,7 @@ impl Decoder {
         let macroblocks = shared.width * shared.height / 256;
         let show = can_conceal || shared.outcome().missing_macroblocks < macroblocks;
         self.dpb
-            .finish_picture(&sps, &header, order_count, shared, show);
+            .finish_picture(&sps, &header, order_count, shared, show, timestamp);
     }
 
     fn slice(&mut self, nal: NalUnit) -> Result<()> {
@@ -193,6 +229,7 @@ impl Decoder {
                 header.clone(),
                 order_count,
                 self.pool.is_some(),
+                self.timestamp,
             )
         });
         let poc = picture.order_count.frame();

@@ -411,6 +411,7 @@ impl Dpb {
         mut order_count: OrderCount,
         picture: Arc<SharedPicture>,
         show: bool,
+        timestamp: Option<i64>,
     ) {
         let mut frame_num = header.frame_num;
         let marking = match &header.dec_ref_pic_marking {
@@ -471,6 +472,7 @@ impl Dpb {
             waiting: show.then_some(Frame {
                 picture,
                 crop: sps.crop,
+                timestamp,
             }),
         });
 

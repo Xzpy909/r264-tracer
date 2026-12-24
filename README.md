@@ -14,7 +14,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 
 | | |
 |---|---|
-| Input | Raw H.264 streams (Annex B), or single NAL units |
+| Input | MP4, MOV and MKV files, raw H.264 streams (Annex B), or single NAL units |
 | Pictures | Progressive 4:2:0 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -45,28 +45,33 @@ frames that were predicted from damaged ones say so too.
 5. **Robustness** (done): conformance streams, long fuzzing runs, concealing lost
    macroblocks.
 6. **Speed** (done): benchmarks and tuning, threads.
-7. **Later**: 10-bit video (done), interlaced video, MP4 and MKV, and the Baseline
-   features that are rare in practice (slice groups, redundant slices).
+7. **Later**: 10-bit video (done), MP4 and MKV files (done), interlaced video, and
+   the Baseline features that are rare in practice (slice groups, redundant slices).
 
 ## Use
 
 ```rust
-use r264_tracer::{Decoder, nal};
+use r264_tracer::{Decoder, container::VideoFile};
 
-let stream = std::fs::read("clip.h264")?;
+let mut file = VideoFile::open(std::fs::File::open("clip.mp4")?)?;
 let mut decoder = Decoder::new();
-for unit in nal::annex_b_units(&stream) {
-    if let Err(error) = decoder.decode_nal(unit) {
+while let Some(packet) = file.next_packet()? {
+    if let Err(error) = decoder.decode_packet(&packet) {
         eprintln!("{error}");
     }
     while let Some(frame) = decoder.next_frame() {
+        let nanoseconds = frame.timestamp();
         let i420 = frame.to_i420();
         // ...
     }
 }
 decoder.flush();
-// Take the last frame with `next_frame()`.
+// Take the last frames with `next_frame()`.
 ```
+
+`VideoFile::seek` goes to the key frame before a time. Only the first H.264
+track of a file is read, and no sound. For raw streams, split the data with
+`nal::annex_b_units` and give each part to `Decoder::decode_nal`.
 
 `to_i420` always gives 8 bits per sample. Video with 9 or 10 bits is rounded to
 that; `Frame::to_i420_16` and `Frame::rows_16` give all of them.
@@ -74,7 +79,7 @@ that; `Frame::to_i420_16` and `Frame::rows_16` give all of them.
 From the command line, to a raw I420 file:
 
 ```sh
-cargo run --release --example decode -- clip.h264 clip.yuv
+cargo run --release --example decode -- clip.mp4 clip.yuv
 ```
 
 `Decoder::with_threads` decodes several pictures at once, with the same result.
@@ -92,7 +97,7 @@ cargo run --release --example bench -- --threads 4 clip.h264
 `tests/data/generate.sh` from synthetic pictures, and the checksums are those
 of FFmpeg's decoder.
 
-Larger tests run on request. Two compare with FFmpeg:
+Larger tests run on request. Three compare with FFmpeg:
 
 ```sh
 cargo test --release matches_ffmpeg -- --ignored
@@ -103,6 +108,8 @@ cargo test --release matches_ffmpeg -- --ignored
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures
   and prediction weights.
+- `tests/files.rs` has FFmpeg write MP4, MOV and MKV files in 16 ways for
+  each of three videos, with and without sound, and compares frames and times.
 
 `tests/conformance.rs` checks the official conformance streams, which have to be
 downloaded first. All that use only supported features match: 78 of the 135 in
@@ -110,8 +117,8 @@ the main set and 25 of the 51 tested in the High profile set. Five High 10
 streams come without decoded frames, and match FFmpeg. Most of the others are
 interlaced.
 
-`tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
-any of them causes a panic:
+`tests/fuzz.rs` decodes damaged streams and files with overflow checks on, and
+fails if any of them causes a panic:
 
 ```sh
 cargo test --profile fuzz --test fuzz -- --ignored --nocapture
