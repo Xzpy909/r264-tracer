@@ -1,10 +1,11 @@
 //! Motion data of P and B macroblocks: reading it (clause 7.3.5.1 and
 //! 7.3.5.2) and deriving motion vectors (clause 8.4.1).
 
-use crate::dpb::{Field, Reference, distance_scale, frame_of, reference_id};
+use crate::dpb::{Reference, distance_scale, frame_of, reference_id};
 use crate::error::Result;
-use crate::inter::{self, Area, MotionVector};
-use crate::macroblock::{Neighbours, SliceDecoder};
+use crate::inter::{self, Area, Lines, MotionVector};
+use crate::macroblock::SliceDecoder;
+use crate::neighbours::Neighbours;
 use crate::picture::{Kind, Macroblock};
 use crate::slice_context::SliceContext;
 
@@ -318,26 +319,43 @@ impl SliceDecoder<'_> {
         done: u16,
         part: Partition,
     ) -> NeighbourMotions {
-        let at = |x: isize, y: isize| -> Option<NeighbourMotion> {
-            let block = (y & 3) as usize * 4 + (x & 3) as usize;
-            let macroblock = match (x, y) {
-                (..0, ..0) => neighbours.d,
-                (0..4, ..0) => neighbours.b,
-                (_, ..0) => neighbours.c,
-                (..0, _) => neighbours.a,
-                _ => {
+        // The motion at a column of blocks and a line of samples.
+        let at = |x: isize, line: isize| -> Option<NeighbourMotion> {
+            let column = (x & 3) as usize;
+            let (address, line) = match (x, usize::try_from(line)) {
+                (..0, Err(_)) => neighbours.above_left?,
+                (0..4, Err(_)) => (neighbours.above?, 15),
+                (_, Err(_)) => (neighbours.above_right?, 15),
+                (..0, Ok(line)) => neighbours.left?.at(line),
+                (_, Ok(line)) => {
+                    let block = line / 4 * 4 + column;
                     let available = x < 4 && done >> block & 1 == 1;
                     return available.then(|| current.motion(list, block));
                 }
             };
-            Some(self.picture.macroblocks[macroblock?].motion(list, block))
+            let other = &self.picture.macroblocks[address];
+            let (index, mut vector) = other.motion(list, line / 4 * 4 + column);
+            // Fields have half as many lines as frames and two indices for
+            // each of those of a frame. Unused lists keep their index of -1.
+            let index = match (other.is_field, current.is_field) {
+                (true, false) => {
+                    vector.y = vector.y.wrapping_mul(2);
+                    index >> 1
+                }
+                (false, true) => {
+                    vector.y /= 2;
+                    if index < 0 { index } else { index * 2 }
+                }
+                _ => index,
+            };
+            Some((index, vector))
         };
-        let (x, y) = (part.x as isize, part.y as isize);
+        let (x, line) = (part.x as isize, part.y as isize * 4);
         let right = x + part.width as isize;
         [
-            at(x - 1, y),
-            at(x, y - 1),
-            at(right, y - 1).or_else(|| at(x - 1, y - 1)),
+            at(x - 1, line),
+            at(x, line - 1),
+            at(right, line - 1).or_else(|| at(x - 1, line - 1)),
         ]
     }
 
@@ -353,6 +371,11 @@ impl SliceDecoder<'_> {
         current.direct_blocks = blocks;
         let context = self.context;
         let width_in_mbs = self.picture.width_in_mbs;
+        // The place in the picture, or in the field of a field macroblock.
+        let place = (
+            address % width_in_mbs,
+            (address / width_in_mbs) >> u32::from(current.is_field),
+        );
         let second = context.reference(1, 0)?;
         self.picture.use_reference(second);
 
@@ -386,7 +409,7 @@ impl SliceDecoder<'_> {
                 block
             };
             let (colocated, colocated_block, change) =
-                context.colocated(second, address, width_in_mbs, inferred);
+                context.colocated(second, place, width_in_mbs, inferred);
             // Motion there: from list 0 if used, or else from list 1.
             let (col_list, (col_index, col_vector)) = match colocated.motion(0, colocated_block) {
                 (..0, _) => (1, colocated.motion(1, colocated_block)),
@@ -483,9 +506,20 @@ impl SliceDecoder<'_> {
         part: Partition,
     ) -> Result<()> {
         let width_in_mbs = self.picture.width_in_mbs;
+        let (x, y) = (address % width_in_mbs, address / width_in_mbs);
+        let stride = self.picture.stride(0);
+        // A field macroblock lies in the lines of its field.
+        let (y, lines) = match current.is_field {
+            false => (y, Lines { start: 0, stride }),
+            true => {
+                let start = y % 2 * stride;
+                let stride = 2 * stride;
+                (y / 2, Lines { start, stride })
+            }
+        };
         let area = Area {
-            x: address % width_in_mbs * 16 + part.x * 4,
-            y: address / width_in_mbs * 16 + part.y * 4,
+            x: x * 16 + part.x * 4,
+            y: y * 16 + part.y * 4,
             width: part.width * 4,
             height: part.height * 4,
         };
@@ -506,11 +540,10 @@ impl SliceDecoder<'_> {
         }
         let indices = [0, 1].map(|list| current.ref_idx[list][part.block_8x8()]);
         let weights = context.weights(indices);
-        let stride = self.picture.stride(0);
         inter::predict(
             &mut self.picture.planes,
             self.picture.bit_depths,
-            stride,
+            lines,
             area,
             sources,
             weights.as_ref(),
@@ -558,32 +591,38 @@ impl SliceContext {
     fn colocated<'a>(
         &self,
         second: &'a Reference,
-        address: usize,
+        (x, y): (usize, usize),
         width_in_mbs: usize,
         block: usize,
     ) -> (&'a Macroblock, usize, Change) {
         let picture = &second.view.picture;
-        let (x, y) = (address % width_in_mbs, address / width_in_mbs);
+        let at = |y: usize| y * width_in_mbs + x;
         // Only the outer rows of blocks matter, because streams with fields
         // always have `direct_8x8_inference_flag`.
         let half = block / 8;
+        // The block in a field macroblock that has the lines of a block in one
+        // half of a frame macroblock.
+        let in_field = (y % 2 * 2 + half) * 4 + block % 4;
+        let [top, bottom] = second.field_pocs.map(|poc| poc.abs_diff(self.poc));
+        let nearer = usize::from(top >= bottom);
         if second.view.is_field_of_frame() {
-            let address = (2 * y + half) * width_in_mbs + x;
-            let block = half * 8 + block % 4;
-            (picture.macroblock(address), block, Change::FrameToField)
-        } else if let Some([top, bottom]) = &second.fields {
-            let distance = |field: &Field| field.poc.abs_diff(self.poc);
-            let field = if distance(top) < distance(bottom) {
-                top
-            } else {
-                bottom
-            };
-            let address = y / 2 * width_in_mbs + x;
-            let block = (y % 2 * 2 + half) * 4 + block % 4;
-            let macroblock = field.picture.macroblock(address);
-            (macroblock, block, Change::FieldToFrame)
+            let first = picture.macroblock(at(2 * y));
+            if first.is_field {
+                let macroblock = picture.macroblock(at(2 * y + self.parity.unwrap_or(0)));
+                return (macroblock, block, Change::None);
+            }
+            let macroblock = picture.macroblock(at(2 * y + half));
+            (macroblock, half * 8 + block % 4, Change::FrameToField)
+        } else if let Some(fields) = &second.fields {
+            let macroblock = fields[nearer].macroblock(at(y / 2));
+            (macroblock, in_field, Change::FieldToFrame)
         } else {
-            (picture.macroblock(address), block, Change::None)
+            let macroblock = picture.macroblock(at(y));
+            if macroblock.is_field {
+                let macroblock = picture.macroblock(at(y / 2 * 2 + nearer));
+                return (macroblock, in_field, Change::FieldToFrame);
+            }
+            (macroblock, block, Change::None)
         }
     }
 }

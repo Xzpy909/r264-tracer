@@ -47,6 +47,7 @@ mod job;
 mod macroblock;
 mod motion;
 pub mod nal;
+mod neighbours;
 mod picture;
 pub mod pps;
 #[cfg(test)]

@@ -4,8 +4,9 @@ use crate::bits::BitReader;
 use crate::cabac::{self, Cabac, Contexts};
 use crate::error::{Error, Result};
 use crate::intra::{self, Available, Target};
+use crate::job::Slice;
+use crate::neighbours::{Neighbours, Usable};
 use crate::picture::{Kind, Macroblock, Picture};
-use crate::pps::Pps;
 use crate::sample::{Sample, grey, qp_offset, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
@@ -20,26 +21,27 @@ const BLOCK_ORDER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 
 /// Decodes the macroblocks of a slice into `picture`.
 ///
 /// Macroblocks decoded before an error stay in the picture.
-pub(crate) fn decode_slice(
-    picture: &mut Picture,
-    header: &SliceHeader,
-    pps: &Pps,
-    context: &SliceContext,
-    reader: BitReader,
-) -> Result<()> {
-    let slice = picture.add_slice(header, pps);
-    let qp = header.slice_qp;
-    let entropy = if pps.entropy_coding_mode_flag {
+pub(crate) fn decode_slice(picture: &mut Picture, slice: &Slice, reader: BitReader) -> Result<()> {
+    let header = &slice.header;
+    let number = picture.add_slice(header, &slice.pps);
+    let entropy = if slice.pps.entropy_coding_mode_flag {
         Entropy::Cabac(Cabac::new(reader, slice_contexts(header))?)
     } else {
         Entropy::Cavlc(reader)
     };
-    let mut decoder = SliceDecoder::new(picture, slice, context, entropy, qp);
-    let mut address = header.first_mb_in_slice as usize;
-    decoder.picture.make_room(address);
+    let mut decoder = SliceDecoder::new(picture, number, &slice.context, entropy, header.slice_qp);
+    decoder.field_contexts = slice.field_contexts.as_deref();
+    // How many macroblocks come first in decoding order.
+    let mut position = decoder.picture.start_of(header);
+    decoder.picture.make_room(position);
     loop {
-        let goes_on = decoder.next_macroblocks(&mut address)?;
-        decoder.picture.advance(address);
+        let goes_on = if decoder.picture.has_pairs {
+            decoder.next_pair(&mut position)?;
+            decoder.has_more_pairs()
+        } else {
+            decoder.next_macroblocks(&mut position)?
+        };
+        decoder.picture.advance(position);
         if !goes_on {
             return Ok(());
         }
@@ -58,12 +60,21 @@ pub(crate) fn slice_contexts(header: &SliceHeader) -> Contexts {
 pub(crate) struct SliceDecoder<'a> {
     pub picture: &'a mut Picture,
     slice: u32,
+    /// For the current macroblock.
     pub context: &'a SliceContext,
+    frame_context: &'a SliceContext,
+    /// For field macroblocks in a frame, the top field first.
+    pub field_contexts: Option<&'a [SliceContext; 2]>,
+    /// Whether the current macroblock is one of those.
+    is_field: bool,
     pub entropy: Entropy<'a>,
     /// `QPY` of the previous macroblock.
     pub qp: i8,
     /// Whether the previous macroblock had an `mb_qp_delta` other than 0.
     pub previous_qp_changed: bool,
+    /// What is left of `mb_skip_run`, which can end within a pair. `None`
+    /// before the next one has been read.
+    pub skip_run: Option<u32>,
 }
 
 /// Where the samples of a macroblock are in a plane.
@@ -74,16 +85,6 @@ struct Place {
     stride: usize,
     /// Bits per sample.
     depth: u8,
-}
-
-/// Addresses of the neighbouring macroblocks that belong to the same slice
-/// (clause 6.4.9): left, above, above right and above left.
-#[derive(Clone, Copy)]
-pub(crate) struct Neighbours {
-    pub a: Option<usize>,
-    pub b: Option<usize>,
-    pub c: Option<usize>,
-    pub d: Option<usize>,
 }
 
 /// Transform coefficient levels of a macroblock in scanning order.
@@ -120,9 +121,13 @@ impl<'a> SliceDecoder<'a> {
             picture,
             slice,
             context,
+            frame_context: context,
+            field_contexts: None,
+            is_field: false,
             entropy,
             qp,
             previous_qp_changed: false,
+            skip_run: None,
         }
     }
 
@@ -153,34 +158,122 @@ impl<'a> SliceDecoder<'a> {
         })
     }
 
-    fn neighbours(&self, address: usize) -> Neighbours {
-        let width = self.picture.width_in_mbs;
-        let x = address % width;
-        let find = |inside: bool, distance: usize| {
-            let other = address.checked_sub(distance).filter(|_| inside)?;
-            (self.picture.macroblocks[other].slice == Some(self.slice)).then_some(other)
+    /// Decodes the next two macroblocks of a frame in which each pair can
+    /// consist of field or of frame macroblocks.
+    pub fn next_pair(&mut self, position: &mut usize) -> Result<()> {
+        if *position >= self.picture.macroblocks.len() {
+            return Err(Error::Invalid("macroblock address"));
+        }
+        let [top, bottom] = [0, 1].map(|i| self.picture.address(*position + i));
+        let is_there = |address: usize| self.picture.macroblocks[address].slice.is_some();
+        if is_there(top) || is_there(bottom) {
+            return Err(Error::Invalid("macroblock coded twice"));
+        }
+        // The kind of the pair may come late or not at all. Until then it
+        // counts as the same as the one beside it.
+        let (left, above) = self.pairs_beside(top);
+        let inferred = left.or(above).unwrap_or(false);
+        self.select(top, inferred);
+        let is_top_skipped = self.is_skipped(top)?;
+        let mut is_bottom_skipped = false;
+        if is_top_skipped {
+            self.select(bottom, inferred);
+            is_bottom_skipped = self.is_skipped(bottom)?;
+        }
+        let is_field = if is_top_skipped && is_bottom_skipped {
+            inferred
+        } else {
+            self.field_flag(left, above)?
         };
-        Neighbours {
-            a: find(x > 0, 1),
-            b: find(true, width),
-            c: find(x + 1 < width, width - 1),
-            d: find(x > 0, width + 1),
+        for address in [top, bottom] {
+            self.picture.macroblocks[address].is_field = is_field;
+        }
+
+        let decode = |is_skipped: bool| match is_skipped {
+            true => SliceDecoder::skipped_macroblock,
+            false => SliceDecoder::macroblock,
+        };
+        self.select(top, is_field);
+        self.decode_at(top, decode(is_top_skipped))?;
+        *position += 1;
+        self.select(bottom, is_field);
+        if !is_top_skipped {
+            is_bottom_skipped = self.is_skipped(bottom)?;
+        }
+        self.decode_at(bottom, decode(is_bottom_skipped))?;
+        *position += 1;
+        Ok(())
+    }
+
+    /// Whether the slice goes on after a pair.
+    fn has_more_pairs(&mut self) -> bool {
+        match &mut self.entropy {
+            Entropy::Cavlc(reader) => {
+                self.skip_run.is_some_and(|run| run > 0) || reader.more_rbsp_data()
+            }
+            Entropy::Cabac(cabac) => !cabac.terminate(),
         }
     }
 
-    /// Those of the neighbours that intra prediction may use samples of.
-    fn intra_neighbours(&self, neighbours: &Neighbours) -> Neighbours {
-        let usable = |neighbour: Option<usize>| {
-            neighbour.filter(|&address| {
-                !self.context.constrained_intra_pred || self.picture.macroblocks[address].is_intra()
-            })
+    /// Whether the pairs on the left and above consist of field macroblocks, if
+    /// they are in the same slice.
+    fn pairs_beside(&self, top: usize) -> (Option<bool>, Option<bool>) {
+        // For a frame macroblock at the top, these belong to the two pairs.
+        let neighbours = Neighbours::new(self.picture, self.slice, top, false);
+        let beside = neighbours.macroblocks_beside(self.picture);
+        (
+            beside.left.map(|mb| mb.is_field),
+            beside.above.map(|mb| mb.is_field),
+        )
+    }
+
+    /// Prepares for a macroblock in a frame with pairs.
+    fn select(&mut self, address: usize, is_field: bool) {
+        let parity = address / self.picture.width_in_mbs % 2;
+        self.is_field = is_field;
+        self.context = match self.field_contexts {
+            Some(contexts) if is_field => &contexts[parity],
+            _ => self.frame_context,
         };
-        Neighbours {
-            a: usable(neighbours.a),
-            b: usable(neighbours.b),
-            c: usable(neighbours.c),
-            d: usable(neighbours.d),
+    }
+
+    /// Whether the next macroblock is skipped.
+    fn is_skipped(&mut self, address: usize) -> Result<bool> {
+        if self.context.slice_type == SliceType::I {
+            return match &self.entropy {
+                Entropy::Cavlc(reader) if !reader.more_rbsp_data() => Err(Error::UnexpectedEnd),
+                _ => Ok(false),
+            };
         }
+        let Entropy::Cavlc(reader) = &mut self.entropy else {
+            return Ok(self.skip_flag(&self.neighbours(address)));
+        };
+        let run = match self.skip_run {
+            Some(run) => run,
+            None => reader.ue()?,
+        };
+        self.skip_run = run.checked_sub(1);
+        if run == 0 && !reader.more_rbsp_data() {
+            return Err(Error::UnexpectedEnd);
+        }
+        Ok(run > 0)
+    }
+
+    fn neighbours(&self, address: usize) -> Neighbours {
+        Neighbours::new(self.picture, self.slice, address, self.is_field)
+    }
+
+    /// A macroblock without anything in it yet.
+    fn new_macroblock(&self) -> Macroblock {
+        Macroblock {
+            is_field: self.is_field,
+            ..Macroblock::new(Some(self.slice))
+        }
+    }
+
+    /// Whether intra prediction may use samples of a neighbour.
+    fn is_usable(&self, address: usize) -> bool {
+        !self.context.constrained_intra_pred || self.picture.macroblocks[address].is_intra()
     }
 
     /// Decodes a macroblock with `decode` and stores it.
@@ -217,7 +310,7 @@ impl<'a> SliceDecoder<'a> {
     /// Reconstructs a P_Skip or B_Skip macroblock.
     pub fn skipped_macroblock(&mut self, address: usize) -> Result<Macroblock> {
         let neighbours = self.neighbours(address);
-        let mut current = Macroblock::new(Some(self.slice));
+        let mut current = self.new_macroblock();
         current.kind = Kind::Skipped;
         current.qp = self.qp;
         self.previous_qp_changed = false;
@@ -238,7 +331,7 @@ impl<'a> SliceDecoder<'a> {
     /// `macroblock_layer()`, followed by reconstruction.
     pub fn macroblock(&mut self, address: usize) -> Result<Macroblock> {
         let neighbours = self.neighbours(address);
-        let mut current = Macroblock::new(Some(self.slice));
+        let mut current = self.new_macroblock();
         let mb_type = self.mb_type(&neighbours)?;
         // In P and B slices the inter types come first.
         let inter_types = match self.context.slice_type {
@@ -259,7 +352,7 @@ impl<'a> SliceDecoder<'a> {
                 current.transform_8x8 = self.transform_8x8_flag(&neighbours)?;
             }
             let levels = self.levels(&neighbours, &mut current, LumaMode::Inter)?;
-            self.reconstruct_luma(address, &neighbours, &current, &levels, LumaMode::Inter)?;
+            self.reconstruct_luma(address, None, &current, &levels, LumaMode::Inter)?;
             self.reconstruct_chroma(address, &current, &levels);
             return Ok(current);
         };
@@ -273,7 +366,7 @@ impl<'a> SliceDecoder<'a> {
             return Ok(current);
         }
 
-        let usable = self.intra_neighbours(&neighbours);
+        let usable = Usable::new(&neighbours, |other| self.is_usable(other));
         let mode = if mb_type == 0 {
             current.transform_8x8 =
                 self.context.transform_8x8_mode && self.transform_8x8_flag(&neighbours)?;
@@ -283,8 +376,7 @@ impl<'a> SliceDecoder<'a> {
                 (Kind::Intra4x4, LumaMode::Intra4x4)
             };
             current.kind = kind;
-            // Neighbours that cannot be used count as not available here too.
-            self.intra_modes(&usable, &mut current)?;
+            self.intra_modes(&neighbours, &mut current)?;
             mode
         } else {
             current.kind = Kind::Intra16x16;
@@ -301,7 +393,7 @@ impl<'a> SliceDecoder<'a> {
             return Err(Error::Invalid("chroma in a stream without it"));
         }
         let levels = self.levels(&neighbours, &mut current, mode)?;
-        self.reconstruct_luma(address, &usable, &current, &levels, mode)?;
+        self.reconstruct_luma(address, Some(&usable), &current, &levels, mode)?;
         if self.context.has_chroma {
             self.predict_chroma(address, &usable, current.intra_chroma_mode)?;
         }
@@ -346,7 +438,7 @@ impl<'a> SliceDecoder<'a> {
         let (cb, cr) = chroma.split_at(64);
         for (plane, samples) in [luma, cb, cr].into_iter().enumerate() {
             let size = if plane == 0 { 16 } else { 8 };
-            let (at, stride) = self.picture.origin(address, plane);
+            let Place { at, stride, .. } = self.place(address, plane);
             with_planes!(&mut self.picture.planes, planes => {
                 for (y, row) in samples.chunks_exact(size).enumerate() {
                     let to = &mut planes[plane][at + y * stride..][..size];
@@ -364,10 +456,12 @@ impl<'a> SliceDecoder<'a> {
     fn intra_modes(&mut self, neighbours: &Neighbours, current: &mut Macroblock) -> Result<()> {
         let step = if current.transform_8x8 { 4 } else { 1 };
         for blocks in BLOCK_ORDER.chunks_exact(step) {
-            let beside = self.beside(neighbours, current, blocks[0], 4, |mb, block| {
-                mb.intra_modes[block]
+            // Neighbours that cannot be used count as not available here too.
+            let is_constrained = self.context.constrained_intra_pred;
+            let beside = neighbours.beside(self.picture, current, blocks[0], 4, |mb, block| {
+                (!is_constrained || mb.is_intra()).then_some(mb.intra_modes[block])
             });
-            let predicted = match (beside.left, beside.above) {
+            let predicted = match (beside.left.flatten(), beside.above.flatten()) {
                 (Some(left), Some(above)) => left.min(above),
                 _ => 2,
             };
@@ -442,7 +536,7 @@ impl<'a> SliceDecoder<'a> {
     fn reconstruct_luma(
         &mut self,
         address: usize,
-        neighbours: &Neighbours,
+        usable: Option<&Usable>,
         current: &Macroblock,
         levels: &Levels,
         mode: LumaMode,
@@ -450,11 +544,11 @@ impl<'a> SliceDecoder<'a> {
         let place = self.place(address, 0);
         let context = self.context;
         with_planes!(&mut self.picture.planes, planes => {
-            reconstruct_luma(&mut planes[0], place, neighbours, current, context, levels, mode)
+            reconstruct_luma(&mut planes[0], place, usable, current, context, levels, mode)
         })
     }
 
-    fn predict_chroma(&mut self, address: usize, neighbours: &Neighbours, mode: u8) -> Result<()> {
+    fn predict_chroma(&mut self, address: usize, usable: &Usable, mode: u8) -> Result<()> {
         for plane in 1..3 {
             let Place { at, stride, depth } = self.place(address, plane);
             with_planes!(&mut self.picture.planes, planes => {
@@ -464,7 +558,7 @@ impl<'a> SliceDecoder<'a> {
                     stride,
                     depth,
                 };
-                intra::predict_chroma(&mut target, mode, neighbours.available())
+                intra::predict_chroma(&mut target, mode, usable.whole(), usable.left)
             })?;
         }
         Ok(())
@@ -483,7 +577,7 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn place(&self, address: usize, plane: usize) -> Place {
-        let (at, stride) = self.picture.origin(address, plane);
+        let (at, stride) = self.picture.lines_of(address, plane);
         Place {
             at,
             stride,
@@ -492,12 +586,12 @@ impl<'a> SliceDecoder<'a> {
     }
 }
 
-/// Predicts the luma samples of intra macroblocks, using `neighbours`, and
-/// adds the residual.
+/// Predicts the luma samples of intra macroblocks and adds the residual.
+/// Only inter macroblocks can do without `usable`.
 fn reconstruct_luma<S: Sample>(
     plane: &mut [S],
     place: Place,
-    neighbours: &Neighbours,
+    usable: Option<&Usable>,
     current: &Macroblock,
     context: &SliceContext,
     levels: &Levels,
@@ -515,8 +609,8 @@ fn reconstruct_luma<S: Sample>(
         for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
             let block = BLOCK_ORDER[i * 4];
             let at = origin + block / 4 * 4 * stride + block % 4 * 4;
-            if mode == LumaMode::Intra8x8 {
-                let (available, top_right) = neighbours.of_block(i % 2 * 2, i / 2 * 2, 2);
+            if let Some(usable) = usable {
+                let (available, top_right) = usable.of_block(i % 2 * 2, i / 2 * 2, 2);
                 let mut target = Target {
                     plane,
                     at,
@@ -536,36 +630,36 @@ fn reconstruct_luma<S: Sample>(
     }
     let scale = &context.level_scale.scale_4x4[3 * kind];
     let mut dc = None;
-    if let LumaMode::Intra16x16(mode) = mode {
+    if let (LumaMode::Intra16x16(mode), Some(usable)) = (mode, usable) {
         let mut target = Target {
             plane,
             at: origin,
             stride,
             depth,
         };
-        intra::predict_16x16(&mut target, mode, neighbours.available())?;
+        intra::predict_16x16(&mut target, mode, usable.whole())?;
         dc = Some(luma_dc(&levels.luma_dc, context.scan, scale, qp));
     }
     for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
         let (x, y) = (block % 4, block / 4);
         let at = origin + y * 4 * stride + x * 4;
         let mut coeffs = [0; 16];
-        let has_residual = match dc {
-            Some(dc) => {
+        let has_residual = match (dc, usable) {
+            (Some(dc), _) => {
                 if current.total_coeff[block] > 0 {
                     scale_4x4(&levels[..15], 1, context.scan, scale, qp, &mut coeffs);
                 }
                 coeffs[0] = dc[block];
                 dc[block] != 0 || current.total_coeff[block] > 0
             }
-            None if mode == LumaMode::Inter => {
+            (None, None) => {
                 if current.total_coeff[block] > 0 {
                     scale_4x4(levels, 0, context.scan, scale, qp, &mut coeffs);
                 }
                 current.total_coeff[block] > 0
             }
-            None => {
-                let (available, top_right) = neighbours.of_block(x, y, 1);
+            (None, Some(usable)) => {
+                let (available, top_right) = usable.of_block(x, y, 1);
                 let mut target = Target {
                     plane,
                     at,
@@ -624,12 +718,13 @@ fn add_chroma<S: Sample>(
     }
 }
 
-impl Neighbours {
-    fn available(&self) -> Available {
+impl Usable {
+    /// For blocks of the size of the macroblock.
+    fn whole(&self) -> Available {
         Available {
-            left: self.a.is_some(),
-            top: self.b.is_some(),
-            top_left: self.d.is_some(),
+            left: self.left == [true; 2],
+            top: self.above,
+            top_left: self.above_left,
         }
     }
 
@@ -638,18 +733,19 @@ impl Neighbours {
     /// size are in units of 4x4 blocks.
     fn of_block(&self, x: usize, y: usize, size: usize) -> (Available, bool) {
         let available = Available {
-            left: x > 0 || self.a.is_some(),
-            top: y > 0 || self.b.is_some(),
+            left: x > 0 || self.left[y / 2],
+            top: y > 0 || self.above,
             top_left: match (x, y) {
-                (0, 0) => self.d.is_some(),
-                (0, _) => self.a.is_some(),
-                (_, 0) => self.b.is_some(),
+                (0, 0) => self.above_left,
+                (0, 2) => self.left_middle,
+                (0, _) => self.left[y / 2],
+                (_, 0) => self.above,
                 _ => true,
             },
         };
         let top_right = match (x + size, y) {
-            (4, 0) => self.c.is_some(),
-            (_, 0) => self.b.is_some(),
+            (4, 0) => self.above_right,
+            (_, 0) => self.above,
             (4, _) => false,
             // Within the macroblock, only the block that starts the next 8x8
             // block comes later.

@@ -312,15 +312,19 @@ pub(crate) fn predict_16x16<S: Sample>(
 }
 
 /// Chroma prediction for 4:2:0 (clause 8.3.4).
+///
+/// `left` tells for the upper and the lower half whether the samples on the
+/// left are available. Between field and frame macroblocks it can be one half.
 pub(crate) fn predict_chroma<S: Sample>(
     target: &mut Target<S>,
     mode: u8,
     available: Available,
+    left: [bool; 2],
 ) -> Result<()> {
     match mode {
         0 => {
             for (x, y) in [(0, 0), (4, 0), (0, 4), (4, 4)] {
-                let Available { left, top, .. } = available;
+                let (left, top) = (left[y / 4], available.top);
                 // Off the diagonal, only the nearer edge counts if it can.
                 let (use_left, use_top) = match (x, y) {
                     (4, 0) if top => (false, true),
@@ -372,7 +376,9 @@ mod tests {
         };
         check(4, 9, &|t, mode| predict_4x4(t, mode, ALL, true).unwrap());
         check(8, 9, &|t, mode| predict_8x8(t, mode, ALL, true).unwrap());
-        check(8, 4, &|t, mode| predict_chroma(t, mode, ALL).unwrap());
+        check(8, 4, &|t, mode| {
+            predict_chroma(t, mode, ALL, [true; 2]).unwrap()
+        });
         check(16, 4, &|t, mode| predict_16x16(t, mode, ALL).unwrap());
     }
 
@@ -398,7 +404,10 @@ mod tests {
         }
         for mode in 0..4 {
             assert_eq!(predict_16x16(&mut target, mode, none).is_ok(), mode == 2);
-            assert_eq!(predict_chroma(&mut target, mode, none).is_ok(), mode == 0);
+            assert_eq!(
+                predict_chroma(&mut target, mode, none, [false; 2]).is_ok(),
+                mode == 0
+            );
         }
         assert!(plane[..4].iter().all(|&s| s == 512));
     }

@@ -292,13 +292,17 @@ impl Decoder {
                 self.timestamp,
             )
         });
-        let poc = picture.order_count.frame();
-        let references = self.dpb.reference_lists(&sps, &header, picture.order_count);
-        let context = SliceContext::new(&sps, &pps, &header, references, poc);
+        let order_count = picture.order_count;
+        let references = self.dpb.reference_lists(&sps, &header, order_count);
+        let context = SliceContext::new(&sps, &pps, &header, references, order_count);
+        let field_contexts = picture
+            .has_pairs
+            .then(|| Box::new(context.for_fields(order_count)));
         let slice = Slice {
             header,
             pps,
             context,
+            field_contexts,
             rbsp: nal.rbsp,
             start,
         };
@@ -313,10 +317,6 @@ impl Decoder {
 /// Whether the decoder has every feature the parameter sets ask for.
 fn check_supported(sps: &Sps, pps: &Pps) -> Result<()> {
     let missing = [
-        (
-            sps.mb_adaptive_frame_field_flag,
-            "macroblock-adaptive frame/field coding",
-        ),
         (sps.chroma_format_idc > 1, "chroma formats besides 4:2:0"),
         (
             sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,

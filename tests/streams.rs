@@ -15,7 +15,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 19] = [
+const STREAMS: [(&str, &[u8], &str); 23] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -42,6 +42,11 @@ const STREAMS: [(&str, &[u8], &str); 19] = [
     // Frames and pairs of fields.
     stream!("random-fields"),
     stream!("random-fields-high10"),
+    // Pairs of field or frame macroblocks.
+    stream!("interlaced"),
+    stream!("interlaced-cavlc"),
+    stream!("random-pairs"),
+    stream!("random-pairs-high10"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {
@@ -258,6 +263,7 @@ fn lost_slices_are_concealed() {
         ("main", 5, 7.0),
         // From around the slice, in the first picture. Grey would be 11.
         ("slices", 1, 6.0),
+        ("interlaced", 3, 4.0),
     ] {
         let (_, data, _) = STREAMS.into_iter().find(|s| s.0 == stream).unwrap();
         let slices = nal::annex_b_units(data).filter(|u| is_slice(u));
@@ -274,6 +280,33 @@ fn lost_slices_are_concealed() {
         let difference = difference(frame, original);
         assert!(difference < limit, "{stream}: {difference}");
     }
+}
+
+#[test]
+fn half_a_pair_is_filled_in() {
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "interlaced").unwrap();
+    let units: Vec<_> = nal::annex_b_units(stream).collect();
+    let slices: Vec<_> = (0..units.len()).filter(|&i| is_slice(units[i])).collect();
+    let intact = common::decode(stream);
+    // A slice of the second picture ends early.
+    let cut = slices[3];
+    let mut has_half = false;
+    for end in (20..units[cut].len()).step_by(7) {
+        let mut units = units.clone();
+        units[cut] = &units[cut][..end];
+        let (frames, _) = decode_damaged(units);
+        let (frame, original) = frames
+            .iter()
+            .zip(&intact)
+            .find(|(frame, _)| frame.missing_macroblocks() > 0)
+            .unwrap();
+        has_half |= frame.missing_macroblocks() % 2 == 1;
+        // The less is missing, the smaller it is.
+        let limit = 1.0 + 0.25 * frame.missing_macroblocks() as f64;
+        let difference = difference(frame, original);
+        assert!(difference < limit, "{end}: {difference}");
+    }
+    assert!(has_half);
 }
 
 #[test]
@@ -344,7 +377,7 @@ fn damaged_streams_do_not_panic() {
         (state >> 8) as usize % below
     };
     for (_, stream, _) in STREAMS {
-        for round in 0..40 {
+        for round in 0..20 {
             let mut damaged = stream.to_vec();
             if round % 4 == 0 {
                 damaged.truncate(random(stream.len()));

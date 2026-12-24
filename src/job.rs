@@ -20,6 +20,8 @@ pub(crate) struct Slice {
     pub header: SliceHeader,
     pub pps: Arc<Pps>,
     pub context: SliceContext,
+    /// For field macroblocks in a frame, the top field first.
+    pub field_contexts: Option<Box<[SliceContext; 2]>>,
     pub rbsp: Vec<u8>,
     /// Position of the slice data in bits.
     pub start: usize,
@@ -29,7 +31,7 @@ impl Slice {
     pub fn decode(&self, picture: &mut Picture) -> Result<()> {
         let mut reader = BitReader::new(&self.rbsp);
         reader.skip(self.start as u32)?;
-        macroblock::decode_slice(picture, &self.header, &self.pps, &self.context, reader)
+        macroblock::decode_slice(picture, self, reader)
     }
 }
 
@@ -88,15 +90,15 @@ impl Job {
             references,
             frame,
         } = self;
-        let first = |slice: &Slice| slice.header.first_mb_in_slice as usize;
-        if slices
-            .windows(2)
-            .all(|pair| first(&pair[0]) < first(&pair[1]))
-        {
+        let starts: Vec<_> = slices
+            .iter()
+            .map(|slice| picture.start_of(&slice.header))
+            .collect();
+        if starts.windows(2).all(|pair| pair[0] < pair[1]) {
             picture.publish_early();
         }
         for (i, slice) in slices.iter().enumerate() {
-            picture.start_slice(first(slice), slices.get(i + 1).map(first));
+            picture.start_slice(starts[i], starts.get(i + 1).copied());
             // Errors show in the frame, as missing macroblocks.
             let _ = slice.decode(&mut picture);
         }

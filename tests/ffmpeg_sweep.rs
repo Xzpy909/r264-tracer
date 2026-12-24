@@ -15,7 +15,7 @@ const SOURCES: [&str; 4] = [
     "testsrc2=size=176x144:rate=5",
     "mandelbrot=size=208x112:rate=5:start_scale=0.5",
     // Not a multiple of 16, so the frames are cropped.
-    "testsrc2=size=150x86:rate=5,noise=alls=40:allf=t",
+    "testsrc2=size=150x88:rate=5,noise=alls=40:allf=t",
     // Noise only, for large levels and I_PCM.
     "color=gray:size=64x48:rate=5,noise=alls=100:allf=t",
 ];
@@ -131,6 +131,37 @@ const HIGH_10: [(u32, &str); 9] = [
     ),
 ];
 
+/// Interlaced video for the High profile, where x264 chooses between field and
+/// frame macroblocks for each pair. With constrained intra prediction and P
+/// slices, it makes streams that are not valid.
+const INTERLACED: [(u32, &str); 13] = [
+    (3, "keyint=1:partitions=all"),
+    (3, "keyint=1:cabac=0:slices=2"),
+    (3, "keyint=1:constrained-intra=1:partitions=all"),
+    (3, "keyint=1:constrained-intra=1:cabac=0:cqm=jvt"),
+    (8, "bframes=0:ref=3:partitions=all:subme=9"),
+    (8, "bframes=0:ref=3:cabac=0:weightp=2"),
+    (8, "bframes=3:b-adapt=0:ref=3:direct=spatial:partitions=all"),
+    (
+        8,
+        "bframes=3:b-adapt=0:ref=3:direct=temporal:partitions=all",
+    ),
+    (
+        8,
+        "bframes=3:b-adapt=0:ref=4:direct=spatial:cabac=0:slices=2",
+    ),
+    (8, "bframes=3:b-adapt=0:ref=4:direct=temporal:cabac=0"),
+    (8, "bframes=3:b-adapt=0:b-pyramid=normal:weightb=1:subme=9"),
+    (
+        8,
+        "bframes=2:b-adapt=0:sliced-threads=1:threads=2:deblock=3,3",
+    ),
+    (
+        8,
+        "bframes=2:b-adapt=0:aq-mode=2:aq-strength=3:no-dct-decimate=1",
+    ),
+];
+
 #[test]
 #[ignore = "needs ffmpeg with libx264"]
 fn matches_ffmpeg() {
@@ -156,6 +187,13 @@ fn matches_ffmpeg() {
                             continue;
                         }
                         compare(source, frames, qp, "high10", options, &path);
+                    }
+                    let source = format!("{source},tinterlace=interleave_top");
+                    for (frames, options) in INTERLACED {
+                        for order in ["tff", "bff"] {
+                            let options = format!("{order}=1:{options}");
+                            compare(&source, frames, qp, "high", &options, &path);
+                        }
                     }
                 }
             });

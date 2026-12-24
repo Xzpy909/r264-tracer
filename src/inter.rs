@@ -39,26 +39,34 @@ pub(crate) struct Weights {
     pub factors: [[(i16, i8); 3]; 2],
 }
 
+/// Where the lines of the current picture are in its luma plane. In the chroma
+/// planes both numbers are half as large.
+#[derive(Clone, Copy)]
+pub(crate) struct Lines {
+    /// Index of the first sample. Of a frame, only one field may be meant.
+    pub start: usize,
+    pub stride: usize,
+}
+
 /// Predicts an area of all three planes from one or two reference pictures.
-/// `luma_stride` is that of the luma planes; the chroma stride is half of it.
 /// Without `weights` two predictions are averaged.
 pub(crate) fn predict(
     planes: &mut Planes,
     depths: BitDepths,
-    luma_stride: usize,
+    lines: Lines,
     area: Area,
     sources: [Option<Prediction>; 2],
     weights: Option<&Weights>,
 ) {
     with_planes!(planes, planes => {
-        predict_planes(planes, depths, luma_stride, area, sources, weights);
+        predict_planes(planes, depths, lines, area, sources, weights);
     });
 }
 
 fn predict_planes<S: Sample>(
     planes: &mut [Vec<S>; 3],
     depths: BitDepths,
-    luma_stride: usize,
+    lines: Lines,
     area: Area,
     sources: [Option<Prediction>; 2],
     weights: Option<&Weights>,
@@ -71,7 +79,7 @@ fn predict_planes<S: Sample>(
             width: area.width >> shift,
             height: area.height >> shift,
         };
-        let stride = luma_stride >> shift;
+        let stride = lines.stride >> shift;
         let depth = depths.of_plane(plane);
         let weights = weights.map(|w| PlaneWeights {
             log2_denominator: w.log2_denominators[shift],
@@ -94,7 +102,7 @@ fn predict_planes<S: Sample>(
                 (plane_of(picture), vector)
             })
         });
-        let target = &mut samples[area.y * stride + area.x..];
+        let target = &mut samples[(lines.start >> shift) + area.y * stride + area.x..];
         match (area.width, plane) {
             (16, 0) => {
                 predict_plane::<S, 16>(target, stride, area, sources, weights, luma::<S, 16>)

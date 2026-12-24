@@ -1,7 +1,7 @@
 //! Fills in macroblocks that were lost. The specification leaves open how.
 
 use crate::dpb::Reference;
-use crate::inter::{self, Area, MotionVector};
+use crate::inter::{self, Area, Lines, MotionVector};
 use crate::picture::{Macroblock, Picture};
 use crate::sample::{Sample, with_planes};
 use crate::shared::View;
@@ -21,15 +21,18 @@ pub(crate) fn conceal(picture: &mut Picture, references: &[Reference]) {
     if !picture.macroblocks.iter().any(is_missing) {
         return;
     }
-    let references = match references.first() {
-        Some(nearest) if !is_new_scene(picture, &nearest.view) => references,
-        _ => &[],
-    };
     let mut is_known: Vec<_> = picture
         .macroblocks
         .iter()
         .map(|mb| !is_missing(mb))
         .collect();
+    if picture.has_pairs {
+        complete_pairs(picture, &mut is_known);
+    }
+    let references = match references.first() {
+        Some(nearest) if !is_new_scene(picture, &nearest.view) => references,
+        _ => &[],
+    };
     for address in 0..is_known.len() {
         if !is_known[address] {
             let around = Around::new(picture, &is_known, address);
@@ -40,6 +43,45 @@ pub(crate) fn conceal(picture: &mut Picture, references: &[Reference]) {
             }
             is_known[address] = true;
         }
+    }
+}
+
+/// Where a pair has only one of two field macroblocks, fills in the lines of the
+/// other with copies of those next to them. After that, no missing macroblock
+/// is a field macroblock.
+fn complete_pairs(picture: &mut Picture, is_known: &mut [bool]) {
+    let width = picture.width_in_mbs;
+    for top in (0..is_known.len()).filter(|address| address / width % 2 == 0) {
+        let (known, missing) = match (is_known[top], is_known[top + width]) {
+            (true, true) => continue,
+            (true, false) => (top, top + width),
+            (false, true) => (top + width, top),
+            (false, false) => {
+                for address in [top, top + width] {
+                    picture.macroblocks[address] = Macroblock::new(None);
+                }
+                continue;
+            }
+        };
+        if !picture.macroblocks[known].is_field {
+            continue;
+        }
+        for plane in 0..3 {
+            let size = if plane == 0 { 16 } else { 8 };
+            let (from, stride) = picture.lines_of(known, plane);
+            let (to, _) = picture.lines_of(missing, plane);
+            with_planes!(&mut picture.planes, planes => {
+                for y in 0..size {
+                    let from = from + y * stride;
+                    planes[plane].copy_within(from..from + size, to + y * stride);
+                }
+            });
+        }
+        picture.macroblocks[missing] = Macroblock {
+            slice: None,
+            ..picture.macroblocks[known].clone()
+        };
+        is_known[missing] = true;
     }
 }
 
@@ -138,10 +180,11 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[Re
         height: 16,
     };
     let stride = picture.stride(0);
+    let lines = Lines { start: 0, stride };
     let mut predict = |(reference, vector): (&Reference, MotionVector)| {
         let sources = [Some((&reference.view, vector, 0)), None];
         let planes = &mut picture.planes;
-        inter::predict(planes, picture.bit_depths, stride, area, sources, None);
+        inter::predict(planes, picture.bit_depths, lines, area, sources, None);
         with_planes!(planes, planes => mismatch(&planes[0], stride, area, around))
     };
     let mut best = candidates[0];
