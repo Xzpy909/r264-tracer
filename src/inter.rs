@@ -1,4 +1,5 @@
-//! Inter prediction: fractional sample interpolation (clause 8.4.2.2).
+//! Inter prediction: fractional sample interpolation (clause 8.4.2.2) and
+//! weighting (8.4.2.3).
 
 use crate::frame::Planes;
 
@@ -26,14 +27,97 @@ const SOURCE_STRIDE: usize = 16 + MARGIN;
 type Source = [u8; SOURCE_STRIDE * SOURCE_STRIDE];
 type Block = [u8; 256];
 
-/// Predicts an area of all three planes from a reference picture.
+/// Weights for the predictions from list 0 and 1.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Weights {
+    /// `logWD` for luma and chroma.
+    pub log2_denominators: [u8; 2],
+    /// For each list: (weight, offset) for Y, Cb and Cr.
+    pub factors: [[(i16, i8); 3]; 2],
+}
+
+/// Predicts an area of all three planes from one or two reference pictures.
 /// `luma_stride` is that of the luma planes; the chroma stride is half of it.
+/// Without `weights` two predictions are averaged.
 pub(crate) fn predict(
-    planes: &mut [Vec<u8>; 3],
+    planes: &mut Planes,
+    luma_stride: usize,
+    area: Area,
+    sources: [Option<(&Planes, MotionVector)>; 2],
+    weights: Option<&Weights>,
+) {
+    let mut predictions = [[[0; 256]; 3]; 2];
+    for (blocks, source) in predictions.iter_mut().zip(sources) {
+        if let Some((reference, vector)) = source {
+            predict_from(reference, luma_stride, area, vector, blocks);
+        }
+    }
+    let [first, second] = &mut predictions;
+    for (plane, samples) in planes.iter_mut().enumerate() {
+        let shift = usize::from(plane > 0);
+        let (first, second) = (&mut first[plane], &mut second[plane]);
+        let weights = weights.map(|w| {
+            let factors = [0, 1].map(|list| w.factors[list][plane]);
+            (w.log2_denominators[shift], factors)
+        });
+        let block = match (sources, weights) {
+            ([Some(_), Some(_)], None) => {
+                for (a, b) in first.iter_mut().zip(second) {
+                    *a = a.midpoint(*b) + ((*a ^ *b) & 1);
+                }
+                first
+            }
+            ([Some(_), Some(_)], Some((log2_denominator, factors))) => {
+                weight_two(first, second, log2_denominator, factors);
+                first
+            }
+            ([only_first, _], weights) => {
+                let (list, block) = match only_first {
+                    Some(_) => (0, first),
+                    None => (1, second),
+                };
+                if let Some((log2_denominator, factors)) = weights {
+                    weight_one(block, log2_denominator, factors[list]);
+                }
+                block
+            }
+        };
+        let area = Area {
+            x: area.x >> shift,
+            y: area.y >> shift,
+            width: area.width >> shift,
+            height: area.height >> shift,
+        };
+        store(samples, luma_stride >> shift, area, block);
+    }
+}
+
+fn weight_one(block: &mut Block, log2_denominator: u8, (weight, offset): (i16, i8)) {
+    let rounding = (1 << log2_denominator) >> 1;
+    for sample in block {
+        let weighted = (i32::from(*sample) * i32::from(weight) + rounding) >> log2_denominator;
+        *sample = clip(weighted + i32::from(offset));
+    }
+}
+
+fn weight_two(first: &mut Block, second: &Block, log2_denominator: u8, factors: [(i16, i8); 2]) {
+    let [(weight_0, offset_0), (weight_1, offset_1)] =
+        factors.map(|(weight, offset)| (i32::from(weight), i32::from(offset)));
+    let offset = (offset_0 + offset_1 + 1) >> 1;
+    for (a, b) in first.iter_mut().zip(second) {
+        let sum = i32::from(*a) * weight_0 + i32::from(*b) * weight_1;
+        let rounded = (sum + (1 << log2_denominator)) >> (log2_denominator + 1);
+        *a = clip(rounded + offset);
+    }
+}
+
+/// Predicts the blocks of all three planes from one picture.
+fn predict_from(
     reference: &Planes,
     luma_stride: usize,
     area: Area,
     vector: MotionVector,
+    blocks: &mut [Block; 3],
 ) {
     let (mv_x, mv_y) = (i32::from(vector.x), i32::from(vector.y));
     let mut source = [0; SOURCE_STRIDE * SOURCE_STRIDE];
@@ -46,15 +130,13 @@ pub(crate) fn predict(
         area.height + MARGIN,
         &mut source,
     );
-    let mut block = [0; 256];
     interpolate_luma(
         &source,
         area.width,
         area.height,
         (mv_x & 3, mv_y & 3),
-        &mut block,
+        &mut blocks[0],
     );
-    store(&mut planes[0], luma_stride, area, &block);
 
     let stride = luma_stride / 2;
     let area = Area {
@@ -73,8 +155,7 @@ pub(crate) fn predict(
             area.height + 1,
             &mut source,
         );
-        interpolate_chroma(&source, area, (mv_x & 7, mv_y & 7), &mut block);
-        store(&mut planes[plane], stride, area, &block);
+        interpolate_chroma(&source, area, (mv_x & 7, mv_y & 7), &mut blocks[plane]);
     }
 }
 

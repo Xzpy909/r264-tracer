@@ -1,75 +1,60 @@
-//! Slice data and macroblocks of I and P slices (clause 7.3.4 and 7.3.5).
+//! Slice data and macroblocks (clause 7.3.4 and 7.3.5).
 
 use crate::bits::BitReader;
-use crate::cavlc::{Context, residual_block};
-use crate::dpb::Reference;
+use crate::cabac::{self, Cabac, Contexts};
 use crate::error::{Error, Result};
 use crate::intra::{self, Available, Target};
-use crate::picture::{Macroblock, Picture};
+use crate::picture::{Kind, Macroblock, Picture};
 use crate::pps::Pps;
-use crate::slice::SliceHeader;
+use crate::slice::{SliceHeader, SliceType};
+use crate::slice_context::SliceContext;
+use crate::syntax::{Entropy, ResidualBlock};
 use crate::transform::{add_residual_4x4, chroma_dc, chroma_qp, luma_dc, scale_4x4};
-
-/// `coded_block_pattern` of Intra_4x4 macroblocks for each `codeNum`
-/// (Table 9-4 for ChromaArrayType 1 and 2).
-const INTRA_CBP: [u8; 48] = [
-    47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28,
-    35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
-];
-
-/// The same for inter macroblocks.
-const INTER_CBP: [u8; 48] = [
-    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
-    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
-];
 
 /// Raster position of each luma 4x4 block in decoding order (Figure 6-10).
 const BLOCK_ORDER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
 
-/// Decodes the macroblocks of an I or P slice into `picture`. `references` is
-/// list 0, which is empty for I slices.
+/// Decodes the macroblocks of a slice into `picture`.
 ///
 /// Macroblocks decoded before an error stay in the picture.
 pub(crate) fn decode_slice(
     picture: &mut Picture,
     header: &SliceHeader,
     pps: &Pps,
-    references: &[Option<Reference>],
+    context: &SliceContext,
     reader: BitReader,
 ) -> Result<()> {
     let slice = picture.add_slice(header, pps);
     let qp = header.slice_qp as u8;
-    let mut decoder = SliceDecoder::new(picture, slice, pps, references, reader, qp);
+    let entropy = if pps.entropy_coding_mode_flag {
+        Entropy::Cabac(Cabac::new(reader, slice_contexts(header))?)
+    } else {
+        Entropy::Cavlc(reader)
+    };
+    let mut decoder = SliceDecoder::new(picture, slice, context, entropy, qp);
     let mut address = header.first_mb_in_slice as usize;
-    loop {
-        if !references.is_empty() {
-            let run = decoder.reader.ue()?;
-            for _ in 0..run {
-                decoder.decode_at(address, SliceDecoder::skipped_macroblock)?;
-                address += 1;
-            }
-            if run > 0 && !decoder.reader.more_rbsp_data() {
-                return Ok(());
-            }
-        }
-        decoder.decode_at(address, SliceDecoder::macroblock)?;
-        if !decoder.reader.more_rbsp_data() {
-            return Ok(());
-        }
-        address += 1;
-    }
+    while decoder.next_macroblocks(&mut address)? {}
+    Ok(())
+}
+
+/// The initial CABAC contexts of a slice.
+pub(crate) fn slice_contexts(header: &SliceHeader) -> Contexts {
+    let table = match header.slice_type {
+        SliceType::I | SliceType::Si => 0,
+        _ => 1 + usize::from(header.cabac_init_idc),
+    };
+    cabac::initial_contexts(table, header.slice_qp as u8)
 }
 
 pub(crate) struct SliceDecoder<'a> {
     pub picture: &'a mut Picture,
     slice: u32,
-    chroma_offsets: [i8; 2],
-    constrained_intra_pred: bool,
-    /// Reference list 0, empty in I slices.
-    pub references: &'a [Option<Reference>],
-    pub reader: BitReader<'a>,
+    pub context: &'a SliceContext,
+    pub entropy: Entropy<'a>,
     /// `QPY` of the previous macroblock.
     pub qp: u8,
+    /// Whether the previous macroblock had an `mb_qp_delta` other than 0.
+    pub previous_qp_changed: bool,
 }
 
 /// Addresses of the neighbouring macroblocks that belong to the same slice
@@ -101,25 +86,50 @@ enum LumaMode {
 }
 
 impl<'a> SliceDecoder<'a> {
-    /// Starts at the first macroblock of slice number `slice`, with `reader`
+    /// Starts at the first macroblock of slice number `slice`, with `entropy`
     /// at the slice data and `qp` from the slice header.
     pub fn new(
         picture: &'a mut Picture,
         slice: u32,
-        pps: &Pps,
-        references: &'a [Option<Reference>],
-        reader: BitReader<'a>,
+        context: &'a SliceContext,
+        entropy: Entropy<'a>,
         qp: u8,
     ) -> Self {
         SliceDecoder {
             picture,
             slice,
-            chroma_offsets: pps.chroma_qp_index_offset,
-            constrained_intra_pred: pps.constrained_intra_pred_flag,
-            references,
-            reader,
+            context,
+            entropy,
             qp,
+            previous_qp_changed: false,
         }
+    }
+
+    /// Decodes the next macroblock, after any skipped ones that share a
+    /// `mb_skip_run` with it. Returns whether the slice goes on after it.
+    fn next_macroblocks(&mut self, address: &mut usize) -> Result<bool> {
+        let has_skipped = self.context.slice_type != SliceType::I;
+        if let Entropy::Cavlc(reader) = &mut self.entropy {
+            if has_skipped {
+                let run = reader.ue()?;
+                let is_end = run > 0 && !reader.more_rbsp_data();
+                for _ in 0..run {
+                    self.decode_at(*address, SliceDecoder::skipped_macroblock)?;
+                    *address += 1;
+                }
+                if is_end {
+                    return Ok(false);
+                }
+            }
+            self.decode_at(*address, SliceDecoder::macroblock)?;
+        } else {
+            self.decode_at(*address, SliceDecoder::cabac_macroblock)?;
+        }
+        *address += 1;
+        Ok(match &mut self.entropy {
+            Entropy::Cavlc(reader) => reader.more_rbsp_data(),
+            Entropy::Cabac(cabac) => !cabac.terminate(),
+        })
     }
 
     fn neighbours(&self, address: usize) -> Neighbours {
@@ -141,7 +151,7 @@ impl<'a> SliceDecoder<'a> {
     fn intra_neighbours(&self, neighbours: &Neighbours) -> Neighbours {
         let usable = |neighbour: Option<usize>| {
             neighbour.filter(|&address| {
-                !self.constrained_intra_pred || self.picture.macroblocks[address].is_intra()
+                !self.context.constrained_intra_pred || self.picture.macroblocks[address].is_intra()
             })
         };
         Neighbours {
@@ -152,11 +162,11 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
-    /// Decodes a macroblock with `decode`, after checking its address.
-    fn decode_at(
+    /// Decodes a macroblock with `decode` and stores it.
+    pub fn decode_at(
         &mut self,
         address: usize,
-        decode: impl FnOnce(&mut Self, usize) -> Result<()>,
+        decode: impl FnOnce(&mut Self, usize) -> Result<Macroblock>,
     ) -> Result<()> {
         match self.picture.macroblocks.get(address) {
             None => return Err(Error::Invalid("macroblock address")),
@@ -165,66 +175,94 @@ impl<'a> SliceDecoder<'a> {
             }
             Some(_) => {}
         }
-        decode(self, address).inspect_err(|_| {
-            // Part of it may have been drawn already.
-            self.picture.blank(address);
-        })
+        let result = decode(self, address).and_then(|macroblock| match &self.entropy {
+            Entropy::Cabac(cabac) if cabac.is_overrun() => Err(Error::UnexpectedEnd),
+            _ => Ok(macroblock),
+        });
+        match result {
+            Ok(macroblock) => {
+                // Only a complete macroblock counts as decoded.
+                self.picture.macroblocks[address] = macroblock;
+                Ok(())
+            }
+            Err(error) => {
+                // Part of it may have been drawn already.
+                self.picture.blank(address);
+                Err(error)
+            }
+        }
     }
 
-    /// Reconstructs a P_Skip macroblock.
-    pub fn skipped_macroblock(&mut self, address: usize) -> Result<()> {
+    /// Reconstructs a P_Skip or B_Skip macroblock.
+    pub fn skipped_macroblock(&mut self, address: usize) -> Result<Macroblock> {
         let neighbours = self.neighbours(address);
         let mut current = Macroblock::new(Some(self.slice));
+        current.kind = Kind::Skipped;
         current.qp = self.qp;
+        self.previous_qp_changed = false;
         self.skip_prediction(address, &neighbours, &mut current)?;
-        self.picture.macroblocks[address] = current;
-        Ok(())
+        Ok(current)
+    }
+
+    /// Any macroblock of a slice with CABAC, where each can have a skip flag.
+    pub fn cabac_macroblock(&mut self, address: usize) -> Result<Macroblock> {
+        let can_skip = self.context.slice_type != SliceType::I;
+        if can_skip && self.skip_flag(&self.neighbours(address)) {
+            self.skipped_macroblock(address)
+        } else {
+            self.macroblock(address)
+        }
     }
 
     /// `macroblock_layer()`, followed by reconstruction.
-    pub fn macroblock(&mut self, address: usize) -> Result<()> {
+    pub fn macroblock(&mut self, address: usize) -> Result<Macroblock> {
         let neighbours = self.neighbours(address);
         let mut current = Macroblock::new(Some(self.slice));
-        // In P slices the inter types come first.
-        let inter_types = if self.references.is_empty() { 0 } else { 5 };
-        let mb_type = self.reader.ue_max(inter_types + 25, "mb_type")?;
+        let mb_type = self.mb_type(&neighbours)?;
+        // In P and B slices the inter types come first.
+        let inter_types = match self.context.slice_type {
+            SliceType::I => 0,
+            SliceType::B => 23,
+            _ => 5,
+        };
         let Some(mb_type) = mb_type.checked_sub(inter_types) else {
-            self.inter_prediction(address, &neighbours, &mut current, mb_type as u8)?;
-            let cbp = INTER_CBP[self.reader.ue_max(47, "coded_block_pattern")? as usize];
-            let levels = self.levels(&neighbours, &mut current, LumaMode::Inter, cbp)?;
+            self.inter_prediction(address, &neighbours, &mut current, mb_type)?;
+            current.coded_block_pattern = self.coded_block_pattern(&neighbours, false)?;
+            let levels = self.levels(&neighbours, &mut current, LumaMode::Inter)?;
             self.reconstruct_luma(address, &neighbours, &current, &levels, LumaMode::Inter)?;
             self.reconstruct_chroma(address, &current, &levels);
-            self.picture.macroblocks[address] = current;
-            return Ok(());
+            return Ok(current);
         };
         if mb_type == 25 {
+            current.kind = Kind::Pcm;
             self.pcm(address)?;
+            self.previous_qp_changed = false;
             current.total_coeff = [16; 24];
-            self.picture.macroblocks[address] = current;
-            return Ok(());
+            current.coded_block_pattern = 0x2f;
+            current.coded_dc = 0b111;
+            return Ok(current);
         }
 
         let usable = self.intra_neighbours(&neighbours);
-        let mode = match mb_type as u8 {
-            0 => LumaMode::Intra4x4,
-            n => LumaMode::Intra16x16((n - 1) % 4),
-        };
-        if mode == LumaMode::Intra4x4 {
+        let mode = if mb_type == 0 {
+            current.kind = Kind::Intra4x4;
             // Neighbours that cannot be used count as not available here too.
             self.intra_4x4_modes(&usable, &mut current)?;
-        }
-        let chroma_mode = self.reader.ue_max(3, "intra_chroma_pred_mode")? as u8;
-        let cbp = match mb_type as u8 {
-            0 => INTRA_CBP[self.reader.ue_max(47, "coded_block_pattern")? as usize],
+            LumaMode::Intra4x4
+        } else {
+            current.kind = Kind::Intra16x16;
+            LumaMode::Intra16x16((mb_type - 1) % 4)
+        };
+        current.intra_chroma_mode = self.intra_chroma_mode(&neighbours)?;
+        current.coded_block_pattern = match mb_type {
+            0 => self.coded_block_pattern(&neighbours, true)?,
             n => (n - 1) / 4 % 3 * 16 + if n >= 13 { 15 } else { 0 },
         };
-        let levels = self.levels(&neighbours, &mut current, mode, cbp)?;
+        let levels = self.levels(&neighbours, &mut current, mode)?;
         self.reconstruct_luma(address, &usable, &current, &levels, mode)?;
-        self.predict_chroma(address, &usable, chroma_mode)?;
+        self.predict_chroma(address, &usable, current.intra_chroma_mode)?;
         self.reconstruct_chroma(address, &current, &levels);
-        // Only a complete macroblock counts as decoded.
-        self.picture.macroblocks[address] = current;
-        Ok(())
+        Ok(current)
     }
 
     /// Reads `mb_qp_delta` and the residual, if there are any.
@@ -233,7 +271,6 @@ impl<'a> SliceDecoder<'a> {
         neighbours: &Neighbours,
         current: &mut Macroblock,
         mode: LumaMode,
-        cbp: u8,
     ) -> Result<Levels> {
         let mut levels = Levels {
             luma_dc: [0; 16],
@@ -241,10 +278,13 @@ impl<'a> SliceDecoder<'a> {
             chroma_dc: [[0; 4]; 2],
             chroma_ac: [[0; 16]; 8],
         };
-        if cbp != 0 || matches!(mode, LumaMode::Intra16x16(_)) {
-            let delta = self.reader.se_range(-26, 25, "mb_qp_delta")?;
+        let has_levels =
+            current.coded_block_pattern != 0 || matches!(mode, LumaMode::Intra16x16(_));
+        let delta = if has_levels { self.qp_delta()? } else { 0 };
+        self.previous_qp_changed = delta != 0;
+        if has_levels {
             self.qp = (i32::from(self.qp) + delta + 52).rem_euclid(52) as u8;
-            self.residual(neighbours, current, &mut levels, mode, cbp)?;
+            self.residual(neighbours, current, &mut levels, mode)?;
         }
         current.qp = self.qp;
         Ok(levels)
@@ -252,8 +292,7 @@ impl<'a> SliceDecoder<'a> {
 
     /// Copies the samples of an I_PCM macroblock.
     fn pcm(&mut self, address: usize) -> Result<()> {
-        self.reader.align_zero()?;
-        let samples = self.reader.bytes(384)?;
+        let samples = self.pcm_samples()?;
         let (luma, chroma) = samples.split_at(256);
         let (cb, cr) = chroma.split_at(64);
         for (plane, samples) in [luma, cb, cr].into_iter().enumerate() {
@@ -284,11 +323,9 @@ impl<'a> SliceDecoder<'a> {
                 (Some(left), Some(above)) => left.min(above),
                 _ => 2,
             };
-            current.intra_4x4_modes[block] = if self.reader.flag()? {
-                predicted
-            } else {
-                let mode = self.reader.bits(3)? as u8;
-                mode + u8::from(mode >= predicted)
+            current.intra_4x4_modes[block] = match self.remaining_intra_mode()? {
+                None => predicted,
+                Some(mode) => mode + u8::from(mode >= predicted),
             };
         }
         Ok(())
@@ -301,70 +338,38 @@ impl<'a> SliceDecoder<'a> {
         current: &mut Macroblock,
         levels: &mut Levels,
         mode: LumaMode,
-        cbp: u8,
     ) -> Result<()> {
+        let cbp = current.coded_block_pattern;
         let (cbp_luma, cbp_chroma) = (cbp & 15, cbp >> 4);
-        // The DC block uses the context of block 0, but its count is not kept.
-        let mut ac_len = 16;
-        if let LumaMode::Intra16x16(_) = mode {
-            let context = self.context(neighbours, current, 0, 0, 4);
-            residual_block(&mut self.reader, context, &mut levels.luma_dc)?;
-            ac_len = 15;
+        let has_dc = matches!(mode, LumaMode::Intra16x16(_));
+        if has_dc {
+            let kind = ResidualBlock::LumaDc;
+            self.residual_block(neighbours, current, kind, &mut levels.luma_dc)?;
         }
         for (i, block) in BLOCK_ORDER.into_iter().enumerate() {
             if cbp_luma >> (i / 4) & 1 == 0 {
                 continue;
             }
-            let context = self.context(neighbours, current, 0, block, 4);
-            current.total_coeff[block] =
-                residual_block(&mut self.reader, context, &mut levels.luma[block][..ac_len])?;
+            let (kind, len) = if has_dc {
+                (ResidualBlock::LumaAc(block), 15)
+            } else {
+                (ResidualBlock::Luma(block), 16)
+            };
+            self.residual_block(neighbours, current, kind, &mut levels.luma[block][..len])?;
         }
         if cbp_chroma > 0 {
-            for dc in &mut levels.chroma_dc {
-                residual_block(&mut self.reader, Context::ChromaDc, dc)?;
+            for (component, dc) in levels.chroma_dc.iter_mut().enumerate() {
+                let kind = ResidualBlock::ChromaDc(component);
+                self.residual_block(neighbours, current, kind, dc)?;
             }
         }
         if cbp_chroma == 2 {
             for (block, ac) in levels.chroma_ac.iter_mut().enumerate() {
-                let first = 16 + block / 4 * 4;
-                let context = self.context(neighbours, current, first, block % 4, 2);
-                current.total_coeff[16 + block] =
-                    residual_block(&mut self.reader, context, &mut ac[..15])?;
+                let kind = ResidualBlock::ChromaAc(block / 4, block % 4);
+                self.residual_block(neighbours, current, kind, &mut ac[..15])?;
             }
         }
         Ok(())
-    }
-
-    /// Derives nC from the blocks to the left and above (clause 9.2.1).
-    /// `block` is the raster position in a component whose counts start at
-    /// `first` and that is `width` blocks wide and high.
-    fn context(
-        &self,
-        neighbours: &Neighbours,
-        current: &Macroblock,
-        first: usize,
-        block: usize,
-        width: usize,
-    ) -> Context {
-        let count_in =
-            |mb: usize, block: usize| self.picture.macroblocks[mb].total_coeff[first + block];
-        let left = if block % width > 0 {
-            Some(current.total_coeff[first + block - 1])
-        } else {
-            neighbours.a.map(|a| count_in(a, block + width - 1))
-        };
-        let above = if block >= width {
-            Some(current.total_coeff[first + block - width])
-        } else {
-            neighbours
-                .b
-                .map(|b| count_in(b, block + width * (width - 1)))
-        };
-        Context::Neighbours(match (left, above) {
-            (Some(left), Some(above)) => (left + above + 1) >> 1,
-            (Some(count), None) | (None, Some(count)) => count,
-            (None, None) => 0,
-        })
     }
 
     /// Predicts the luma samples of intra macroblocks, using `neighbours`, and
@@ -452,7 +457,7 @@ impl<'a> SliceDecoder<'a> {
         for component in 0..2 {
             let (origin, stride) = self.picture.origin(address, 1 + component);
             let plane = &mut self.picture.planes[1 + component][..];
-            let qp = chroma_qp(current.qp, self.chroma_offsets[component]);
+            let qp = chroma_qp(current.qp, self.context.chroma_qp_index_offset[component]);
             let dc = chroma_dc(&levels.chroma_dc[component], qp);
             for (block, dc) in dc.into_iter().enumerate() {
                 let index = component * 4 + block;

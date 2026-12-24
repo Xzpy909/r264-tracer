@@ -33,6 +33,11 @@ impl<'a> BitReader<'a> {
         self.pos
     }
 
+    /// Everything there is to read, from the start.
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// `more_rbsp_data()`: whether anything is left before the stop bit.
     pub fn more_rbsp_data(&self) -> bool {
         self.pos < self.end

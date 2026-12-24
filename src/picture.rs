@@ -10,24 +10,50 @@ use crate::pps::Pps;
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
 
+/// The kinds of macroblocks that are told apart after decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Intra4x4,
+    Intra16x16,
+    Pcm,
+    /// Any inter macroblock besides the following.
+    Inter,
+    /// B_Direct_16x16.
+    Direct,
+    /// P_Skip and B_Skip.
+    Skipped,
+}
+
 /// What later macroblocks and the deblocking filter need to know about a
 /// decoded macroblock.
 #[derive(Debug, Clone)]
 pub(crate) struct Macroblock {
     /// Index into [`Picture::slices`], or `None` until it has been decoded.
     pub slice: Option<u32>,
+    pub kind: Kind,
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
     pub qp: u8,
     /// `TotalCoeff` of each 4x4 block: 16 luma in raster order, 4 Cb, 4 Cr.
     pub total_coeff: [u8; 24],
     /// `Intra4x4PredMode` in raster order; 2 (DC) in other macroblock types.
     pub intra_4x4_modes: [u8; 16],
-    /// Reference index of each 8x8 block, all -1 in intra macroblocks.
-    pub ref_idx: [i8; 4],
+    pub intra_chroma_mode: u8,
+    /// `CodedBlockPatternLuma`, and `CodedBlockPatternChroma` from bit 4.
+    pub coded_block_pattern: u8,
+    /// Whether the DC blocks of Intra_16x16 luma, Cb and Cr have levels, from
+    /// bit 0.
+    pub coded_dc: u8,
+    /// For each list the reference index of each 8x8 block, or -1 if it does
+    /// not use the list.
+    pub ref_idx: [[i8; 4]; 2],
     /// The pictures these indices stand for.
-    pub ref_ids: [u32; 4],
-    /// Motion vector of each 4x4 block in raster order.
-    pub vectors: [MotionVector; 16],
+    pub ref_ids: [[u32; 4]; 2],
+    /// For each list the motion vector of each 4x4 block in raster order.
+    pub vectors: [[MotionVector; 16]; 2],
+    /// Magnitudes of the vector differences they were coded as, up to 255.
+    pub vector_differences: [[[u8; 2]; 16]; 2],
+    /// Mask of the 8x8 blocks that use direct prediction.
+    pub direct_blocks: u8,
 }
 
 impl Macroblock {
@@ -35,17 +61,23 @@ impl Macroblock {
     pub fn new(slice: Option<u32>) -> Macroblock {
         Macroblock {
             slice,
+            kind: Kind::Inter,
             qp: 0,
             total_coeff: [0; 24],
             intra_4x4_modes: [2; 16],
-            ref_idx: [-1; 4],
-            ref_ids: [0; 4],
-            vectors: [MotionVector::default(); 16],
+            intra_chroma_mode: 0,
+            coded_block_pattern: 0,
+            coded_dc: 0,
+            ref_idx: [[-1; 4]; 2],
+            ref_ids: [[0; 4]; 2],
+            vectors: [[MotionVector::default(); 16]; 2],
+            vector_differences: [[[0; 2]; 16]; 2],
+            direct_blocks: 0,
         }
     }
 
     pub fn is_intra(&self) -> bool {
-        self.ref_idx[0] < 0
+        matches!(self.kind, Kind::Intra4x4 | Kind::Intra16x16 | Kind::Pcm)
     }
 }
 
@@ -123,11 +155,12 @@ impl Picture {
         }
     }
 
-    /// Deblocks the picture and turns it into a frame.
-    pub fn finish(mut self) -> Frame {
+    /// Deblocks the picture and turns it into a frame. The macroblocks are
+    /// for the direct prediction of later pictures.
+    pub fn finish(mut self) -> (Frame, Arc<Vec<Macroblock>>) {
         deblock::deblock(&mut self);
         let coded_width = self.width_in_mbs * 16;
-        Frame {
+        let frame = Frame {
             coded_width,
             coded_height: self.planes[0].len() / coded_width,
             crop: self.sps.crop,
@@ -138,6 +171,7 @@ impl Picture {
                 .count(),
             planes: Arc::new(self.planes),
             uses_damaged_reference: self.uses_damaged_reference,
-        }
+        };
+        (frame, Arc::new(self.macroblocks))
     }
 }

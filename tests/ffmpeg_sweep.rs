@@ -22,8 +22,9 @@ const SOURCES: [&str; 4] = [
 
 const QPS: [u8; 9] = [1, 5, 12, 18, 24, 29, 35, 42, 51];
 
-/// x264 options and the number of frames to encode with them.
-const OPTIONS: [(u32, &str); 18] = [
+/// x264 options for the Baseline profile and the number of frames to encode
+/// with them.
+const BASELINE: [(u32, &str); 18] = [
     (3, "keyint=1"),
     (3, "keyint=1:deblock=6,6:chroma-qp-offset=-12"),
     (3, "keyint=1:deblock=-3,-2:chroma-qp-offset=12"),
@@ -50,6 +51,45 @@ const OPTIONS: [(u32, &str); 18] = [
     ),
 ];
 
+/// The same for the Main profile, which has CABAC and B slices.
+const MAIN: [(u32, &str); 14] = [
+    (3, "keyint=1:slices=2"),
+    (3, "keyint=1:partitions=all:trellis=2:cabac-idc=1"),
+    (8, "bframes=0:weightp=0:ref=2:cabac-idc=1"),
+    (8, "bframes=0:weightp=2:ref=3:cabac-idc=2:partitions=all"),
+    (8, "bframes=0:cabac=0:weightp=2:ref=3"),
+    (
+        8,
+        "bframes=2:b-adapt=0:direct=spatial:weightb=0:partitions=all",
+    ),
+    (
+        8,
+        "bframes=2:b-adapt=0:direct=temporal:weightb=0:partitions=all",
+    ),
+    (
+        8,
+        "bframes=3:b-adapt=0:direct=spatial:weightb=1:ref=4:subme=9",
+    ),
+    (
+        8,
+        "bframes=3:b-adapt=0:direct=temporal:weightb=1:ref=4:subme=9",
+    ),
+    (
+        8,
+        "bframes=3:b-adapt=0:b-pyramid=strict:cabac=0:direct=temporal",
+    ),
+    (
+        8,
+        "bframes=3:b-adapt=0:b-pyramid=normal:direct=auto:slices=3",
+    ),
+    (8, "bframes=3:b-adapt=0:keyint=4:min-keyint=1:open-gop=1"),
+    (8, "bframes=1:b-adapt=0:constrained-intra=1:slice-max-mbs=7"),
+    (
+        8,
+        "bframes=2:b-adapt=0:aq-mode=2:aq-strength=3:no-dct-decimate=1:cabac-idc=2",
+    ),
+];
+
 #[test]
 #[ignore = "needs ffmpeg with libx264"]
 fn matches_ffmpeg() {
@@ -60,8 +100,11 @@ fn matches_ffmpeg() {
             let path = dir.join(format!("{i}.h264"));
             scope.spawn(move || {
                 for qp in QPS {
-                    for (frames, options) in OPTIONS {
-                        compare(source, frames, qp, options, &path);
+                    for (frames, options) in BASELINE {
+                        compare(source, frames, qp, "baseline", options, &path);
+                    }
+                    for (frames, options) in MAIN {
+                        compare(source, frames, qp, "main", options, &path);
                     }
                 }
             });
@@ -71,8 +114,8 @@ fn matches_ffmpeg() {
 }
 
 /// Encodes some frames and compares both decoders' output.
-fn compare(source: &str, frames: u32, qp: u8, options: &str, path: &Path) {
-    let case = format!("{source} qp={qp} {options}");
+fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path: &Path) {
+    let case = format!("{source} qp={qp} {profile} {options}");
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
         .args([
@@ -83,7 +126,7 @@ fn compare(source: &str, frames: u32, qp: u8, options: &str, path: &Path) {
             "-c:v",
             "libx264",
         ])
-        .args(["-profile:v", "baseline", "-qp", &qp.to_string()])
+        .args(["-profile:v", profile, "-qp", &qp.to_string()])
         .args(["-x264-params", options, "-f", "h264"])
         .arg(path)
         .status()

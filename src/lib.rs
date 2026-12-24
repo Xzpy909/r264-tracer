@@ -5,7 +5,7 @@
 //!
 //! # Status
 //!
-//! Decodes progressive 8-bit 4:2:0 video with I and P slices coded with CAVLC.
+//! Decodes progressive 8-bit 4:2:0 video of the Baseline and Main profiles.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!
@@ -32,6 +32,8 @@
 //! ```
 
 mod bits;
+mod cabac;
+mod cabac_tables;
 mod cavlc;
 mod deblock;
 mod decoder;
@@ -48,7 +50,9 @@ pub mod pps;
 #[cfg(test)]
 mod random_syntax;
 pub mod slice;
+mod slice_context;
 pub mod sps;
+mod syntax;
 mod transform;
 
 pub use bits::BitReader;

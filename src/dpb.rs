@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::frame::{Frame, Planes};
-use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader};
+use crate::picture::Macroblock;
+use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
+use crate::slice_context::ReferenceLists;
 use crate::sps::{PicOrderCntType, Sps};
 
 /// A picture that inter prediction can read from.
@@ -14,8 +16,26 @@ pub(crate) struct Reference {
     /// Tells pictures apart, whatever their place in a list.
     pub id: u32,
     pub planes: Arc<Planes>,
+    pub macroblocks: Arc<Vec<Macroblock>>,
+    pub poc: i32,
+    pub is_long_term: bool,
     /// Whether some of its samples are known to be wrong.
     pub damaged: bool,
+}
+
+/// `DistScaleFactor`: where the picture order count `current` lies between two
+/// pictures, in 256ths (clause 8.4.1.2.3).
+/// `None` if they do not tell.
+pub(crate) fn distance_scale(current: i32, first: &Reference, second: &Reference) -> Option<i32> {
+    let clip = |distance: i64| distance.clamp(-128, 127) as i32;
+    let difference = |a: i32, b: i32| clip(i64::from(a) - i64::from(b));
+    let td = difference(second.poc, first.poc);
+    if td == 0 || first.is_long_term {
+        return None;
+    }
+    let tb = difference(current, first.poc);
+    let tx = (16384 + (td / 2).abs()) / td;
+    Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +51,8 @@ struct Entry {
     frame_num: u32,
     marking: Marking,
     poc: i32,
+    /// Whether it stands for a skipped value of `frame_num`.
+    fills_gap: bool,
     /// `None` for a missing frame that nothing can stand in for.
     reference: Option<Reference>,
     /// The frame until it has been output.
@@ -45,7 +67,7 @@ pub(crate) struct OrderCount {
 }
 
 impl OrderCount {
-    fn frame(self) -> i32 {
+    pub fn frame(self) -> i32 {
         self.top.min(self.bottom)
     }
 }
@@ -93,7 +115,7 @@ impl Dpb {
         if header.idr {
             self.previous = Some(Previous::default());
         } else {
-            self.fill_frame_num_gap(sps, header.frame_num);
+            self.fill_frame_num_gap(sps, header);
         }
         self.order_count(sps, header)
     }
@@ -101,36 +123,43 @@ impl Dpb {
     /// Adds "non-existing" frames for skipped values of `frame_num`
     /// (clause 8.2.5.2). Streams that do not allow gaps have lost frames
     /// then, which are treated alike.
-    fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
-        let Some(mut previous) = self.previous else {
+    fn fill_frame_num_gap(&mut self, sps: &Sps, header: &SliceHeader) {
+        let Some(previous) = self.previous else {
             return;
         };
         let max = 1 << sps.log2_max_frame_num;
-        let distance = frame_num.wrapping_sub(previous.ref_frame_num) % max;
+        let distance = header.frame_num.wrapping_sub(previous.ref_frame_num) % max;
         if distance <= 1 {
             return;
         }
         // Earlier ones would leave the buffer again right away.
         let count = (distance - 1).min(max_references(sps) as u32);
         for i in (1..=count).rev() {
-            self.slide_window(sps, frame_num);
+            let missing = SliceHeader {
+                frame_num: header.frame_num.wrapping_sub(i) % max,
+                nal_ref_idc: 1,
+                delta_pic_order_cnt: [0; 2],
+                ..header.clone()
+            };
+            let order_count = self.order_count(sps, &missing);
+            self.slide_window(sps, missing.frame_num);
             let newest = self.entries.iter().filter_map(|e| e.reference.as_ref());
             let stand_in = newest.max_by_key(|r| r.id).cloned();
             self.entries.push(Entry {
-                frame_num: frame_num.wrapping_sub(i) % max,
+                frame_num: missing.frame_num,
                 marking: Marking::ShortTerm,
-                poc: 0,
+                poc: order_count.frame(),
+                fills_gap: true,
                 reference: stand_in.map(|r| Reference { damaged: true, ..r }),
                 waiting: None,
             });
         }
-        let last = frame_num.wrapping_sub(1) % max;
-        if last < previous.frame_num {
-            previous.frame_num_offset = previous.frame_num_offset.wrapping_add(max as i32);
-        }
-        previous.frame_num = last;
-        previous.ref_frame_num = last;
-        self.previous = Some(previous);
+        // The value in the header is not theirs.
+        self.previous = self.previous.map(|p| Previous {
+            poc_msb: previous.poc_msb,
+            poc_lsb: previous.poc_lsb,
+            ..p
+        });
     }
 
     /// Clause 8.2.1, for frames.
@@ -213,36 +242,80 @@ impl Dpb {
         }
     }
 
-    /// Builds reference list 0 of a P slice. Entries without a picture are
-    /// `None`.
-    pub fn list_0(&self, sps: &Sps, header: &SliceHeader) -> Vec<Option<Reference>> {
+    /// Builds the reference lists of a slice of the picture with picture order
+    /// count `poc`.
+    pub fn reference_lists(&self, sps: &Sps, header: &SliceHeader, poc: i32) -> ReferenceLists {
         let max_pic_num = 1i32 << sps.log2_max_frame_num;
-        let active = usize::from(header.num_ref_idx_active[0]);
-        let pic_num = |e: &Entry| pic_num(e, header.frame_num, max_pic_num);
-
-        // Initial order (clause 8.2.4.2.1): short-term pictures from the
-        // newest, then long-term pictures by index.
         let mut short_term: Vec<_> = self.with_marking(|m| m == Marking::ShortTerm).collect();
-        short_term.sort_by_key(|e| -pic_num(e));
         let mut long_term: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|e| match e.marking {
-                Marking::LongTerm(index) => Some((index, e)),
-                _ => None,
-            })
+            .with_marking(|m| matches!(m, Marking::LongTerm(_)))
             .collect();
-        long_term.sort_by_key(|(index, _)| *index);
-        let mut list: Vec<Option<&Entry>> = short_term
-            .into_iter()
-            .chain(long_term.into_iter().map(|(_, e)| e))
-            .map(Some)
-            .collect();
+        long_term.sort_by_key(|e| match e.marking {
+            Marking::LongTerm(index) => index,
+            _ => 0,
+        });
+
+        let initial = match header.slice_type {
+            // Clause 8.2.4.2.1: from the newest picture to the oldest.
+            SliceType::P | SliceType::Sp => {
+                short_term.sort_by_key(|e| -pic_num(e, header.frame_num, max_pic_num));
+                short_term.extend(long_term);
+                [short_term, Vec::new()]
+            }
+            // Clause 8.2.4.2.3: list 0 starts with the pictures shown before
+            // the current one and list 1 with those after it, nearest first.
+            SliceType::B => {
+                if matches!(sps.pic_order_cnt, PicOrderCntType::Lsb { .. }) {
+                    // Their picture order count is not known.
+                    short_term.retain(|e| !e.fills_gap);
+                }
+                short_term.sort_by_key(|e| e.poc);
+                let split = short_term.partition_point(|e| e.poc < poc);
+                let (before, after) = short_term.split_at(split);
+                let before = || before.iter().rev();
+                let list_0: Vec<_> = before().chain(after).chain(&long_term).copied().collect();
+                let mut list_1: Vec<_> = after
+                    .iter()
+                    .chain(before())
+                    .chain(&long_term)
+                    .copied()
+                    .collect();
+                let is_same = list_0
+                    .iter()
+                    .zip(&list_1)
+                    .all(|(a, b)| std::ptr::eq(*a, *b));
+                if list_1.len() > 1 && is_same {
+                    list_1.swap(0, 1);
+                }
+                [list_0, list_1]
+            }
+            SliceType::I | SliceType::Si => return [Vec::new(), Vec::new()],
+        };
+        let mut lists = [Vec::new(), Vec::new()];
+        for (list, initial) in initial.into_iter().enumerate() {
+            if list == 0 || header.slice_type == SliceType::B {
+                lists[list] = self.modified_list(header, list, initial, max_pic_num);
+            }
+        }
+        lists
+    }
+
+    /// Applies the modifications in the slice header to an initial list.
+    fn modified_list(
+        &self,
+        header: &SliceHeader,
+        list: usize,
+        initial: Vec<&Entry>,
+        max_pic_num: i32,
+    ) -> Vec<Option<Reference>> {
+        let active = usize::from(header.num_ref_idx_active[list]);
+        let modifications = &header.ref_pic_list_modification[list];
+        let mut list: Vec<Option<&Entry>> = initial.into_iter().map(Some).collect();
         list.resize(active, None);
 
         // Modifications (clause 8.2.4.3).
         let mut predicted = header.frame_num as i32;
-        for (index, command) in header.ref_pic_list_modification[0].iter().enumerate() {
+        for (index, command) in modifications.iter().enumerate() {
             let wrap = |n: i64| n.rem_euclid(i64::from(max_pic_num)) as i32;
             let found = match *command {
                 ListModification::LongTerm { long_term_pic_num } => self
@@ -258,7 +331,7 @@ impl Dpb {
                         predicted
                     };
                     self.with_marking(|m| m == Marking::ShortTerm)
-                        .find(|e| pic_num(e) == wanted)
+                        .find(|e| pic_num(e, header.frame_num, max_pic_num) == wanted)
                 }
             };
             if index >= active {
@@ -273,7 +346,14 @@ impl Dpb {
             list.insert(index, found);
         }
         list.into_iter()
-            .map(|entry| entry?.reference.clone())
+            .map(|entry| {
+                let entry = entry?;
+                Some(Reference {
+                    poc: entry.poc,
+                    is_long_term: entry.marking != Marking::ShortTerm,
+                    ..entry.reference.clone()?
+                })
+            })
             .collect()
     }
 
@@ -290,7 +370,7 @@ impl Dpb {
         sps: &Sps,
         header: &SliceHeader,
         mut order_count: OrderCount,
-        frame: Frame,
+        (frame, macroblocks): (Frame, Arc<Vec<Macroblock>>),
         show: bool,
     ) {
         let mut frame_num = header.frame_num;
@@ -340,9 +420,13 @@ impl Dpb {
             frame_num,
             marking,
             poc: order_count.frame(),
+            fills_gap: false,
             reference: Some(Reference {
                 id,
                 planes: frame.planes.clone(),
+                macroblocks,
+                poc: order_count.frame(),
+                is_long_term: false,
                 damaged: frame.is_damaged(),
             }),
             waiting: show.then_some(frame),
