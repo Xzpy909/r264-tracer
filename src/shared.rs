@@ -1,0 +1,217 @@
+//! Decoded pictures as other pictures and the user of the library see them.
+//!
+//! With several threads, a picture can be read from while it is still being
+//! decoded. Its samples come in chunks for that, which never change once they
+//! are there. Reading from a later one waits until it is.
+
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+
+use crate::picture::Macroblock;
+
+/// Samples of a coded picture or a part of it, before cropping: Y, Cb, Cr.
+pub(crate) type Planes = [Vec<u8>; 3];
+
+/// Height of a chunk in luma lines when there are several.
+const CHUNK_LINES: usize = 64;
+/// Each chunk goes on for this many luma lines into the next one, so that any
+/// block with its margin for interpolation lies within a single chunk.
+const OVERLAP: usize = 24;
+
+struct Chunk {
+    planes: Planes,
+    macroblocks: Vec<Macroblock>,
+}
+
+/// What is known about a picture once all of it has been decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    pub missing_macroblocks: usize,
+    pub uses_damaged_reference: bool,
+}
+
+impl Outcome {
+    pub fn is_damaged(self) -> bool {
+        self.missing_macroblocks > 0 || self.uses_damaged_reference
+    }
+}
+
+pub(crate) struct SharedPicture {
+    /// Coded size in luma samples.
+    pub width: usize,
+    pub height: usize,
+    chunk_lines: usize,
+    chunks: Vec<OnceLock<Chunk>>,
+    outcome: OnceLock<Outcome>,
+    /// For waiting until one of these is there.
+    lock: Mutex<()>,
+    changed: Condvar,
+}
+
+impl SharedPicture {
+    /// `in_chunks` is needed to read from the picture before it is complete.
+    pub fn new(width: usize, height: usize, in_chunks: bool) -> SharedPicture {
+        let chunk_lines = if in_chunks { CHUNK_LINES } else { height };
+        SharedPicture {
+            width,
+            height,
+            chunk_lines,
+            chunks: (0..height.div_ceil(chunk_lines))
+                .map(|_| OnceLock::new())
+                .collect(),
+            outcome: OnceLock::new(),
+            lock: Mutex::new(()),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub fn stride(&self, plane: usize) -> usize {
+        self.width >> usize::from(plane > 0)
+    }
+
+    /// Number of lines in a plane.
+    pub fn lines(&self, plane: usize) -> usize {
+        self.height >> usize::from(plane > 0)
+    }
+
+    /// The samples of a plane from the start of line `y` on. At least as many
+    /// lines follow as the interpolation of a block needs.
+    #[inline]
+    pub fn samples(&self, plane: usize, y: usize) -> &[u8] {
+        let chunk_lines = self.chunk_lines >> usize::from(plane > 0);
+        let chunk = self.wait_for(&self.chunks[y / chunk_lines]);
+        &chunk.planes[plane][y % chunk_lines * self.stride(plane)..]
+    }
+
+    pub fn macroblock(&self, address: usize) -> &Macroblock {
+        let chunk_size = self.chunk_lines / 16 * (self.width / 16);
+        &self
+            .wait_for(&self.chunks[address / chunk_size])
+            .macroblocks[address % chunk_size]
+    }
+
+    /// Waits for the end of decoding.
+    pub fn outcome(&self) -> Outcome {
+        *self.wait_for(&self.outcome)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.outcome.get().is_some()
+    }
+
+    #[inline]
+    fn wait_for<'a, T>(&'a self, part: &'a OnceLock<T>) -> &'a T {
+        match part.get() {
+            Some(part) => part,
+            None => self.wait_longer_for(part),
+        }
+    }
+
+    #[cold]
+    fn wait_longer_for<'a, T>(&'a self, part: &'a OnceLock<T>) -> &'a T {
+        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(part) = part.get() {
+                return part;
+            }
+            let woken = self.changed.wait(guard);
+            guard = woken.unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn set<T>(&self, part: &OnceLock<T>, value: T) {
+        if part.set(value).is_err() {
+            unreachable!("each part is only set once");
+        }
+        // Whoever has just found the part missing holds the lock until they
+        // can be notified.
+        drop(self.lock.lock());
+        self.changed.notify_all();
+    }
+}
+
+/// The side that makes a [`SharedPicture`] available. If it goes away early,
+/// because of a panic, the rest of the picture is grey and nobody waits for it
+/// forever.
+pub(crate) struct Publisher {
+    picture: Arc<SharedPicture>,
+    /// How many chunks are there already.
+    published: usize,
+}
+
+impl Publisher {
+    pub fn new(picture: Arc<SharedPicture>) -> Publisher {
+        Publisher {
+            picture,
+            published: 0,
+        }
+    }
+
+    pub fn picture(&self) -> &Arc<SharedPicture> {
+        &self.picture
+    }
+
+    /// Publishes the chunks that lie within the first `lines` luma lines.
+    pub fn publish(&mut self, planes: &Planes, macroblocks: &[Macroblock], lines: usize) {
+        let picture = &*self.picture;
+        while let Some(chunk) = picture.chunks.get(self.published) {
+            let start = self.published * picture.chunk_lines;
+            let next = (start + picture.chunk_lines).min(picture.height);
+            let end = (next + OVERLAP).min(picture.height);
+            if end > lines {
+                break;
+            }
+            let part = |plane: usize| {
+                let shift = usize::from(plane > 0);
+                let stride = picture.stride(plane);
+                planes[plane][(start >> shift) * stride..(end >> shift) * stride].to_vec()
+            };
+            let width_in_mbs = picture.width / 16;
+            let chunk_macroblocks =
+                &macroblocks[start / 16 * width_in_mbs..next / 16 * width_in_mbs];
+            let value = Chunk {
+                planes: [part(0), part(1), part(2)],
+                macroblocks: chunk_macroblocks.to_vec(),
+            };
+            picture.set(chunk, value);
+            self.published += 1;
+        }
+    }
+
+    /// Publishes what is left of the picture.
+    pub fn publish_rest(&mut self, planes: Planes, macroblocks: Vec<Macroblock>) {
+        if let [chunk] = &self.picture.chunks[..] {
+            // No need for copies.
+            let value = Chunk {
+                planes,
+                macroblocks,
+            };
+            self.picture.set(chunk, value);
+            self.published = 1;
+        } else {
+            self.publish(&planes, &macroblocks, self.picture.height);
+        }
+    }
+
+    pub fn finish(self, outcome: Outcome) {
+        self.picture.set(&self.picture.outcome, outcome);
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        if self.picture.is_complete() || Arc::strong_count(&self.picture) == 1 {
+            return;
+        }
+        let size = self.picture.width * self.picture.height;
+        let count = size / 256;
+        if self.published < self.picture.chunks.len() {
+            let planes = [size, size / 4, size / 4].map(|size| vec![128; size]);
+            self.publish_rest(planes, vec![Macroblock::new(None); count]);
+        }
+        let outcome = Outcome {
+            missing_macroblocks: count,
+            uses_damaged_reference: false,
+        };
+        self.picture.set(&self.picture.outcome, outcome);
+    }
+}

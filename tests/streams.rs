@@ -76,6 +76,51 @@ fn frames_match_the_reference() {
     }
 }
 
+/// Decodes as an application does, which takes frames as they come.
+fn decode_with_threads<'a>(
+    units: impl IntoIterator<Item = &'a [u8]>,
+    threads: usize,
+) -> Vec<Frame> {
+    let mut decoder = Decoder::with_threads(threads);
+    let mut frames = Vec::new();
+    for unit in units {
+        let _ = decoder.decode_nal(unit);
+        frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+    }
+    decoder.flush();
+    frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+    frames
+}
+
+#[test]
+fn threads_change_nothing() {
+    for (name, stream, _) in STREAMS {
+        let units: Vec<_> = nal::annex_b_units(stream).collect();
+        // Whole, and with every fifth slice missing.
+        let is_kept = |i: usize| i % 5 != 3 || !is_slice(units[i]);
+        let damaged: Vec<_> = (0..units.len())
+            .filter(|&i| is_kept(i))
+            .map(|i| units[i])
+            .collect();
+        for units in [units, damaged] {
+            let (expected, _) = decode_damaged(units.iter().copied());
+            for threads in [1, 2, 5] {
+                let frames = decode_with_threads(units.iter().copied(), threads);
+                assert!(frames == expected, "{name} with {threads} threads");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_decoder_with_threads_can_go_away_early() {
+    let (_, stream, _) = STREAMS[3];
+    let mut decoder = Decoder::with_threads(2);
+    for unit in nal::annex_b_units(stream) {
+        decoder.decode_nal(unit).unwrap();
+    }
+}
+
 #[test]
 fn slices_can_come_in_any_order() {
     for (name, stream, _) in STREAMS {

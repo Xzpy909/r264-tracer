@@ -1,5 +1,6 @@
 //! Decodes damaged and mixed-up versions of the streams in `tests/data`, to
-//! find panics and pictures that take too long. Overflow is checked with
+//! find panics, pictures that take too long, and differences between decoding
+//! with and without threads. Overflow is checked with
 //!
 //! ```sh
 //! cargo test --profile fuzz --test fuzz -- --ignored --nocapture
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, panic, thread};
 
-use r264_tracer::{Decoder, nal};
+use r264_tracer::{Decoder, Frame, nal};
 
 struct Random(u64);
 
@@ -72,20 +73,29 @@ fn damaged_units(random: &mut Random, streams: &[Vec<u8>]) -> Vec<Vec<u8>> {
     units
 }
 
-/// Decodes a stream and returns how long the slowest NAL unit took.
-fn decode(units: &[Vec<u8>]) -> Duration {
-    let mut decoder = Decoder::new();
+/// Decodes a stream and returns the frames, and how long the slowest NAL unit
+/// took.
+fn decode(units: &[Vec<u8>], threads: usize) -> (Vec<Frame>, Duration) {
+    let mut decoder = Decoder::with_threads(threads);
+    let mut frames = Vec::new();
     let mut slowest = Duration::ZERO;
     for unit in units {
         let start = Instant::now();
         let _ = decoder.decode_nal(unit);
         while let Some(frame) = decoder.next_frame() {
-            assert!(frame.missing_macroblocks() == 0 || frame.is_damaged());
+            frames.push(frame);
         }
         slowest = slowest.max(start.elapsed());
     }
     decoder.flush();
-    slowest
+    frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+    (frames, slowest)
+}
+
+fn check(units: &[Vec<u8>], threads: usize) -> Duration {
+    let (frames, time) = decode(units, 0);
+    assert!(decode(units, threads).0 == frames, "threads differ");
+    time
 }
 
 #[test]
@@ -115,7 +125,7 @@ fn damaged_streams() {
                 return (slowest, failed);
             }
             let units = damaged_units(&mut Random::new(seed), &streams);
-            match panic::catch_unwind(|| decode(&units)) {
+            match panic::catch_unwind(|| check(&units, 1 + seed as usize % 4)) {
                 Ok(time) => slowest = slowest.max((time, seed)),
                 Err(_) => failed.push(seed),
             }

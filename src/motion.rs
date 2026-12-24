@@ -352,8 +352,8 @@ impl SliceDecoder<'_> {
         current.direct_blocks = blocks;
         let context = self.context;
         let second = context.reference(1, 0)?;
-        self.picture.uses_damaged_reference |= second.damaged;
-        let colocated = &second.macroblocks[address];
+        self.picture.use_reference(second);
+        let colocated = second.picture.macroblock(address);
 
         // Spatial prediction uses the same references and vectors for the
         // whole macroblock, apart from vectors that are set to zero.
@@ -483,13 +483,12 @@ impl SliceDecoder<'_> {
         };
         let context = self.context;
         let mut sources = [None; 2];
-        let mut damaged = false;
         for (list, source) in sources.iter_mut().enumerate() {
             let (index, vector) = current.motion(list, part.block());
             if index >= 0 {
                 let reference = context.reference(list, index as usize)?;
-                damaged |= reference.damaged;
-                *source = Some((&*reference.planes, vector));
+                self.picture.use_reference(reference);
+                *source = Some((&*reference.picture, vector));
             }
         }
         let indices = [0, 1].map(|list| current.ref_idx[list][part.block_8x8()]);
@@ -502,7 +501,6 @@ impl SliceDecoder<'_> {
             sources,
             weights.as_ref(),
         );
-        self.picture.uses_damaged_reference |= damaged;
         Ok(())
     }
 }

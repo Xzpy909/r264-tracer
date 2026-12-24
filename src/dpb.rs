@@ -4,22 +4,21 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::frame::{Frame, Planes};
-use crate::picture::Macroblock;
+use crate::frame::Frame;
+use crate::shared::SharedPicture;
 use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
 use crate::slice_context::ReferenceLists;
 use crate::sps::{PicOrderCntType, Sps};
 
 /// A picture that inter prediction can read from.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Reference {
     /// Tells pictures apart, whatever their place in a list.
     pub id: u32,
-    pub planes: Arc<Planes>,
-    pub macroblocks: Arc<Vec<Macroblock>>,
+    pub picture: Arc<SharedPicture>,
     pub poc: i32,
     pub is_long_term: bool,
-    /// Whether some of its samples are known to be wrong.
+    /// Whether it stands in for a picture that is missing.
     pub damaged: bool,
 }
 
@@ -100,9 +99,10 @@ pub(crate) struct Dpb {
 }
 
 impl Dpb {
-    /// The next frame in output order.
+    /// The next frame in output order, unless it is still being decoded.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        self.ready.pop_front()
+        let is_complete = self.ready.front()?.picture.is_complete();
+        is_complete.then(|| self.ready.pop_front())?
     }
 
     /// Prepares for a new picture and derives its picture order count.
@@ -397,7 +397,7 @@ impl Dpb {
         self.entries.iter().filter(move |e| test(e.marking))
     }
 
-    /// Stores a finished picture: updates the reference marking and outputs
+    /// Stores a picture whose slices have all arrived: updates the reference marking and outputs
     /// the frames whose turn it is.
     ///
     /// `show` is false for a picture that is not worth output.
@@ -406,7 +406,7 @@ impl Dpb {
         sps: &Sps,
         header: &SliceHeader,
         mut order_count: OrderCount,
-        (frame, macroblocks): (Frame, Arc<Vec<Macroblock>>),
+        picture: Arc<SharedPicture>,
         show: bool,
     ) {
         let mut frame_num = header.frame_num;
@@ -459,14 +459,16 @@ impl Dpb {
             fills_gap: false,
             reference: Some(Reference {
                 id,
-                planes: frame.planes.clone(),
-                macroblocks,
+                picture: picture.clone(),
                 poc: order_count.frame(),
                 is_long_term: false,
-                damaged: frame.is_damaged(),
+                damaged: false,
             }),
             is_empty: !show,
-            waiting: show.then_some(frame),
+            waiting: show.then_some(Frame {
+                picture,
+                crop: sps.crop,
+            }),
         });
 
         let (capacity, reorder) = output_limits(sps);

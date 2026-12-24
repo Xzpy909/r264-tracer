@@ -3,6 +3,7 @@
 use crate::dpb::Reference;
 use crate::inter::{self, Area, MotionVector};
 use crate::picture::{Macroblock, Picture};
+use crate::shared::SharedPicture;
 
 /// Mean difference per sample above which a picture without inter prediction
 /// is taken for a new scene.
@@ -14,13 +15,13 @@ const NEW_SCENE: u64 = 24;
 /// `references` are the pictures there are, the nearest one first. Without a
 /// picture that looks similar, the samples around the macroblock are spread
 /// over it.
-pub(crate) fn conceal(picture: &mut Picture, references: &[&Reference]) {
+pub(crate) fn conceal(picture: &mut Picture, references: &[Reference]) {
     let is_missing = |mb: &Macroblock| mb.slice.is_none();
     if !picture.macroblocks.iter().any(is_missing) {
         return;
     }
     let references = match references.first() {
-        Some(nearest) if !is_new_scene(picture, nearest) => references,
+        Some(nearest) if !is_new_scene(picture, &nearest.picture) => references,
         _ => &[],
     };
     let mut is_known: Vec<_> = picture
@@ -65,7 +66,7 @@ impl Around {
 
 /// Whether a picture that has only intra macroblocks shows something else
 /// than the one before it.
-fn is_new_scene(picture: &Picture, before: &Reference) -> bool {
+fn is_new_scene(picture: &Picture, before: &SharedPicture) -> bool {
     let mut difference = 0;
     let mut count = 0;
     for (address, mb) in picture.macroblocks.iter().enumerate() {
@@ -76,11 +77,10 @@ fn is_new_scene(picture: &Picture, before: &Reference) -> bool {
             return false;
         }
         let (at, stride) = picture.origin(address, 0);
+        let (x, y) = (at % stride, at / stride);
         for row in 0..16 {
-            let range = at + row * stride..at + row * stride + 16;
-            let pairs = picture.planes[0][range.clone()]
-                .iter()
-                .zip(&before.planes[0][range]);
+            let samples = &picture.planes[0][at + row * stride..][..16];
+            let pairs = samples.iter().zip(&before.samples(0, y + row)[x..]);
             difference += pairs.map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
         }
         count += 256;
@@ -90,8 +90,8 @@ fn is_new_scene(picture: &Picture, before: &Reference) -> bool {
 
 /// Predicts a macroblock from the reference and vector that fit best to the
 /// samples around it.
-fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[&Reference]) {
-    let mut candidates = vec![(references[0], MotionVector::default())];
+fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[Reference]) {
+    let mut candidates = vec![(&references[0], MotionVector::default())];
     // The neighbours, each with its block at the middle of the shared edge.
     let neighbours = [
         (around.left, 7),
@@ -124,7 +124,7 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[&R
     };
     let stride = picture.stride(0);
     let mut predict = |(reference, vector): (&Reference, MotionVector)| {
-        let sources = [Some((&*reference.planes, vector)), None];
+        let sources = [Some((&*reference.picture, vector)), None];
         inter::predict(&mut picture.planes, stride, area, sources, None);
         mismatch(&picture.planes[0], stride, area, around)
     };
@@ -140,7 +140,7 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[&R
     mb.ref_ids[0] = [reference.id; 4];
     mb.vectors[0] = [vector; 16];
     picture.macroblocks[address] = mb;
-    picture.uses_damaged_reference |= reference.damaged;
+    picture.use_reference(reference);
 }
 
 /// How much the luma samples along the edges of a macroblock differ from

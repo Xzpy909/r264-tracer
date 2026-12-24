@@ -1,14 +1,14 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::conceal;
-use crate::deblock;
 use crate::dpb::Dpb;
 use crate::error::{Error, Result};
 use crate::frame::Frame;
-use crate::macroblock;
+use crate::job::{Job, Pool, Slice};
 use crate::nal::{NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
+use crate::shared::SharedPicture;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::sps::Sps;
@@ -18,7 +18,13 @@ pub struct Decoder {
     pub(crate) sps: [Option<Arc<Sps>>; 32],
     pps: Vec<Option<Arc<Pps>>>,
     picture: Option<Picture>,
+    /// Slices of that picture which wait for it to be complete, because it
+    /// will be decoded on another thread.
+    slices: Vec<Slice>,
     pub(crate) dpb: Dpb,
+    pool: Option<Pool>,
+    /// The latest pictures that went to the pool.
+    in_progress: VecDeque<Arc<SharedPicture>>,
 }
 
 impl Default for Decoder {
@@ -34,7 +40,27 @@ impl Decoder {
             sps: [const { None }; 32],
             pps: vec![None; 256],
             picture: None,
+            slices: Vec::new(),
             dpb: Dpb::default(),
+            pool: None,
+            in_progress: VecDeque::new(),
+        }
+    }
+
+    /// A decoder that uses `count` more threads, to decode that many pictures
+    /// at once. The frames are the same as without them, but there are
+    /// differences on the way:
+    ///
+    /// - [`Decoder::next_frame`] returns a frame some NAL units later.
+    /// - [`Decoder::decode_nal`] does not report errors in the macroblocks of
+    ///   a slice, because they are found later. [`Frame::is_damaged`] tells
+    ///   about them.
+    ///
+    /// With a count of 0 this is the same as [`Decoder::new`].
+    pub fn with_threads(count: usize) -> Decoder {
+        Decoder {
+            pool: (count > 0).then(|| Pool::new(count)),
+            ..Decoder::new()
         }
     }
 
@@ -46,7 +72,7 @@ impl Decoder {
     pub fn decode_nal(&mut self, data: &[u8]) -> Result<()> {
         let nal = NalUnit::parse(data)?;
         match nal.kind {
-            NalType::Slice | NalType::IdrSlice => self.slice(&nal),
+            NalType::Slice | NalType::IdrSlice => self.slice(nal),
             NalType::DataPartition => Err(Error::Unsupported("data partitioning")),
             NalType::Sps => {
                 self.finish_picture();
@@ -91,26 +117,51 @@ impl Decoder {
     pub fn flush(&mut self) {
         self.finish_picture();
         self.dpb.output_all();
-    }
-
-    fn finish_picture(&mut self) {
-        if let Some(mut picture) = self.picture.take() {
-            let sps = picture.sps.clone();
-            let header = picture.first_header.clone();
-            let order_count = picture.order_count;
-            let references = self.dpb.nearest(&header, order_count);
-            // Without either, the picture is all grey.
-            let show =
-                !references.is_empty() || picture.macroblocks.iter().any(|mb| mb.slice.is_some());
-            deblock::deblock(&mut picture);
-            conceal::conceal(&mut picture, &references);
-            let finished = picture.finish();
-            self.dpb
-                .finish_picture(&sps, &header, order_count, finished, show);
+        for picture in self.in_progress.drain(..) {
+            picture.outcome();
         }
     }
 
-    fn slice(&mut self, nal: &NalUnit) -> Result<()> {
+    fn finish_picture(&mut self) {
+        let Some(picture) = self.picture.take() else {
+            return;
+        };
+        let sps = picture.sps.clone();
+        let header = picture.first_header.clone();
+        let order_count = picture.order_count;
+        let shared = picture.shared();
+        let references: Vec<_> = self
+            .dpb
+            .nearest(&header, order_count)
+            .into_iter()
+            .cloned()
+            .collect();
+        let can_conceal = !references.is_empty();
+        let job = Job {
+            picture,
+            slices: std::mem::take(&mut self.slices),
+            references,
+        };
+        if let Some(pool) = &self.pool {
+            while self.in_progress.len() >= pool.size() {
+                if let Some(oldest) = self.in_progress.pop_front() {
+                    oldest.outcome();
+                }
+            }
+            self.in_progress.push_back(shared.clone());
+            pool.submit(job);
+        } else {
+            job.run();
+        }
+        // If nothing was decoded and there is nothing to conceal that with,
+        // the picture is all grey.
+        let macroblocks = shared.width * shared.height / 256;
+        let show = can_conceal || shared.outcome().missing_macroblocks < macroblocks;
+        self.dpb
+            .finish_picture(&sps, &header, order_count, shared, show);
+    }
+
+    fn slice(&mut self, nal: NalUnit) -> Result<()> {
         let pps_id = SliceHeader::peek_pps_id(&nal.rbsp)?;
         let pps = self.pps[usize::from(pps_id)]
             .clone()
@@ -119,7 +170,8 @@ impl Decoder {
             .clone()
             .ok_or(Error::MissingParameterSet)?;
         check_supported(&sps, &pps)?;
-        let (header, reader) = SliceHeader::parse(nal, &sps, &pps)?;
+        let (header, reader) = SliceHeader::parse(&nal, &sps, &pps)?;
+        let start = reader.position();
         if header.redundant_pic_cnt > 0 {
             // A spare copy of a slice of the primary picture.
             return Ok(());
@@ -135,12 +187,28 @@ impl Decoder {
         }
         let picture = self.picture.get_or_insert_with(|| {
             let order_count = self.dpb.start_picture(&sps, &header);
-            Picture::new(sps.clone(), header.clone(), order_count)
+            Picture::new(
+                sps.clone(),
+                header.clone(),
+                order_count,
+                self.pool.is_some(),
+            )
         });
         let poc = picture.order_count.frame();
         let references = self.dpb.reference_lists(&sps, &header, picture.order_count);
         let context = SliceContext::new(&sps, &pps, &header, references, poc);
-        macroblock::decode_slice(picture, &header, &pps, &context, reader)
+        let slice = Slice {
+            header,
+            pps,
+            context,
+            rbsp: nal.rbsp,
+            start,
+        };
+        if self.pool.is_none() {
+            return slice.decode(picture);
+        }
+        self.slices.push(slice);
+        Ok(())
     }
 }
 
