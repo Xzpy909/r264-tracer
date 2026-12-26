@@ -125,19 +125,21 @@ pub(crate) fn luma_dc(levels: &[i32; 16], scan: &Scan, scale: &Scale4x4, qp: u8)
     for (&level, &at) in levels.iter().zip(&scan.blocks_4x4) {
         c[at] = level;
     }
-    let mut hadamard = |at: usize, step: usize| {
-        let [a, b, d, e] = [0, 1, 2, 3].map(|i| c[at + i * step]);
-        let (p, q, s, t) = (a + b, a - b, d + e, d - e);
-        c[at] = p + s;
-        c[at + step] = p - s;
-        c[at + 2 * step] = q - t;
-        c[at + 3 * step] = q + t;
-    };
-    (0..4).for_each(|row| hadamard(row * 4, 1));
-    (0..4).for_each(|column| hadamard(column, 4));
+    (0..4).for_each(|row| hadamard(&mut c, row * 4, 1));
+    (0..4).for_each(|column| hadamard(&mut c, column, 4));
 
     let scale = scale[usize::from(qp % 6)][0];
     c.map(|f| scale_level(f, scale, qp / 6, 6))
+}
+
+/// Transforms four DC coefficients from index `at` on in place.
+fn hadamard(c: &mut [i32], at: usize, step: usize) {
+    let [a, b, d, e] = [0, 1, 2, 3].map(|i| c[at + i * step]);
+    let (p, q, s, t) = (a + b, a - b, d + e, d - e);
+    c[at] = p + s;
+    c[at + step] = p - s;
+    c[at + 2 * step] = q - t;
+    c[at + 3 * step] = q + t;
 }
 
 /// Transforms and scales the DC coefficients of a 4:2:0 chroma component
@@ -149,6 +151,23 @@ pub(crate) fn chroma_dc(levels: &[i32; 4], scale: &Scale4x4, qp: u8) -> [i32; 4]
         let value = i64::from(limit(f) * scale) << (qp / 6) >> 5;
         limit(value.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
     })
+}
+
+/// The same for 4:2:2, where the result is in raster order of two blocks in a
+/// row and four in a column. `qp` is that of the other coefficients.
+pub(crate) fn chroma_dc_422(levels: &[i32; 8], scale: &Scale4x4, qp: u8) -> [i32; 8] {
+    /// Which level goes to each raster position (8-305).
+    const SCAN: [usize; 8] = [0, 2, 1, 5, 3, 6, 4, 7];
+    let mut c = SCAN.map(|at| levels[at]);
+    for row in c.chunks_exact_mut(2) {
+        let [a, b] = [row[0], row[1]];
+        (row[0], row[1]) = (a + b, a - b);
+    }
+    (0..2).for_each(|column| hadamard(&mut c, column, 2));
+
+    let qp = qp + 3;
+    let scale = scale[usize::from(qp % 6)][0];
+    c.map(|f| scale_level(f, scale, qp / 6, 6))
 }
 
 /// Inverse 4x4 transform (clause 8.5.12.2), added to the prediction that is
@@ -280,6 +299,7 @@ mod tests {
                 add_residual_8x8(&mut block, &mut [0u16; 64], 0, 8, 10);
                 luma_dc(&[level; 16], scan, &[[255 * 29; 16]; 6], qp);
                 chroma_dc(&[level; 4], &[[255 * 29; 16]; 6], qp);
+                chroma_dc_422(&[level; 8], &[[255 * 29; 16]; 6], qp);
             }
         }
     }

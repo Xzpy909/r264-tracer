@@ -2,7 +2,8 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::sample::BitDepths;
+use crate::frame::ChromaFormat;
+use crate::sample::Format;
 
 /// Largest width or height in macroblocks: `Sqrt(MaxFS * 8)` at level 6.2.
 const MAX_MBS_PER_SIDE: u32 = 1055;
@@ -281,14 +282,18 @@ impl Sps {
         })
     }
 
-    /// Those of the samples in frames, where chroma that is not in the stream
+    /// That of the samples in frames, where chroma that is not in the stream
     /// has the depth of luma.
-    pub(crate) fn bit_depths(&self) -> BitDepths {
-        BitDepths {
-            luma: self.bit_depth_luma,
-            chroma: match self.chroma_array_type() {
+    pub(crate) fn format(&self) -> Format {
+        Format {
+            luma_depth: self.bit_depth_luma,
+            chroma_depth: match self.chroma_array_type() {
                 0 => self.bit_depth_luma,
                 _ => self.bit_depth_chroma,
+            },
+            chroma: match self.chroma_array_type() {
+                2 => ChromaFormat::Yuv422,
+                _ => ChromaFormat::Yuv420,
             },
         }
     }

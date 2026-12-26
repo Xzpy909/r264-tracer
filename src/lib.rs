@@ -5,7 +5,7 @@
 //!
 //! # Status
 //!
-//! Decodes video of the Baseline, Main, High and High 10 profiles.
+//! Decodes video of the Baseline, Main, High, High 10 and High 4:2:2 profiles.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!
@@ -65,4 +65,4 @@ mod transform;
 pub use bits::BitReader;
 pub use decoder::Decoder;
 pub use error::{Error, Result};
-pub use frame::Frame;
+pub use frame::{ChromaFormat, Frame};

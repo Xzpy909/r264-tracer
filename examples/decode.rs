@@ -1,7 +1,9 @@
-//! Decodes a raw H.264 stream (Annex B) into a raw I420 file.
+//! Decodes a raw H.264 stream (Annex B) into a raw file with the planes
+//! of each frame: Y, Cb, Cr.
 //!
-//! Above 8 bits, each sample takes two bytes, low byte first. FFmpeg calls that
-//! `yuv420p10le`.
+//! Most video is 4:2:0 with 8 bits, which FFmpeg calls `yuv420p`. Above 8 bits,
+//! each sample takes two bytes, low byte first: `yuv420p10le`. With 4:2:2 chroma
+//! it is `yuv422p` or `yuv422p10le`.
 //!
 //! ```sh
 //! cargo run --release --example decode -- clip.h264 clip.yuv
@@ -26,13 +28,15 @@ fn main() -> ExitCode {
         let (mut frames, mut errors) = (0, 0);
         let mut drain = |decoder: &mut Decoder| -> std::io::Result<()> {
             while let Some(frame) = decoder.next_frame() {
-                if frame.rows(0).is_some() {
-                    out.write_all(&frame.to_i420())?;
-                } else {
+                for plane in 0..3 {
+                    for row in frame.rows(plane).into_iter().flatten() {
+                        out.write_all(row)?;
+                    }
                     // More than 8 bits: two bytes for each sample.
-                    let samples = frame.to_i420_16();
-                    let bytes: Vec<_> = samples.into_iter().flat_map(u16::to_le_bytes).collect();
-                    out.write_all(&bytes)?;
+                    for row in frame.rows_16(plane).into_iter().flatten() {
+                        let bytes: Vec<_> = row.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        out.write_all(&bytes)?;
+                    }
                 }
                 frames += 1;
             }

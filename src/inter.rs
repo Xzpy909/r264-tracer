@@ -1,7 +1,8 @@
 //! Inter prediction: fractional sample interpolation (clause 8.4.2.2) and
 //! weighting (8.4.2.3).
 
-use crate::sample::{BitDepths, Planes, Sample, with_planes};
+use crate::frame::ChromaFormat;
+use crate::sample::{Format, Planes, Sample, with_planes};
 use crate::shared::View;
 
 /// A motion vector in quarter luma samples.
@@ -21,7 +22,7 @@ pub(crate) struct Area {
 }
 
 /// A reference picture with a motion vector and what to add to the vertical
-/// part of it for chroma. Lines of chroma in the two fields of a frame are not
+/// part of it for 4:2:0 chroma. Its lines in the two fields of a frame are not
 /// where those of luma are, so vectors between them need that.
 pub(crate) type Prediction<'a> = (&'a View, MotionVector, i16);
 
@@ -40,10 +41,11 @@ pub(crate) struct Weights {
 }
 
 /// Where the lines of the current picture are in its luma plane. In the chroma
-/// planes both numbers are half as large.
+/// planes, whose rows are half as long, both numbers are half as large.
 #[derive(Clone, Copy)]
 pub(crate) struct Lines {
-    /// Index of the first sample. Of a frame, only one field may be meant.
+    /// Index of the first sample, at the start of line 0 or 1. Of a frame, only
+    /// one field may be meant.
     pub start: usize,
     pub stride: usize,
 }
@@ -52,37 +54,37 @@ pub(crate) struct Lines {
 /// Without `weights` two predictions are averaged.
 pub(crate) fn predict(
     planes: &mut Planes,
-    depths: BitDepths,
+    format: Format,
     lines: Lines,
     area: Area,
     sources: [Option<Prediction>; 2],
     weights: Option<&Weights>,
 ) {
     with_planes!(planes, planes => {
-        predict_planes(planes, depths, lines, area, sources, weights);
+        predict_planes(planes, format, lines, area, sources, weights);
     });
 }
 
 fn predict_planes<S: Sample>(
     planes: &mut [Vec<S>; 3],
-    depths: BitDepths,
+    format: Format,
     lines: Lines,
     area: Area,
     sources: [Option<Prediction>; 2],
     weights: Option<&Weights>,
 ) {
     for (plane, samples) in planes.iter_mut().enumerate() {
-        let shift = usize::from(plane > 0);
+        let (shift_x, shift_y) = format.shifts(plane);
         let area = Area {
-            x: area.x >> shift,
-            y: area.y >> shift,
-            width: area.width >> shift,
-            height: area.height >> shift,
+            x: area.x >> shift_x,
+            y: area.y >> shift_y,
+            width: area.width >> shift_x,
+            height: area.height >> shift_y,
         };
-        let stride = lines.stride >> shift;
-        let depth = depths.of_plane(plane);
+        let stride = lines.stride >> shift_x;
+        let depth = format.depth(plane);
         let weights = weights.map(|w| PlaneWeights {
-            log2_denominator: w.log2_denominators[shift],
+            log2_denominator: w.log2_denominators[usize::from(plane > 0)],
             factors: [0, 1].map(|list| {
                 let (weight, offset) = w.factors[list][plane];
                 // Offsets are in units of 8-bit samples.
@@ -95,14 +97,18 @@ fn predict_planes<S: Sample>(
             depth,
         };
         let sources = sources.map(|s| {
-            s.map(|(picture, mut vector, chroma_offset)| {
-                if plane > 0 {
-                    vector.y = vector.y.wrapping_add(chroma_offset);
-                }
-                (plane_of(picture), vector)
+            s.map(|(picture, vector, chroma_offset)| {
+                let (x, y) = (i32::from(vector.x), i32::from(vector.y));
+                // In quarters of a luma sample and in eighths of a chroma sample.
+                let y = match (plane, format.chroma) {
+                    (0, _) => y,
+                    (_, ChromaFormat::Yuv420) => y + i32::from(chroma_offset),
+                    (_, ChromaFormat::Yuv422) => 2 * y,
+                };
+                (plane_of(picture), (x, y))
             })
         });
-        let target = &mut samples[(lines.start >> shift) + area.y * stride + area.x..];
+        let target = &mut samples[(lines.start >> shift_x) + area.y * stride + area.x..];
         match (area.width, plane) {
             (16, 0) => {
                 predict_plane::<S, 16>(target, stride, area, sources, weights, luma::<S, 16>)
@@ -136,9 +142,9 @@ fn predict_plane<S: Sample, const W: usize>(
     target: &mut [S],
     stride: usize,
     area: Area,
-    sources: [Option<(PlaneOf, MotionVector)>; 2],
+    sources: [Option<(PlaneOf, (i32, i32))>; 2],
     weights: Option<PlaneWeights>,
-    interpolate: fn(PlaneOf, Area, MotionVector, &mut [S], usize),
+    interpolate: fn(PlaneOf, Area, (i32, i32), &mut [S], usize),
 ) {
     let (list, first, second) = match sources {
         [Some(first), second] => (0, first, second),
@@ -302,11 +308,10 @@ fn round<S: Sample, const W: usize>(sums: [S::Sum; W], depth: u8) -> [S; W] {
 fn luma<S: Sample, const W: usize>(
     plane: PlaneOf,
     area: Area,
-    vector: MotionVector,
+    (mv_x, mv_y): (i32, i32),
     out: &mut [S],
     out_stride: usize,
 ) {
-    let (mv_x, mv_y) = (i32::from(vector.x), i32::from(vector.y));
     let mut buffer = [S::default(); BUFFER_STRIDE * BUFFER_STRIDE];
     let depth = plane.depth;
     let source = Source::<S>::new(
@@ -393,11 +398,10 @@ fn centre<S: Sample, const W: usize>(s: &[[S::Sum; W]; 6], depth: u8) -> [S; W] 
 fn chroma<S: Sample, const W: usize>(
     plane: PlaneOf,
     area: Area,
-    vector: MotionVector,
+    (mv_x, mv_y): (i32, i32),
     out: &mut [S],
     out_stride: usize,
 ) {
-    let (mv_x, mv_y) = (i32::from(vector.x), i32::from(vector.y));
     let mut buffer = [S::default(); BUFFER_STRIDE * BUFFER_STRIDE];
     let source = Source::<S>::new(
         plane,

@@ -5,11 +5,24 @@ use crate::sample::Sample;
 use crate::shared::SharedPicture;
 use crate::sps::Crop;
 
-/// A decoded frame: 4:2:0 planes in the order Y, Cb, Cr. Cb and Cr of
-/// black-and-white video are medium grey everywhere, which is 128 for 8 bits.
+/// How many samples Cb and Cr have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChromaFormat {
+    /// 4:2:0: half as many as luma in each row, in half as many rows. Most
+    /// video is like that.
+    #[default]
+    Yuv420,
+    /// 4:2:2: half as many as luma in each row, in as many rows.
+    Yuv422,
+}
+
+/// A decoded frame: planes in the order Y, Cb, Cr. Cb and Cr of black-and-white
+/// video are 4:2:0 and medium grey everywhere, which is 128 for 8 bits.
 ///
-/// Samples have 8 bits in most video, and up to 10 in the High 10 profile.
-/// [`Frame::to_i420`] always gives 8 bits. To get all of them, use
+/// Most video is 4:2:0 with 8 bits per sample. The High 10 and High 4:2:2
+/// profiles have up to 10 bits, and the latter also has 4:2:2.
+/// [`Frame::to_i420`] always gives 4:2:0 with 8 bits. To get all there is, use
 /// [`Frame::rows`] for 8-bit frames and [`Frame::rows_16`] for others.
 #[derive(Clone)]
 pub struct Frame {
@@ -23,7 +36,7 @@ impl PartialEq for Frame {
     fn eq(&self, other: &Frame) -> bool {
         (self.width(), self.height()) == (other.width(), other.height())
             && self.timestamp == other.timestamp
-            && self.picture.bit_depths == other.picture.bit_depths
+            && self.picture.format == other.picture.format
             && self.picture.outcome() == other.picture.outcome()
             && (0..3).all(|plane| match self.is_eight_bit() {
                 true => self.samples::<u8>(plane).eq(other.samples(plane)),
@@ -39,6 +52,7 @@ impl fmt::Debug for Frame {
         f.debug_struct("Frame")
             .field("width", &self.width())
             .field("height", &self.height())
+            .field("chroma_format", &self.chroma_format())
             .field("bit_depth", &self.bit_depth(0))
             .field("missing_macroblocks", &self.missing_macroblocks())
             .field("is_damaged", &self.is_damaged())
@@ -66,20 +80,23 @@ impl Frame {
 
     /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr.
     pub fn plane_size(&self, plane: usize) -> (usize, usize) {
-        match plane {
-            0 => (self.width(), self.height()),
-            // Cropping is in steps of two luma samples, so both are even.
-            _ => (self.width() / 2, self.height() / 2),
-        }
+        // Cropping is in steps of whole chroma samples.
+        let (x, y) = self.picture.format.shifts(plane);
+        (self.width() >> x, self.height() >> y)
+    }
+
+    /// Whether Cb and Cr are 4:2:0 or 4:2:2.
+    pub fn chroma_format(&self) -> ChromaFormat {
+        self.picture.format.chroma
     }
 
     /// Bits per sample of a plane: 8, 9 or 10. Luma and chroma can differ.
     pub fn bit_depth(&self, plane: usize) -> u8 {
-        self.picture.bit_depths.of_plane(plane)
+        self.picture.format.depth(plane)
     }
 
     fn is_eight_bit(&self) -> bool {
-        self.picture.bit_depths.is_eight()
+        self.picture.format.is_eight()
     }
 
     /// The visible rows of a plane, from top to bottom, if all planes have
@@ -96,9 +113,9 @@ impl Frame {
 
     fn samples<S: Sample>(&self, plane: usize) -> impl Iterator<Item = &[S]> {
         let (width, height) = self.plane_size(plane);
-        let shift = usize::from(plane != 0);
-        let left = self.crop.left as usize >> shift;
-        let top = self.crop.top as usize >> shift;
+        let (shift_x, shift_y) = self.picture.format.shifts(plane);
+        let left = self.crop.left as usize >> shift_x;
+        let top = self.crop.top as usize >> shift_y;
         (top..top + height).map(move |y| &self.picture.samples(plane, y)[left..left + width])
     }
 
@@ -118,37 +135,57 @@ impl Frame {
     }
 
     /// The visible picture as planar I420 bytes without padding. Samples with
-    /// more than 8 bits are rounded.
+    /// more than 8 bits are rounded. Of 4:2:2 chroma, every two rows are
+    /// averaged into one.
     pub fn to_i420(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.width() * self.height() * 3 / 2);
+        let mut out = self.i420_buffer();
         for plane in 0..3 {
             if self.is_eight_bit() {
-                self.samples(plane)
-                    .for_each(|row| out.extend_from_slice(row));
+                self.for_i420_rows::<u8>(plane, |row| out.extend_from_slice(row));
                 continue;
             }
             let extra = self.bit_depth(plane) - 8;
             let half = (1 << extra) >> 1;
             let round = |sample: &u16| ((sample + half) >> extra).min(255) as u8;
-            self.samples(plane)
-                .for_each(|row| out.extend(row.iter().map(round)));
+            self.for_i420_rows(plane, |row| out.extend(row.iter().map(round)));
         }
         out
     }
 
-    /// The visible picture as planar I420 without padding, with the bit depth
-    /// it was coded with.
+    /// The same with the bit depth that the picture was coded with.
     pub fn to_i420_16(&self) -> Vec<u16> {
-        let mut out = Vec::with_capacity(self.width() * self.height() * 3 / 2);
+        let mut out = self.i420_buffer();
         for plane in 0..3 {
             if self.is_eight_bit() {
-                self.samples::<u8>(plane)
-                    .for_each(|row| out.extend(row.iter().map(|&s| u16::from(s))));
+                self.for_i420_rows::<u8>(plane, |row| {
+                    out.extend(row.iter().map(|&s| u16::from(s)));
+                });
             } else {
-                self.samples(plane)
-                    .for_each(|row| out.extend_from_slice(row));
+                self.for_i420_rows(plane, |row| out.extend_from_slice(row));
             }
         }
         out
+    }
+
+    /// An empty vector with room for the picture as I420.
+    fn i420_buffer<T>(&self) -> Vec<T> {
+        let chroma_size = self.width() / 2 * self.height().div_ceil(2);
+        Vec::with_capacity(self.width() * self.height() + 2 * chroma_size)
+    }
+
+    /// Goes through the visible rows of a plane as I420 has them.
+    fn for_i420_rows<S: Sample>(&self, plane: usize, mut use_row: impl FnMut(&[S])) {
+        let mut rows = self.samples::<S>(plane);
+        if plane == 0 || self.chroma_format() == ChromaFormat::Yuv420 {
+            return rows.for_each(use_row);
+        }
+        let mut mean = Vec::with_capacity(self.width() / 2);
+        while let Some(upper) = rows.next() {
+            // An odd number of rows is possible.
+            let lower = rows.next().unwrap_or(upper);
+            mean.clear();
+            mean.extend(upper.iter().zip(lower).map(|(&a, &b)| S::average(a, b)));
+            use_row(&mean);
+        }
     }
 }

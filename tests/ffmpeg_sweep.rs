@@ -131,6 +131,25 @@ const HIGH_10: [(u32, &str); 9] = [
     ),
 ];
 
+/// The same for the High 4:2:2 profile, with 8 and with 10 bits per sample.
+const HIGH_422: [(u32, &str); 12] = [
+    (3, "keyint=1:partitions=all"),
+    (3, "keyint=1:cabac=0:slices=3:chroma-qp-offset=-12"),
+    (3, "keyint=1:constrained-intra=1:chroma-qp-offset=12"),
+    (3, "keyint=1:cqm=jvt:deblock=6,6"),
+    (8, "bframes=0:ref=3:partitions=all:cabac=0:weightp=2"),
+    (8, "bframes=3:b-adapt=0:ref=3:partitions=all:direct=spatial"),
+    (8, "bframes=3:b-adapt=0:ref=3:direct=temporal:weightb=1"),
+    (8, "bframes=2:b-adapt=0:cqm=jvt:slice-max-mbs=7:deblock=3,3"),
+    (8, "bframes=2:b-adapt=0:sliced-threads=1:threads=3:cabac=0"),
+    (
+        8,
+        "bframes=1:b-adapt=0:aq-mode=2:aq-strength=3:no-dct-decimate=1",
+    ),
+    (8, "tff=1:bframes=2:b-adapt=0:ref=3:partitions=all"),
+    (8, "bff=1:bframes=2:b-adapt=0:ref=3:cabac=0:direct=temporal"),
+];
+
 /// Interlaced video for the High profile, where x264 chooses between field and
 /// frame macroblocks for each pair. With constrained intra prediction and P
 /// slices, it makes streams that are not valid.
@@ -188,6 +207,12 @@ fn matches_ffmpeg() {
                         }
                         compare(source, frames, qp, "high10", options, &path);
                     }
+                    for (frames, options) in HIGH_422 {
+                        compare(source, frames, qp, "high422", options, &path);
+                        if qp >= 9 || !options.contains("cqm") {
+                            compare(source, frames, qp, "high422-10", options, &path);
+                        }
+                    }
                     let source = format!("{source},tinterlace=interleave_top");
                     for (frames, options) in INTERLACED {
                         for order in ["tff", "bff"] {
@@ -205,9 +230,11 @@ fn matches_ffmpeg() {
 /// Encodes some frames and compares both decoders' output.
 fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path: &Path) {
     let case = format!("{source} qp={qp} {profile} {options}");
-    let format = match profile {
-        "high10" => "yuv420p10le",
-        _ => "yuv420p",
+    let (profile, format) = match profile {
+        "high10" => (profile, "yuv420p10le"),
+        "high422" => (profile, "yuv422p"),
+        "high422-10" => ("high422", "yuv422p10le"),
+        _ => (profile, "yuv420p"),
     };
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])

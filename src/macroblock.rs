@@ -3,6 +3,7 @@
 use crate::bits::BitReader;
 use crate::cabac::{self, Cabac, Contexts};
 use crate::error::{Error, Result};
+use crate::frame::ChromaFormat;
 use crate::intra::{self, Available, Target};
 use crate::job::Slice;
 use crate::neighbours::{Neighbours, Usable};
@@ -13,7 +14,8 @@ use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
 use crate::syntax::{Entropy, ResidualBlock};
 use crate::transform::{
-    add_residual_4x4, add_residual_8x8, chroma_dc, chroma_qp, luma_dc, scale_4x4, scale_8x8,
+    add_residual_4x4, add_residual_8x8, chroma_dc, chroma_dc_422, chroma_qp, luma_dc, scale_4x4,
+    scale_8x8,
 };
 
 /// Raster position of each luma 4x4 block in decoding order (Figure 6-10).
@@ -99,9 +101,10 @@ struct Levels {
     /// Luma in decoding order: 16 levels for each 4x4 block, of which
     /// Intra_16x16 uses 15, or 64 for each 8x8 block.
     luma: [i32; 256],
-    chroma_dc: [[i32; 4]; 2],
-    /// 15 levels for each block of Cb, then of Cr.
-    chroma_ac: [[i32; 16]; 8],
+    /// 4:2:0 has only four of each.
+    chroma_dc: [[i32; 8]; 2],
+    /// 15 levels for each block of Cb and of Cr. 4:2:0 has only four of each.
+    chroma_ac: [[[i32; 16]; 8]; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,7 +372,7 @@ impl<'a> SliceDecoder<'a> {
             current.kind = Kind::Pcm;
             self.pcm(address)?;
             self.previous_qp_changed = false;
-            current.total_coeff = [16; 24];
+            current.total_coeff = [16; 32];
             current.coded_block_pattern = 0x2f;
             current.coded_dc = 0b111;
             return Ok(current);
@@ -420,8 +423,8 @@ impl<'a> SliceDecoder<'a> {
         let mut levels = Levels {
             luma_dc: [0; 16],
             luma: [0; 256],
-            chroma_dc: [[0; 4]; 2],
-            chroma_ac: [[0; 16]; 8],
+            chroma_dc: [[0; 8]; 2],
+            chroma_ac: [[[0; 16]; 8]; 2],
         };
         let has_levels =
             current.coded_block_pattern != 0 || matches!(mode, LumaMode::Intra16x16(_));
@@ -429,7 +432,7 @@ impl<'a> SliceDecoder<'a> {
         self.previous_qp_changed = delta != 0;
         if has_levels {
             // From -QpBdOffset to 51, where it wraps around.
-            let offset = i32::from(qp_offset(self.picture.bit_depths.luma));
+            let offset = i32::from(qp_offset(self.picture.format.luma_depth));
             let from_0 = i32::from(self.qp) + offset + delta;
             self.qp = (from_0.rem_euclid(52 + offset) - offset) as i8;
             self.residual(neighbours, current, &mut levels, mode)?;
@@ -441,16 +444,19 @@ impl<'a> SliceDecoder<'a> {
     /// Copies the samples of an I_PCM macroblock.
     fn pcm(&mut self, address: usize) -> Result<()> {
         // Without chroma it stays grey.
-        let mut samples = [grey(self.picture.bit_depths.chroma); 384];
-        self.pcm_samples(&mut samples)?;
+        let format = self.picture.format;
+        let (width, height) = format.macroblock_size(1);
+        let mut samples = [grey(format.chroma_depth); 512];
+        let samples = &mut samples[..256 + 2 * width * height];
+        self.pcm_samples(samples)?;
         let (luma, chroma) = samples.split_at(256);
-        let (cb, cr) = chroma.split_at(64);
+        let (cb, cr) = chroma.split_at(width * height);
         for (plane, samples) in [luma, cb, cr].into_iter().enumerate() {
-            let size = if plane == 0 { 16 } else { 8 };
+            let (width, _) = format.macroblock_size(plane);
             let Place { at, stride, .. } = self.place(address, plane);
             with_planes!(&mut self.picture.planes, planes => {
-                for (y, row) in samples.chunks_exact(size).enumerate() {
-                    let to = &mut planes[plane][at + y * stride..][..size];
+                for (y, row) in samples.chunks_exact(width).enumerate() {
+                    let to = &mut planes[plane][at + y * stride..][..width];
                     for (to, &sample) in to.iter_mut().zip(row) {
                         *to = sample as _;
                     }
@@ -467,9 +473,10 @@ impl<'a> SliceDecoder<'a> {
         for blocks in BLOCK_ORDER.chunks_exact(step) {
             // Neighbours that cannot be used count as not available here too.
             let is_constrained = self.context.constrained_intra_pred;
-            let beside = neighbours.beside(self.picture, current, blocks[0], 4, |mb, block| {
-                (!is_constrained || mb.is_intra()).then_some(mb.intra_modes[block])
-            });
+            let beside =
+                neighbours.beside(self.picture, current, blocks[0], (4, 4), |mb, block| {
+                    (!is_constrained || mb.is_intra()).then_some(mb.intra_modes[block])
+                });
             let predicted = match (beside.left.flatten(), beside.above.flatten()) {
                 (Some(left), Some(above)) => left.min(above),
                 _ => 2,
@@ -485,7 +492,7 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
-    /// `residual()` for 4:2:0.
+    /// `residual()` for all but 4:4:4.
     fn residual(
         &mut self,
         neighbours: &Neighbours,
@@ -527,16 +534,21 @@ impl<'a> SliceDecoder<'a> {
                 self.residual_block(neighbours, current, kind, levels)?;
             }
         }
+        // 4 or 8 for each component.
+        let (_, height) = self.picture.format.macroblock_size(1);
+        let chroma_blocks = height / 2;
         if cbp_chroma > 0 {
             for (component, dc) in levels.chroma_dc.iter_mut().enumerate() {
                 let kind = ResidualBlock::ChromaDc(component);
-                self.residual_block(neighbours, current, kind, dc)?;
+                self.residual_block(neighbours, current, kind, &mut dc[..chroma_blocks])?;
             }
         }
         if cbp_chroma == 2 {
-            for (block, ac) in levels.chroma_ac.iter_mut().enumerate() {
-                let kind = ResidualBlock::ChromaAc(block / 4, block % 4);
-                self.residual_block(neighbours, current, kind, &mut ac[..15])?;
+            for (component, blocks) in levels.chroma_ac.iter_mut().enumerate() {
+                for (block, ac) in blocks[..chroma_blocks].iter_mut().enumerate() {
+                    let kind = ResidualBlock::ChromaAc(component, block);
+                    self.residual_block(neighbours, current, kind, &mut ac[..15])?;
+                }
             }
         }
         Ok(())
@@ -558,6 +570,7 @@ impl<'a> SliceDecoder<'a> {
     }
 
     fn predict_chroma(&mut self, address: usize, usable: &Usable, mode: u8) -> Result<()> {
+        let (_, height) = self.picture.format.macroblock_size(1);
         for plane in 1..3 {
             let Place { at, stride, depth } = self.place(address, plane);
             with_planes!(&mut self.picture.planes, planes => {
@@ -567,7 +580,7 @@ impl<'a> SliceDecoder<'a> {
                     stride,
                     depth,
                 };
-                intra::predict_chroma(&mut target, mode, usable.whole(), usable.left)
+                intra::predict_chroma(&mut target, height, mode, usable.whole(), usable.left)
             })?;
         }
         Ok(())
@@ -578,9 +591,10 @@ impl<'a> SliceDecoder<'a> {
         for component in 0..2 {
             let place = self.place(address, 1 + component);
             let context = self.context;
+            let format = self.picture.format.chroma;
             with_planes!(&mut self.picture.planes, planes => {
                 let plane = &mut planes[1 + component];
-                add_chroma(plane, place, component, current, context, levels);
+                add_chroma(plane, place, format, component, current, context, levels);
             });
         }
     }
@@ -590,7 +604,7 @@ impl<'a> SliceDecoder<'a> {
         Place {
             at,
             stride,
-            depth: self.picture.bit_depths.of_plane(plane),
+            depth: self.picture.format.depth(plane),
         }
     }
 }
@@ -692,6 +706,7 @@ fn reconstruct_luma<S: Sample>(
 fn add_chroma<S: Sample>(
     plane: &mut [S],
     place: Place,
+    format: ChromaFormat,
     component: usize,
     current: &Macroblock,
     context: &SliceContext,
@@ -706,15 +721,26 @@ fn add_chroma<S: Sample>(
     let qp = (chroma_qp(current.qp, offset, depth) + qp_offset(depth)) as u8;
     let kind = if current.is_intra() { 0 } else { 3 };
     let scale = &context.level_scale.scale_4x4[kind + 1 + component];
-    let dc = chroma_dc(&levels.chroma_dc[component], scale, qp);
-    for (block, dc) in dc.into_iter().enumerate() {
-        let index = component * 4 + block;
-        if dc == 0 && current.total_coeff[16 + index] == 0 {
+    let levels_dc = &levels.chroma_dc[component];
+    let (dc_420, dc_422);
+    let dc: &[i32] = match format {
+        ChromaFormat::Yuv420 => {
+            let [a, b, c, d, ..] = *levels_dc;
+            dc_420 = chroma_dc(&[a, b, c, d], scale, qp);
+            &dc_420
+        }
+        ChromaFormat::Yuv422 => {
+            dc_422 = chroma_dc_422(levels_dc, scale, qp);
+            &dc_422
+        }
+    };
+    for (block, &dc) in dc.iter().enumerate() {
+        if dc == 0 && current.total_coeff[16 + 8 * component + block] == 0 {
             continue;
         }
         let mut coeffs = [0; 16];
         scale_4x4(
-            &levels.chroma_ac[index][..15],
+            &levels.chroma_ac[component][block][..15],
             1,
             context.scan,
             scale,

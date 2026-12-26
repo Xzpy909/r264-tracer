@@ -15,7 +15,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
-| Pictures | 4:2:0 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
+| Pictures | 4:2:0, 4:2:2 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
 | Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -26,10 +26,10 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Slices | Several per picture, in any order, slice groups (FMO), redundant slices |
 | Deblocking | Complete for the above |
 
-That covers all of the Baseline, Main, High and High 10 profiles, which is what
-**most video files** contain. Everything else is reported as
-`Error::Unsupported`. All parameter sets and slice headers are parsed already,
-also for features that are not decoded.
+That covers all of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
+which is what **most video files** contain, also many from professional cameras.
+Everything else is reported as `Error::Unsupported`. All parameter sets and slice
+headers are parsed already, also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. If the stream has a redundant slice for a lost one, that takes
@@ -49,7 +49,7 @@ frame is not in the stream, the frame shows the other one with its lines doubled
    macroblocks.
 6. **Speed** (done): benchmarks and tuning, threads.
 7. **Later** (done): 10-bit video, pictures from MP4 and MKV files, interlaced
-   video, slice groups and redundant slices.
+   video, slice groups and redundant slices, 4:2:2 chroma.
 
 ## Use
 
@@ -71,8 +71,11 @@ decoder.flush();
 // Take the last frame with `next_frame()`.
 ```
 
-`to_i420` always gives 8 bits per sample. Video with 9 or 10 bits is rounded to
-that; `Frame::to_i420_16` and `Frame::rows_16` give all of them.
+`to_i420` always gives 4:2:0 with 8 bits per sample. Video with 9 or 10 bits is
+rounded to that; `Frame::to_i420_16` and `Frame::rows_16` give all of them. Of
+4:2:2 video, both `to_i420` functions average every two rows of chroma.
+`Frame::rows` and `Frame::rows_16` give the rows as they are, and
+`Frame::chroma_format` and `Frame::plane_size` tell how many there are.
 
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:
@@ -91,7 +94,8 @@ while let Some(frame) = decoder.next_frame() {
 After a jump to another place in the file, call `Decoder::reset` and go on with a
 key frame.
 
-From the command line, to a raw I420 file:
+From the command line, to a raw file with the planes of each frame (I420 for most
+video):
 
 ```sh
 cargo run --release --example decode -- clip.h264 clip.yuv
@@ -119,7 +123,7 @@ Larger tests run on request. Two compare with FFmpeg:
 cargo test --release matches_ffmpeg -- --ignored
 ```
 
-- `tests/ffmpeg_sweep.rs` encodes 2828 small streams with x264 at different
+- `tests/ffmpeg_sweep.rs` encodes 3676 small streams with x264 at different
   quantizers, slice layouts, prediction and filter settings.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures,
@@ -134,9 +138,9 @@ R264_OPENH264=path/to/h264dec cargo test --release openh264 -- --ignored
 
 `tests/conformance.rs` checks the official conformance streams, which have to be
 downloaded first. All that use only supported features match: 133 of the 135 in
-the main set and 46 of the 51 tested in the High profile set. Nine High 10
-streams come without decoded frames, and match FFmpeg. The others use SP slices
-or 4:2:2 chroma.
+the main set and 55 of the 69 in the High profile set. The two others in the main
+set use SP slices. The other 14 in the High profile set, and 14 more for the
+High 10 and High 4:2:2 profiles, come without decoded frames, and match FFmpeg.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:

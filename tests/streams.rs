@@ -3,7 +3,7 @@
 mod common;
 
 use r264_tracer::nal::{self, NalType, NalUnit};
-use r264_tracer::{Decoder, Frame, pps::Pps, slice::SliceHeader, sps::Sps};
+use r264_tracer::{ChromaFormat, Decoder, Frame, pps::Pps, slice::SliceHeader, sps::Sps};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -15,7 +15,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 24] = [
+const STREAMS: [(&str, &[u8], &str); 28] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -49,6 +49,11 @@ const STREAMS: [(&str, &[u8], &str); 24] = [
     stream!("random-pairs-high10"),
     // Slice groups, slices in any order and redundant slices.
     stream!("random-groups"),
+    // 4:2:2 chroma.
+    stream!("high10-422"),
+    stream!("interlaced-422"),
+    stream!("random-422"),
+    stream!("random-pairs-high10-422"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {
@@ -112,6 +117,33 @@ fn frames_with_more_bits() {
     assert!(frame.rows_16(0).is_none());
     let bytes = frame.to_i420().into_iter().map(u16::from);
     assert!(bytes.eq(frame.to_i420_16()));
+}
+
+#[test]
+fn frames_with_more_chroma() {
+    let (_, stream, _) = STREAMS[0];
+    let frame = &common::decode(stream)[0];
+    assert_eq!(frame.chroma_format(), ChromaFormat::Yuv420);
+
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "high10-422").unwrap();
+    let frame = &common::decode(stream)[0];
+    assert_eq!(frame.chroma_format(), ChromaFormat::Yuv422);
+    // An odd number of rows is only possible here.
+    let sizes = [0, 1, 2].map(|plane| frame.plane_size(plane));
+    assert_eq!(sizes, [(150, 87), (75, 87), (75, 87)]);
+
+    // Every two rows of chroma become one, and the last one stays alone.
+    let mut expected: Vec<u16> = frame.rows_16(0).unwrap().flatten().copied().collect();
+    for plane in 1..3 {
+        let rows: Vec<_> = frame.rows_16(plane).unwrap().collect();
+        for pair in rows.chunks(2) {
+            let both = pair[0].iter().zip(pair[pair.len() - 1]);
+            expected.extend(both.map(|(a, b)| (a + b).div_ceil(2)));
+        }
+    }
+    assert_eq!(frame.to_i420_16(), expected);
+    let rounded = expected.iter().map(|&s| ((s + 2) / 4).min(255) as u8);
+    assert!(rounded.eq(frame.to_i420()));
 }
 
 /// Decodes as an application does, which takes frames as they come.

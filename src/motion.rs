@@ -542,7 +542,7 @@ impl SliceDecoder<'_> {
         let weights = context.weights(indices);
         inter::predict(
             &mut self.picture.planes,
-            self.picture.bit_depths,
+            self.picture.format,
             lines,
             area,
             sources,

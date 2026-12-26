@@ -251,6 +251,24 @@ static COEFF_TOKEN_CHROMA_DC: Vlc = coeff_token(&[
     ["000010", "00000011", "00000010", "0000000"],
 ]);
 
+/// Table 9-5 for nC == -2.
+static COEFF_TOKEN_CHROMA_DC_422: Vlc = coeff_token(&[
+    ["1", "", "", ""],
+    ["0001111", "01", "", ""],
+    ["0001110", "0001101", "001", ""],
+    ["000000111", "0001100", "0001011", "00001"],
+    ["000000110", "000000101", "0001010", "000001"],
+    ["0000000111", "0000000110", "000000100", "0001001"],
+    ["00000000111", "00000000110", "0000000101", "0001000"],
+    ["000000000111", "000000000110", "00000000101", "0000000100"],
+    [
+        "0000000000111",
+        "000000000101",
+        "000000000100",
+        "00000000100",
+    ],
+]);
+
 /// Tables 9-7 and 9-8: `total_zeros` for each `TotalCoeff` from 1.
 static TOTAL_ZEROS: [Vlc; 15] = [
     indexed(&[
@@ -304,11 +322,22 @@ static TOTAL_ZEROS: [Vlc; 15] = [
     indexed(&["0", "1"]),
 ];
 
-/// Table 9-9 (a): `total_zeros` for chroma DC blocks.
+/// Table 9-9 (a): `total_zeros` for chroma DC blocks of 4:2:0.
 static TOTAL_ZEROS_CHROMA_DC: [Vlc; 3] = [
     indexed(&["1", "01", "001", "000"]),
     indexed(&["1", "01", "00"]),
     indexed(&["1", "0"]),
+];
+
+/// Table 9-9 (b): the same for 4:2:2.
+static TOTAL_ZEROS_CHROMA_DC_422: [Vlc; 7] = [
+    indexed(&["1", "010", "011", "0010", "0011", "0001", "00001", "00000"]),
+    indexed(&["000", "01", "001", "100", "101", "110", "111"]),
+    indexed(&["000", "001", "01", "10", "110", "111"]),
+    indexed(&["110", "00", "01", "10", "111"]),
+    indexed(&["00", "01", "10", "11"]),
+    indexed(&["00", "01", "1"]),
+    indexed(&["0", "1"]),
 ];
 
 /// Table 9-10: `run_before` for `zerosLeft` 1 to 6 and above 6.
@@ -345,6 +374,8 @@ pub(crate) enum Context {
     Neighbours(u8),
     /// Chroma DC of 4:2:0 (nC == -1).
     ChromaDc,
+    /// Chroma DC of 4:2:2 (nC == -2).
+    ChromaDc422,
 }
 
 /// `residual_block_cavlc()`: reads one block into `coeffs`, which holds zeros
@@ -366,6 +397,7 @@ pub(crate) fn residual_block(
             code => code + 4,
         },
         Context::ChromaDc => COEFF_TOKEN_CHROMA_DC.read(r, "coeff_token")?,
+        Context::ChromaDc422 => COEFF_TOKEN_CHROMA_DC_422.read(r, "coeff_token")?,
     };
     let total = usize::from(token >> 2);
     let trailing_ones = usize::from(token & 3);
@@ -419,10 +451,13 @@ pub(crate) fn residual_block(
 
     let mut zeros_left = if total == coeffs.len() {
         0
-    } else if context == Context::ChromaDc {
-        TOTAL_ZEROS_CHROMA_DC[total - 1].read(r, "total_zeros")?
     } else {
-        TOTAL_ZEROS[total - 1].read(r, "total_zeros")?
+        let table = match context {
+            Context::Neighbours(_) => &TOTAL_ZEROS[total - 1],
+            Context::ChromaDc => &TOTAL_ZEROS_CHROMA_DC[total - 1],
+            Context::ChromaDc422 => &TOTAL_ZEROS_CHROMA_DC_422[total - 1],
+        };
+        table.read(r, "total_zeros")?
     };
     let mut position = total + usize::from(zeros_left);
     if position > coeffs.len() {
@@ -484,7 +519,10 @@ mod tests {
     #[test]
     fn codes_fill_the_code_space() {
         // A mistyped code would leave a hole or collide with another code.
-        for table in TOTAL_ZEROS[1..].iter().chain(&TOTAL_ZEROS_CHROMA_DC) {
+        let chroma = TOTAL_ZEROS_CHROMA_DC
+            .iter()
+            .chain(&TOTAL_ZEROS_CHROMA_DC_422);
+        for table in TOTAL_ZEROS[1..].iter().chain(chroma) {
             assert_eq!(unused(table), 0);
         }
         for table in &RUN_BEFORE[..6] {

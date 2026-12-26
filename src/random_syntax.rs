@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::cabac::{Cabac, Contexts, next_context, range_lps};
 use crate::cavlc::LONGEST_PREFIX;
 use crate::dpb::{Dpb, picture_number};
+use crate::frame::ChromaFormat;
 use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalType, NalUnit};
 use crate::neighbours::{Neighbours, Usable};
@@ -366,7 +367,13 @@ impl<'a> Generator<'a> {
             n @ (1 | 2) if is_high => 8 + n as u32,
             _ => 8,
         };
+        let chroma_format = match random.below(5) {
+            0 => 0,
+            1 | 2 => 2,
+            _ => 1,
+        };
         let profile = match (is_main, is_high) {
+            (_, true) if chroma_format == 2 => 122,
             (_, true) if bit_depth > 8 => 110,
             (_, true) => 100,
             (true, _) => 77,
@@ -376,7 +383,6 @@ impl<'a> Generator<'a> {
         let mut bits = Bits::default();
         bits.u(8, profile).u(8, 0).u(8, 30).ue(0);
         if is_high {
-            let chroma_format = random.below(5).min(1) as u32;
             bits.ue(chroma_format);
             bits.ue(bit_depth - 8).ue(bit_depth - 8).u(1, 0);
             scaling_matrix(random, &mut bits, 2);
@@ -1370,12 +1376,12 @@ fn is_usable(
     let is_pcm = any(&|mb| mb.kind == Kind::Pcm);
     let is_direct = any(&|mb| mb.direct_blocks != 0);
     let damaged = std::mem::take(&mut picture.uses_damaged_reference);
-    let depths = picture.bit_depths;
+    let format = picture.format;
     // The levels of both components count, so the lower depth decides.
-    let limit = 1 << (7 + depths.luma.min(depths.chroma));
+    let limit = 1 << (7 + format.luma_depth.min(format.chroma_depth));
     let is_filtered = |slice: &SliceInfo| slice.disable_deblocking_filter_idc != 1;
     let deblocks = picture.slices.last().is_some_and(is_filtered);
-    let is_pcm_wrong = is_pcm && deblocks && depths.luma > 8;
+    let is_pcm_wrong = is_pcm && deblocks && format.luma_depth > 8;
     // When direct prediction in a second field starts from the first field of
     // the same frame, FFmpeg looks at macroblocks that are not there yet.
     let starts_from_first_field = match context.references[1].first() {
@@ -1383,6 +1389,19 @@ fn is_usable(
         _ => false,
     };
     let is_direct_wrong = starts_from_first_field && is_direct;
+    // When only one half on the left can be used, FFmpeg takes vertical chroma
+    // prediction for DC prediction. In 4:2:2 it also gets the DC wrong.
+    let is_chroma_wrong = |&address: &usize| {
+        let mb = &picture.macroblocks[address];
+        let Some(slice) = mb.slice.filter(|_| mb.is_intra() && mb.kind != Kind::Pcm) else {
+            return false;
+        };
+        let usable = usable_around(picture, context, address, slice);
+        let is_422 = format.chroma == ChromaFormat::Yuv422;
+        usable.left[0] != usable.left[1]
+            && (mb.intra_chroma_mode == 2 || (mb.intra_chroma_mode == 0 && is_422))
+    };
+    let is_chroma_wrong = addresses.iter().any(is_chroma_wrong);
     // For the sample above and to the left of an 8x8 block, FFmpeg looks at the
     // wrong one of two macroblocks on the left.
     let is_corner_wrong = |&address: &usize| {
@@ -1390,10 +1409,7 @@ fn is_usable(
         let Some(slice) = mb.slice.filter(|_| mb.kind == Kind::Intra8x8) else {
             return false;
         };
-        let neighbours = Neighbours::new(picture, slice, address, mb.is_field);
-        let usable = Usable::new(&neighbours, |other| {
-            !context.constrained_intra_pred || picture.macroblocks[other].is_intra()
-        });
+        let usable = usable_around(picture, context, address, slice);
         usable.left_middle != usable.left[1]
     };
     let is_corner_wrong = addresses.iter().any(is_corner_wrong);
@@ -1405,6 +1421,7 @@ fn is_usable(
         && !damaged
         && !is_pcm_wrong
         && !is_direct_wrong
+        && !is_chroma_wrong
         && !is_corner_wrong;
     if !is_usable {
         for &address in addresses {
@@ -1413,6 +1430,15 @@ fn is_usable(
         }
     }
     is_usable
+}
+
+/// What intra prediction of a decoded macroblock could use.
+fn usable_around(picture: &Picture, context: &SliceContext, address: usize, slice: u32) -> Usable {
+    let is_field = picture.macroblocks[address].is_field;
+    let neighbours = Neighbours::new(picture, slice, address, is_field);
+    Usable::new(&neighbours, |other| {
+        !context.constrained_intra_pred || picture.macroblocks[other].is_intra()
+    })
 }
 
 impl PictureKind {
@@ -1562,11 +1588,15 @@ fn compare(seed: u64, path: &Path) {
     decoder.flush();
     // Without chroma, FFmpeg leaves some values in the chroma planes.
     let sps = decoder.sps[0].as_ref().unwrap();
-    let compared = if sps.chroma_format_idc == 0 { 256 } else { 384 };
+    let (mb_size, compared) = match sps.chroma_format_idc {
+        0 => (384, 256),
+        1 => (384, 384),
+        _ => (512, 512),
+    };
     let mb_count = (WIDTH_IN_MBS * sps.frame_height_in_mbs()) as usize;
     let is_eight_bit = sps.bit_depth_luma == 8;
     let sample_size = if is_eight_bit { 1 } else { 2 };
-    let mut expected = output.stdout.chunks(mb_count * 384 * sample_size);
+    let mut expected = output.stdout.chunks(mb_count * mb_size * sample_size);
     for number in 0..PICTURES {
         let frame = decoder.next_frame().unwrap();
         assert!(!frame.is_damaged());
@@ -1578,8 +1608,18 @@ fn compare(seed: u64, path: &Path) {
                 _ => bytes[0].into(),
             })
             .collect();
-        if let Some(at) = frame
-            .to_i420_16()
+        let samples: Vec<u16> = (0..3)
+            .flat_map(|plane| match frame.rows(plane) {
+                Some(rows) => rows.flatten().map(|&s| s.into()).collect(),
+                None => frame
+                    .rows_16(plane)
+                    .unwrap()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>(),
+            })
+            .collect();
+        if let Some(at) = samples
             .iter()
             .zip(&expected)
             .take(mb_count * compared)
