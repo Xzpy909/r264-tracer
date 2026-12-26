@@ -1,5 +1,6 @@
 //! The deblocking filter (clause 8.7).
 
+use crate::frame::ChromaFormat;
 use crate::picture::{Macroblock, Picture, SliceInfo};
 use crate::sample::{Sample, with_planes};
 use crate::transform::chroma_qp;
@@ -175,23 +176,26 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
     let in_field = current.is_field;
     let is_field = picture.first_header.field_pic_flag || in_field;
     let qp = current.qp;
+    let transform_8x8 = current.transform_8x8;
+    let is_422 = picture.format.chroma == ChromaFormat::Yuv422;
     let sides = [0, 1].map(|direction| Side::new(picture, address, info, direction, is_field));
     // bS of each quarter of the inner edges in each direction.
     let mut inner = [[[0; 4]; 4]; 2];
     for (direction, strengths) in inner.iter_mut().enumerate() {
         for (edge, strengths) in strengths.iter_mut().enumerate().skip(1) {
             // With the 8x8 transform, the others are not between transform
-            // blocks. Chroma has none here.
-            if !current.transform_8x8 || edge % 2 == 0 {
+            // blocks of luma, but rows of chroma blocks in 4:2:2 meet there.
+            let is_chroma_edge = direction == 1 && is_422;
+            if !current.transform_8x8 || edge % 2 == 0 || is_chroma_edge {
                 *strengths = edge_strengths(current, current, direction, edge, is_field);
             }
         }
     }
 
     for plane in 0..3 {
-        let size = if plane == 0 { 16 } else { 8 };
+        let (width, height) = picture.format.macroblock_size(plane);
         let (origin, stride) = picture.lines_of(address, plane);
-        let depth = picture.bit_depths.of_plane(plane);
+        let depth = picture.format.depth(plane);
         let plane_qp = |qp: i8| match plane {
             0 => qp,
             _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1], depth),
@@ -206,22 +210,27 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
             };
             with_planes!(&mut picture.planes, planes => {
                 let samples = &mut planes[plane];
-                match (plane, edge.is_half) {
-                    (0, false) => edge.filter::<_, 16, 8>(samples, &thresholds, outer.strengths),
-                    (0, true) => edge.filter::<_, 8, 8>(samples, &thresholds, outer.strengths),
-                    (_, false) => edge.filter::<_, 8, 4>(samples, &thresholds, outer.strengths),
-                    (_, true) => edge.filter::<_, 4, 4>(samples, &thresholds, outer.strengths),
+                match (plane, edge.length) {
+                    (0, 16) => edge.filter::<_, 16, 8>(samples, &thresholds, outer.strengths),
+                    (0, _) => edge.filter::<_, 8, 8>(samples, &thresholds, outer.strengths),
+                    (_, 16) => edge.filter::<_, 16, 4>(samples, &thresholds, outer.strengths),
+                    (_, 8) => edge.filter::<_, 8, 4>(samples, &thresholds, outer.strengths),
+                    _ => edge.filter::<_, 4, 4>(samples, &thresholds, outer.strengths),
                 }
             });
         };
         // Vertical edges from left to right, then horizontal ones downwards.
         for (direction, side) in sides.into_iter().enumerate() {
             let is_vertical = direction == 0;
+            let (length, size) = match is_vertical {
+                true => (height, width),
+                false => (width, height),
+            };
             let whole = Edge {
                 start: origin,
                 stride,
                 is_vertical,
-                is_half: false,
+                length,
             };
             match side {
                 Side::One(outer) => {
@@ -233,18 +242,25 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                     for (n, outer) in outer.into_iter().enumerate() {
                         let Some(outer) = outer else { continue };
                         // One half after the other or every second line.
-                        let (first_line, step) = if in_field { (n * size / 2, 1) } else { (n, 2) };
+                        let (first_line, step) = if in_field {
+                            (n * height / 2, 1)
+                        } else {
+                            (n, 2)
+                        };
                         let edge = Edge {
                             start: origin + first_line * stride,
                             stride: step * stride,
                             is_vertical,
-                            is_half: is_vertical,
+                            length: if is_vertical { length / 2 } else { length },
                         };
                         filter(edge, outer);
                     }
                 }
             }
             for offset in (4..size).step_by(4) {
+                if plane == 0 && transform_8x8 && offset % 8 != 0 {
+                    continue;
+                }
                 // Chroma has the edges of the luma samples it belongs to.
                 let strengths = inner[direction][offset * 4 / size];
                 let step = if is_vertical { 1 } else { stride };
@@ -390,8 +406,8 @@ struct Edge {
     stride: usize,
     /// Whether it lies between columns, not between rows.
     is_vertical: bool,
-    /// Whether it is only half as long as a macroblock.
-    is_half: bool,
+    /// In samples. It can be half as long as the side of the macroblock.
+    length: usize,
 }
 
 impl Edge {

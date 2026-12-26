@@ -67,13 +67,13 @@ fn complete_pairs(picture: &mut Picture, is_known: &mut [bool]) {
             continue;
         }
         for plane in 0..3 {
-            let size = if plane == 0 { 16 } else { 8 };
+            let (width, height) = picture.format.macroblock_size(plane);
             let (from, stride) = picture.lines_of(known, plane);
             let (to, _) = picture.lines_of(missing, plane);
             with_planes!(&mut picture.planes, planes => {
-                for y in 0..size {
+                for y in 0..height {
                     let from = from + y * stride;
-                    planes[plane].copy_within(from..from + size, to + y * stride);
+                    planes[plane].copy_within(from..from + width, to + y * stride);
                 }
             });
         }
@@ -125,7 +125,7 @@ fn is_new_scene(picture: &Picture, before: &View) -> bool {
         });
         count += 256;
     }
-    difference > (NEW_SCENE << (picture.bit_depths.luma - 8)) * count
+    difference > (NEW_SCENE << (picture.format.luma_depth - 8)) * count
 }
 
 /// The sum of the differences between the luma samples of a macroblock, which
@@ -184,7 +184,7 @@ fn copy(picture: &mut Picture, address: usize, around: &Around, references: &[Re
     let mut predict = |(reference, vector): (&Reference, MotionVector)| {
         let sources = [Some((&reference.view, vector, 0)), None];
         let planes = &mut picture.planes;
-        inter::predict(planes, picture.bit_depths, lines, area, sources, None);
+        inter::predict(planes, picture.format, lines, area, sources, None);
         with_planes!(planes, planes => mismatch(&planes[0], stride, area, around))
     };
     let mut best = candidates[0];
@@ -227,7 +227,7 @@ fn mismatch<S: Sample>(plane: &[S], stride: usize, area: Area, around: &Around) 
 /// which the closer ones count more.
 fn spread(picture: &mut Picture, address: usize, around: &Around) {
     for plane in 0..3 {
-        let size = if plane == 0 { 16 } else { 8 };
+        let size = picture.format.macroblock_size(plane);
         let (at, stride) = picture.origin(address, plane);
         with_planes!(&mut picture.planes, planes => {
             spread_plane(&mut planes[plane], stride, at, size, around);
@@ -239,21 +239,24 @@ fn spread_plane<S: Sample>(
     samples: &mut [S],
     stride: usize,
     at: usize,
-    size: usize,
+    (width, height): (usize, usize),
     around: &Around,
 ) {
-    for y in 0..size {
-        for x in 0..size {
+    // What counts is the distance in the picture, where chroma samples can be
+    // further apart in a row than in a column.
+    let aspect = height / width;
+    for y in 0..height {
+        for x in 0..width {
             let here = at + y * stride + x;
             let sides = [
-                around.left.map(|_| (here - x - 1, x)),
-                around.right.map(|_| (here - x + size, size - 1 - x)),
-                around.above.map(|_| (at + x - stride, y)),
-                around.below.map(|_| (at + x + size * stride, size - 1 - y)),
+                around.left.map(|_| (here - x - 1, (width - x) * aspect)),
+                around.right.map(|_| (here - x + width, (x + 1) * aspect)),
+                around.above.map(|_| (at + x - stride, height - y)),
+                around.below.map(|_| (at + x + height * stride, y + 1)),
             ];
             let (mut sum, mut weights) = (0u32, 0);
-            for (other, distance) in sides.into_iter().flatten() {
-                let weight = (size - distance) as u32;
+            for (other, weight) in sides.into_iter().flatten() {
+                let weight = weight as u32;
                 let sample: u32 = samples[other].into();
                 sum += sample * weight;
                 weights += weight;

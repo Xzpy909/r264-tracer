@@ -5,6 +5,7 @@ use crate::bits::BitReader;
 use crate::cabac::Cabac;
 use crate::cavlc::{self, Context};
 use crate::error::{Error, Result};
+use crate::frame::ChromaFormat;
 use crate::macroblock::SliceDecoder;
 use crate::neighbours::{Beside, Neighbours};
 use crate::picture::{Kind, Macroblock};
@@ -197,7 +198,7 @@ impl<'a> SliceDecoder<'a> {
             return Ok(0);
         }
         let increment = neighbours
-            .beside(self.picture, current, block, 2, |mb, block| {
+            .beside(self.picture, current, block, (2, 2), |mb, block| {
                 // Indices of fields are twice as high as those of frames.
                 let zero = i8::from(mb.is_field && !current.is_field);
                 mb.ref_idx[list][block] > zero && mb.direct_blocks >> block & 1 == 0
@@ -232,7 +233,7 @@ impl<'a> SliceDecoder<'a> {
         // The widest range any level allows is -2048 to 2047.75.
         const RANGE: std::ops::RangeInclusive<i32> = -16384..=16383;
 
-        let beside = neighbours.beside(self.picture, current, block, 4, |mb, block| {
+        let beside = neighbours.beside(self.picture, current, block, (4, 4), |mb, block| {
             let [x, y] = mb.vector_differences[list][block].map(u32::from);
             // Lines of a field are twice as far apart as those of a frame.
             match (mb.is_field, current.is_field) {
@@ -327,7 +328,7 @@ impl<'a> SliceDecoder<'a> {
         let mut partial = Macroblock::new(None);
         for block in 0..4 {
             let increment = neighbours
-                .beside(self.picture, &partial, block, 2, |mb, block| {
+                .beside(self.picture, &partial, block, (2, 2), |mb, block| {
                     mb.coded_block_pattern >> block & 1 == 0
                 })
                 .increment(false, 2, |is_zero| is_zero);
@@ -360,7 +361,7 @@ impl<'a> SliceDecoder<'a> {
     /// `mb_qp_delta`.
     pub(crate) fn qp_delta(&mut self) -> Result<i32> {
         let increment = usize::from(self.previous_qp_changed);
-        let half_offset = i32::from(qp_offset(self.picture.bit_depths.luma)) / 2;
+        let half_offset = i32::from(qp_offset(self.picture.format.luma_depth)) / 2;
         let delta = match &mut self.entropy {
             Entropy::Cavlc(reader) => reader.se()?,
             Entropy::Cabac(cabac) => {
@@ -387,14 +388,17 @@ impl<'a> SliceDecoder<'a> {
     }
 
     /// The samples of an I_PCM macroblock. Without chroma, only those of luma
-    /// are read.
-    pub(crate) fn pcm_samples(&mut self, out: &mut [u16; 384]) -> Result<()> {
-        let depths = self.picture.bit_depths;
+    /// are read. `out` has room for those of all planes.
+    pub(crate) fn pcm_samples(&mut self, out: &mut [u16]) -> Result<()> {
+        let format = self.picture.format;
         let (luma, chroma) = out.split_at_mut(256);
         let has_chroma = self.context.has_chroma;
         let parts = [
-            (luma, depths.luma),
-            (if has_chroma { chroma } else { &mut [] }, depths.chroma),
+            (luma, format.luma_depth),
+            (
+                if has_chroma { chroma } else { &mut [] },
+                format.chroma_depth,
+            ),
         ];
         #[cfg(test)]
         if let Entropy::Cabac(Cabac {
@@ -433,17 +437,21 @@ impl<'a> SliceDecoder<'a> {
         block: ResidualBlock,
         coeffs: &mut [i32],
     ) -> Result<()> {
+        let is_422 = self.picture.format.chroma == ChromaFormat::Yuv422;
         // Where the counts of the component start, the position in it and its
-        // width in blocks. DC blocks use the CAVLC context of block 0.
-        let (first, position, width) = match block {
-            ResidualBlock::LumaDc => (0, 0, 4),
+        // size in blocks. DC blocks use the CAVLC context of block 0.
+        let chroma_size = (2, if is_422 { 4 } else { 2 });
+        let (first, position, size) = match block {
+            ResidualBlock::LumaDc => (0, 0, (4, 4)),
             ResidualBlock::LumaAc(position)
             | ResidualBlock::Luma(position)
-            | ResidualBlock::Luma8x8(position) => (0, position, 4),
-            ResidualBlock::ChromaDc(component) => (16 + 4 * component, 0, 2),
-            ResidualBlock::ChromaAc(component, position) => (16 + 4 * component, position, 2),
+            | ResidualBlock::Luma8x8(position) => (0, position, (4, 4)),
+            ResidualBlock::ChromaDc(component) => (16 + 8 * component, 0, chroma_size),
+            ResidualBlock::ChromaAc(component, position) => {
+                (16 + 8 * component, position, chroma_size)
+            }
         };
-        let counts = neighbours.beside(self.picture, current, position, width, |mb, position| {
+        let counts = neighbours.beside(self.picture, current, position, size, |mb, position| {
             mb.total_coeff[first + position]
         });
         // Bit of a DC block in `coded_dc`.
@@ -456,6 +464,7 @@ impl<'a> SliceDecoder<'a> {
         let total = match &mut self.entropy {
             Entropy::Cavlc(reader) => {
                 let context = match block {
+                    ResidualBlock::ChromaDc(_) if is_422 => Context::ChromaDc422,
                     ResidualBlock::ChromaDc(_) => Context::ChromaDc,
                     _ => Context::Neighbours(match (counts.left, counts.above) {
                         (Some(left), Some(above)) => (left + above + 1) >> 1,

@@ -198,7 +198,7 @@ impl Decoder {
         let mut next_half = None;
         if let (Some(parity), true) = (header.parity(), is_first_field) {
             let size = (shared.width, shared.height * 2);
-            let joined = SharedPicture::new(size, shared.bit_depths, false, true);
+            let joined = SharedPicture::new(size, shared.format, false, true);
             let half = HalfFrame {
                 frame: Publisher::new(Arc::new(joined)),
                 field: shared.clone(),
@@ -329,7 +329,7 @@ impl Decoder {
 /// Whether the decoder has every feature the parameter set asks for.
 fn check_supported(sps: &Sps) -> Result<()> {
     let missing = [
-        (sps.chroma_format_idc > 1, "chroma formats besides 4:2:0"),
+        (sps.chroma_format_idc > 2, "4:4:4 chroma"),
         (
             sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,
             "more than 10 bits per sample",

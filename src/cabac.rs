@@ -301,13 +301,18 @@ impl<'a> Cabac<'a> {
             false => &SIGNIFICANCE_8X8,
             true => &FIELD_SIGNIFICANCE_8X8,
         };
+        // Two levels of a chroma DC block of 4:2:2 share a context.
+        let chroma_dc_shift = usize::from(coeffs.len() > 4);
         let mut positions = [0u8; 64];
         let mut count = 0;
         let end = coeffs.len() - 1;
         let mut i = 0;
         while i < end {
             let (significant, last) = match category {
-                CHROMA_DC => (i.min(2), i.min(2)),
+                CHROMA_DC => {
+                    let increment = (i >> chroma_dc_shift).min(2);
+                    (increment, increment)
+                }
                 LUMA_8X8 => significance_8x8[i],
                 _ => (i, i),
             };

@@ -7,7 +7,7 @@ use crate::deblock;
 use crate::dpb::{OrderCount, Reference};
 use crate::inter::MotionVector;
 use crate::pps::Pps;
-use crate::sample::{BitDepths, Planes, grey, with_planes};
+use crate::sample::{Format, Planes, grey, with_planes};
 use crate::shared::{Outcome, Publisher, SharedPicture};
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
@@ -39,9 +39,10 @@ pub(crate) struct Macroblock {
     pub kind: Kind,
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
     pub qp: i8,
-    /// `TotalCoeff` of each 4x4 block: 16 luma in raster order, 4 Cb, 4 Cr.
+    /// `TotalCoeff` of each 4x4 block: 16 luma in raster order, then 8
+    /// each for Cb and Cr, of which 4:2:0 uses the first 4.
     /// With CABAC, the parts of an 8x8 block all have the count of the whole.
-    pub total_coeff: [u8; 24],
+    pub total_coeff: [u8; 32],
     /// `transform_size_8x8_flag`.
     pub transform_8x8: bool,
     /// `Intra4x4PredMode` or `Intra8x8PredMode` for each 4x4 block in raster
@@ -76,7 +77,7 @@ impl Macroblock {
             is_field: false,
             kind: Kind::Inter,
             qp: 0,
-            total_coeff: [0; 24],
+            total_coeff: [0; 32],
             transform_8x8: false,
             intra_modes: [2; 16],
             intra_chroma_mode: 0,
@@ -121,7 +122,7 @@ pub(crate) struct Picture {
     /// Whether macroblocks come in pairs, one above the other, that can be
     /// field or frame macroblocks (`MbaffFrameFlag`).
     pub has_pairs: bool,
-    pub bit_depths: BitDepths,
+    pub format: Format,
     pub planes: Planes,
     /// In rows. The macroblocks of a pair have the same places whether they are
     /// field macroblocks, the top field first, or frame macroblocks.
@@ -154,11 +155,11 @@ impl Picture {
         let is_field = first_header.field_pic_flag;
         let height_in_mbs = sps.frame_height_in_mbs() as usize >> usize::from(is_field);
         let count = width_in_mbs * height_in_mbs;
-        let bit_depths = sps.bit_depths();
+        let format = sps.format();
         let has_fields = !sps.frame_mbs_only_flag && !is_field;
         let has_pairs = sps.mb_adaptive_frame_field_flag && !is_field;
         let size = (width_in_mbs * 16, height_in_mbs * 16);
-        let shared = SharedPicture::new(size, bit_depths, in_chunks, has_fields);
+        let shared = SharedPicture::new(size, format, in_chunks, has_fields);
         Picture {
             sps,
             first_header,
@@ -166,8 +167,8 @@ impl Picture {
             timestamp,
             width_in_mbs,
             has_pairs,
-            bit_depths,
-            planes: Planes::grey(count * 256, bit_depths),
+            format,
+            planes: Planes::grey(count * 256, format),
             macroblocks: vec![Macroblock::new(None); count],
             slices: Vec::new(),
             uses_damaged_reference: false,
@@ -246,7 +247,7 @@ impl Picture {
 
     /// Distance between the rows of a plane.
     pub fn stride(&self, plane: usize) -> usize {
-        self.width_in_mbs * if plane == 0 { 16 } else { 8 }
+        self.width_in_mbs * self.format.macroblock_size(plane).0
     }
 
     /// Index of the first sample of a macroblock in a plane, and the distance
@@ -256,31 +257,31 @@ impl Picture {
         if !self.macroblocks[address].is_field {
             return (at, stride);
         }
-        let size = if plane == 0 { 16 } else { 8 };
+        let (_, height) = self.format.macroblock_size(plane);
         // The bottom field starts one line below the top field.
         let is_bottom = address / self.width_in_mbs % 2 == 1;
-        let back = if is_bottom { (size - 1) * stride } else { 0 };
+        let back = if is_bottom { (height - 1) * stride } else { 0 };
         (at - back, 2 * stride)
     }
 
     /// Index of the first sample in a plane at the place of a macroblock, and
     /// the stride. For field macroblocks see [`Picture::lines_of`].
     pub fn origin(&self, address: usize, plane: usize) -> (usize, usize) {
-        let size = if plane == 0 { 16 } else { 8 };
+        let (width, height) = self.format.macroblock_size(plane);
         let stride = self.stride(plane);
         let (x, y) = (address % self.width_in_mbs, address / self.width_in_mbs);
-        (y * size * stride + x * size, stride)
+        (y * height * stride + x * width, stride)
     }
 
     /// Makes a macroblock look like one that was never decoded.
     pub fn blank(&mut self, address: usize) {
         for plane in 0..3 {
-            let size = if plane == 0 { 16 } else { 8 };
+            let (width, height) = self.format.macroblock_size(plane);
             let (at, stride) = self.lines_of(address, plane);
-            let grey = grey(self.bit_depths.of_plane(plane));
+            let grey = grey(self.format.depth(plane));
             with_planes!(&mut self.planes, planes => {
-                for y in 0..size {
-                    planes[plane][at + y * stride..][..size].fill(grey as _);
+                for y in 0..height {
+                    planes[plane][at + y * stride..][..width].fill(grey as _);
                 }
             });
         }

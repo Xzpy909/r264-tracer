@@ -23,6 +23,8 @@ encode high-cavlc 8 "testsrc2=size=150x86:rate=5" 30 bframes=1:b-adapt=0:cabac=0
 encode high10 12 "testsrc2=size=150x86:rate=5" 28 keyint=12:bframes=2:b-adapt=0:ref=2:partitions=all:direct=temporal:weightp=2 high10 yuv420p10le
 encode interlaced 8 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 28 tff=1:slices=2:keyint=8:bframes=2:b-adapt=0:ref=2:partitions=all:direct=temporal high
 encode interlaced-cavlc 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 30 bff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=spatial high
+encode high10-422 10 "testsrc2=size=150x88:rate=5,format=yuv422p10le,crop=150:87" 30 keyint=10:bframes=2:b-adapt=0:ref=2:slices=2:partitions=all:direct=spatial:weightp=2 high422 yuv422p10le
+encode interlaced-422 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 32 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high422 yuv422p
 
 for stream in *.h264; do
     # FFmpeg has no slice groups. These checksums are of what OpenH264 makes of
@@ -32,7 +34,11 @@ for stream in *.h264; do
     filter=null
     [ "$stream" = random-grey.h264 ] && filter=hue=s=0
     format=yuv420p
-    case $stream in *high10*) format=yuv420p10le ;; esac
+    case $stream in
+    *high10-422*) format=yuv422p10le ;;
+    *422*) format=yuv422p ;;
+    *high10*) format=yuv420p10le ;;
+    esac
     # The assembly code rounds large scaling factors differently.
     ffmpeg -v error -y -cpuflags 0 -i "$stream" -vf "$filter" -fps_mode passthrough -pix_fmt $format \
         -f framehash -hash crc32 - | grep -v '^#' | sed 's/.*, *//' >"${stream%.h264}.crc32"

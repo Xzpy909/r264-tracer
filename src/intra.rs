@@ -75,47 +75,51 @@ impl<S: Sample> Target<'_, S> {
     }
 
     /// Copies the row above into every row.
-    fn vertical(&mut self, size: usize) {
+    fn vertical(&mut self, width: usize, height: usize) {
         let above = self.at - self.stride;
-        for y in 0..size {
+        for y in 0..height {
             let to = self.at + y * self.stride;
-            self.plane.copy_within(above..above + size, to);
+            self.plane.copy_within(above..above + width, to);
         }
     }
 
     /// Extends the column on the left into every column.
-    fn horizontal(&mut self, size: usize) {
-        for y in 0..size {
+    fn horizontal(&mut self, width: usize, height: usize) {
+        for y in 0..height {
             let value = S::truncate(self.left(y));
-            self.row(y, 0, size).fill(value);
+            self.row(y, 0, width).fill(value);
         }
     }
 
-    /// Plane prediction for 16x16 luma and 8x8 chroma, which differ in the
-    /// function that turns the sums into slopes.
-    fn planar(&mut self, size: usize, slope: impl Fn(i32) -> i32) {
-        let half = size / 2;
-        let (mut h, mut v) = (0, 0);
-        for i in 1..=half {
-            // The sample at index -1 is the corner for both directions.
-            let (near_top, near_left) = if i == half {
-                (self.top_left(), self.top_left())
-            } else {
-                (self.top(half - 1 - i), self.left(half - 1 - i))
-            };
-            h += i as i32 * (self.top(half - 1 + i) - near_top);
-            v += i as i32 * (self.left(half - 1 + i) - near_left);
-        }
-        let (b, c) = (slope(h), slope(v));
-        let a = 16 * (self.left(size - 1) + self.top(size - 1));
-        let centre = half as i32 - 1;
+    /// Plane prediction for luma and chroma. Each side is 8 or 16 samples long.
+    fn planar(&mut self, width: usize, height: usize) {
+        let b = self.slope(width, |x| self.top(x));
+        let c = self.slope(height, |y| self.left(y));
+        let a = 16 * (self.left(height - 1) + self.top(width - 1));
+        let [centre_x, centre_y] = [width, height].map(|size| size as i32 / 2 - 1);
         let depth = self.depth;
-        for y in 0..size {
-            let start = a + c * (y as i32 - centre) - b * centre + 16;
-            for (x, sample) in self.row(y, 0, size).iter_mut().enumerate() {
+        for y in 0..height {
+            let start = a + c * (y as i32 - centre_y) - b * centre_x + 16;
+            for (x, sample) in self.row(y, 0, width).iter_mut().enumerate() {
                 *sample = S::clip((start + b * x as i32) >> 5, depth);
             }
         }
+    }
+
+    /// How much the samples along one side rise, for plane prediction.
+    fn slope(&self, size: usize, sample: impl Fn(usize) -> i32) -> i32 {
+        let half = size / 2;
+        let mut sum = 0;
+        for i in 1..=half {
+            // The sample at index -1 is the corner for both directions.
+            let near = match half - i {
+                0 => self.top_left(),
+                n => sample(n - 1),
+            };
+            sum += i as i32 * (sample(half - 1 + i) - near);
+        }
+        let factor = if size == 8 { 34 } else { 5 };
+        (factor * sum + 32) >> 6
     }
 }
 
@@ -142,11 +146,11 @@ pub(crate) fn predict_4x4<S: Sample>(
     }
     match mode {
         0 => {
-            target.vertical(4);
+            target.vertical(4, 4);
             return Ok(());
         }
         1 => {
-            target.horizontal(4);
+            target.horizontal(4, 4);
             return Ok(());
         }
         2 => {
@@ -297,48 +301,50 @@ pub(crate) fn predict_16x16<S: Sample>(
     available: Available,
 ) -> Result<()> {
     match mode {
-        0 if available.top => target.vertical(16),
-        1 if available.left => target.horizontal(16),
+        0 if available.top => target.vertical(16, 16),
+        1 if available.left => target.horizontal(16, 16),
         2 => {
             let value = dc(target, 0, 0, 16, available.left, available.top);
             target.fill(0, 0, 16, value);
         }
         3 if available.left && available.top && available.top_left => {
-            target.planar(16, |sum| (5 * sum + 32) >> 6);
+            target.planar(16, 16);
         }
         _ => return Err(UNAVAILABLE),
     }
     Ok(())
 }
 
-/// Chroma prediction for 4:2:0 (clause 8.3.4).
+/// Chroma prediction (clause 8.3.4) of 8 columns and of 8 rows for 4:2:0, or 16
+/// for 4:2:2.
 ///
 /// `left` tells for the upper and the lower half whether the samples on the
 /// left are available. Between field and frame macroblocks it can be one half.
 pub(crate) fn predict_chroma<S: Sample>(
     target: &mut Target<S>,
+    height: usize,
     mode: u8,
     available: Available,
     left: [bool; 2],
 ) -> Result<()> {
     match mode {
         0 => {
-            for (x, y) in [(0, 0), (4, 0), (0, 4), (4, 4)] {
-                let (left, top) = (left[y / 4], available.top);
-                // Off the diagonal, only the nearer edge counts if it can.
+            for (x, y) in (0..height).step_by(4).flat_map(|y| [(0, y), (4, y)]) {
+                let (left, top) = (left[2 * y / height], available.top);
+                // Blocks at one edge only use the other one if they have to.
                 let (use_left, use_top) = match (x, y) {
                     (4, 0) if top => (false, true),
-                    (0, 4) if left => (true, false),
+                    (0, 4..) if left => (true, false),
                     _ => (left, top),
                 };
                 let value = dc(target, x, y, 4, use_left, use_top);
                 target.fill(x, y, 4, value);
             }
         }
-        1 if available.left => target.horizontal(8),
-        2 if available.top => target.vertical(8),
+        1 if available.left => target.horizontal(8, height),
+        2 if available.top => target.vertical(8, height),
         3 if available.left && available.top && available.top_left => {
-            target.planar(8, |sum| (34 * sum + 32) >> 6);
+            target.planar(8, height);
         }
         _ => return Err(UNAVAILABLE),
     }
@@ -357,12 +363,13 @@ mod tests {
 
     #[test]
     fn a_flat_surrounding_predicts_a_flat_block() {
-        let check = |size: usize, modes: u8, predict: &dyn Fn(&mut Target<u8>, u8)| {
+        type Predict<'a> = &'a dyn Fn(&mut Target<u8>, u8);
+        let check = |(width, height): (usize, usize), modes: u8, predict: Predict| {
             for mode in 0..modes {
-                let stride = 2 * size + 1;
-                let mut plane = vec![77; stride * (size + 1)];
-                for y in 1..=size {
-                    plane[y * stride + 1..y * stride + 1 + size].fill(0);
+                let stride = 2 * width + 1;
+                let mut plane = vec![77; stride * (height + 1)];
+                for y in 1..=height {
+                    plane[y * stride + 1..y * stride + 1 + width].fill(0);
                 }
                 let mut target = Target {
                     plane: &mut plane,
@@ -371,15 +378,45 @@ mod tests {
                     depth: 8,
                 };
                 predict(&mut target, mode);
-                assert!(plane.iter().all(|&s| s == 77), "size {size} mode {mode}");
+                assert!(
+                    plane.iter().all(|&s| s == 77),
+                    "{width}x{height} mode {mode}"
+                );
             }
         };
-        check(4, 9, &|t, mode| predict_4x4(t, mode, ALL, true).unwrap());
-        check(8, 9, &|t, mode| predict_8x8(t, mode, ALL, true).unwrap());
-        check(8, 4, &|t, mode| {
-            predict_chroma(t, mode, ALL, [true; 2]).unwrap()
+        check((4, 4), 9, &|t, mode| {
+            predict_4x4(t, mode, ALL, true).unwrap()
         });
-        check(16, 4, &|t, mode| predict_16x16(t, mode, ALL).unwrap());
+        check((8, 8), 9, &|t, mode| {
+            predict_8x8(t, mode, ALL, true).unwrap()
+        });
+        for height in [8, 16] {
+            check((8, height), 4, &|t, mode| {
+                predict_chroma(t, height, mode, ALL, [true; 2]).unwrap()
+            });
+        }
+        check((16, 16), 4, &|t, mode| predict_16x16(t, mode, ALL).unwrap());
+    }
+
+    #[test]
+    fn chroma_dc_with_half_of_the_left_side() {
+        // 10 above, 20 beside the upper half and 90 beside the lower one, which
+        // cannot be used.
+        let mut plane = [0u8; 17 * 9];
+        plane[..9].fill(10);
+        for y in 1..17 {
+            plane[y * 9] = if y <= 8 { 20 } else { 90 };
+        }
+        let mut target = Target {
+            plane: &mut plane,
+            at: 10,
+            stride: 9,
+            depth: 8,
+        };
+        let available = Available { left: false, ..ALL };
+        predict_chroma(&mut target, 16, 0, available, [true, false]).unwrap();
+        let blocks = [0, 4, 8, 12].map(|y| [plane[(y + 1) * 9 + 1], plane[(y + 1) * 9 + 5]]);
+        assert_eq!(blocks, [[15, 10], [20, 15], [10, 10], [10, 10]]);
     }
 
     #[test]
@@ -405,7 +442,7 @@ mod tests {
         for mode in 0..4 {
             assert_eq!(predict_16x16(&mut target, mode, none).is_ok(), mode == 2);
             assert_eq!(
-                predict_chroma(&mut target, mode, none, [false; 2]).is_ok(),
+                predict_chroma(&mut target, 8, mode, none, [false; 2]).is_ok(),
                 mode == 0
             );
         }

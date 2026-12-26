@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::frame::Frame;
-use crate::sample::BitDepths;
+use crate::sample::Format;
 use crate::shared::{SharedPicture, View};
 use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
 use crate::slice_context::ReferenceLists;
@@ -265,7 +265,7 @@ pub(crate) struct Dpb {
     entries: Vec<Entry>,
     /// Coded size of the pictures in the buffer.
     size_in_mbs: (u32, u32),
-    bit_depths: BitDepths,
+    format: Format,
     /// Whether they can have fields.
     is_interlaced: bool,
     /// `None` until the first picture.
@@ -303,7 +303,7 @@ impl Dpb {
             && (open.is_idr || !header.idr)
             && !unmarks_all
             && self.size_in_mbs == (sps.pic_width_in_mbs, sps.frame_height_in_mbs())
-            && self.bit_depths == sps.bit_depths()
+            && self.format == sps.format()
     }
 
     /// Takes note that no second field will come for the last frame.
@@ -316,13 +316,13 @@ impl Dpb {
     /// Prepares for a new picture and derives its picture order count.
     pub fn start_picture(&mut self, sps: &Sps, header: &SliceHeader) -> OrderCount {
         let size = (sps.pic_width_in_mbs, sps.frame_height_in_mbs());
-        let format = (size, sps.bit_depths(), !sps.frame_mbs_only_flag);
-        if (self.size_in_mbs, self.bit_depths, self.is_interlaced) != format {
+        let format = (size, sps.format(), !sps.frame_mbs_only_flag);
+        if (self.size_in_mbs, self.format, self.is_interlaced) != format {
             // Only an IDR picture may change these. Its predecessors are
             // of no more use then, and neither are they without one.
             self.output_all();
             self.entries.clear();
-            (self.size_in_mbs, self.bit_depths, self.is_interlaced) = format;
+            (self.size_in_mbs, self.format, self.is_interlaced) = format;
         }
         if self.open.is_some() {
             // The second field goes with the first one.

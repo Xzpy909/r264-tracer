@@ -140,26 +140,26 @@ pub(crate) struct Beside<T> {
 }
 
 impl Neighbours {
-    /// Looks up `value` beside a block. `block` is the raster position in a
-    /// square of `width` by `width` blocks that make up the macroblock
-    /// `current`.
+    /// Looks up `value` beside a block. `block` is the raster position among
+    /// the `width` by `height` blocks that make up the macroblock `current`.
     #[inline]
     pub fn beside<T>(
         &self,
         picture: &Picture,
         current: &Macroblock,
         block: usize,
-        width: usize,
+        (width, height): (usize, usize),
         value: impl Fn(&Macroblock, usize) -> T,
     ) -> Beside<T> {
-        let size = 16 / width;
+        // In luma samples.
+        let block_height = 16 / height;
         Beside {
             left: if block % width > 0 {
                 Some(value(current, block - 1))
             } else {
                 self.left.map(|left| {
-                    let (address, line) = left.at(block / width * size);
-                    let block = line / size * width + width - 1;
+                    let (address, line) = left.at(block / width * block_height);
+                    let block = line / block_height * width + width - 1;
                     value(&picture.macroblocks[address], block)
                 })
             },
@@ -167,7 +167,7 @@ impl Neighbours {
                 Some(value(current, block - width))
             } else {
                 self.above.map(|above| {
-                    let block = block + width * (width - 1);
+                    let block = block + width * (height - 1);
                     value(&picture.macroblocks[above], block)
                 })
             },

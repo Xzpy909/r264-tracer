@@ -1,23 +1,52 @@
 //! Samples of 8 bits, and of 9 or 10 bits, which take up 16.
 
+use crate::frame::ChromaFormat;
+
 /// The most bits per sample that the arithmetic has room for.
 pub(crate) const MAX_BIT_DEPTH: u8 = 10;
 
-/// `BitDepthY` and `BitDepthC`.
+/// How the samples of a picture are laid out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct BitDepths {
-    pub luma: u8,
-    pub chroma: u8,
+pub(crate) struct Format {
+    /// `BitDepthY`.
+    pub luma_depth: u8,
+    /// `BitDepthC`.
+    pub chroma_depth: u8,
+    /// Pictures without chroma have grey planes as in 4:2:0.
+    pub chroma: ChromaFormat,
 }
 
-impl BitDepths {
-    pub fn of_plane(self, plane: usize) -> u8 {
-        if plane == 0 { self.luma } else { self.chroma }
+impl Format {
+    /// Bits per sample of a plane.
+    pub fn depth(self, plane: usize) -> u8 {
+        if plane == 0 {
+            self.luma_depth
+        } else {
+            self.chroma_depth
+        }
     }
 
     /// Whether every sample fits in a byte.
     pub fn is_eight(self) -> bool {
-        self.luma == 8 && self.chroma == 8
+        self.luma_depth == 8 && self.chroma_depth == 8
+    }
+
+    /// How far to shift a horizontal and a vertical position in luma samples
+    /// to the right for the one in a plane.
+    #[inline]
+    pub fn shifts(self, plane: usize) -> (usize, usize) {
+        match (plane, self.chroma) {
+            (0, _) => (0, 0),
+            (_, ChromaFormat::Yuv420) => (1, 1),
+            (_, ChromaFormat::Yuv422) => (1, 0),
+        }
+    }
+
+    /// Width and height of a macroblock in a plane.
+    #[inline]
+    pub fn macroblock_size(self, plane: usize) -> (usize, usize) {
+        let (x, y) = self.shifts(plane);
+        (16 >> x, 16 >> y)
     }
 }
 
@@ -53,12 +82,15 @@ pub(crate) use with_planes;
 
 impl Planes {
     /// Grey planes for a number of luma samples.
-    pub fn grey(luma_size: usize, depths: BitDepths) -> Planes {
-        let sizes = [luma_size, luma_size / 4, luma_size / 4];
-        if depths.is_eight() {
+    pub fn grey(luma_size: usize, format: Format) -> Planes {
+        let sizes = [0, 1, 2].map(|plane| {
+            let (x, y) = format.shifts(plane);
+            luma_size >> (x + y)
+        });
+        if format.is_eight() {
             Planes::Eight(sizes.map(|size| vec![grey(8) as u8; size]))
         } else {
-            Planes::Sixteen([0, 1, 2].map(|plane| vec![grey(depths.of_plane(plane)); sizes[plane]]))
+            Planes::Sixteen([0, 1, 2].map(|plane| vec![grey(format.depth(plane)); sizes[plane]]))
         }
     }
 }

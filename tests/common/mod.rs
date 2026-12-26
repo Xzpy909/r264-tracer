@@ -17,9 +17,14 @@ pub fn decode(stream: &[u8]) -> Vec<Frame> {
 /// low byte first, if there are more than 8 bits.
 #[allow(dead_code)] // Not every test needs it.
 pub fn raw(frame: &Frame) -> Vec<u8> {
-    if frame.rows(0).is_some() {
-        return frame.to_i420();
+    let mut out = Vec::new();
+    for plane in 0..3 {
+        if let Some(rows) = frame.rows(plane) {
+            rows.for_each(|row| out.extend_from_slice(row));
+        }
+        if let Some(rows) = frame.rows_16(plane) {
+            rows.for_each(|row| out.extend(row.iter().flat_map(|s| s.to_le_bytes())));
+        }
     }
-    let samples = frame.to_i420_16();
-    samples.into_iter().flat_map(u16::to_le_bytes).collect()
+    out
 }

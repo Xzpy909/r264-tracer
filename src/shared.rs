@@ -7,7 +7,7 @@
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::picture::Macroblock;
-use crate::sample::{BitDepths, Planes, Sample};
+use crate::sample::{Format, Planes, Sample};
 
 /// Height of a chunk in luma lines when there are several.
 const CHUNK_LINES: usize = 64;
@@ -40,7 +40,7 @@ pub(crate) struct SharedPicture {
     /// Coded size in luma samples.
     pub width: usize,
     pub height: usize,
-    pub bit_depths: BitDepths,
+    pub format: Format,
     chunk_lines: usize,
     overlap: usize,
     chunks: Vec<OnceLock<Chunk>>,
@@ -55,7 +55,7 @@ impl SharedPicture {
     /// and `has_fields` to read from single fields of it.
     pub fn new(
         (width, height): (usize, usize),
-        bit_depths: BitDepths,
+        format: Format,
         in_chunks: bool,
         has_fields: bool,
     ) -> SharedPicture {
@@ -63,7 +63,7 @@ impl SharedPicture {
         SharedPicture {
             width,
             height,
-            bit_depths,
+            format,
             chunk_lines,
             overlap: if has_fields { FIELD_OVERLAP } else { OVERLAP },
             chunks: (0..height.div_ceil(chunk_lines))
@@ -76,19 +76,19 @@ impl SharedPicture {
     }
 
     pub fn stride(&self, plane: usize) -> usize {
-        self.width >> usize::from(plane > 0)
+        self.width >> self.format.shifts(plane).0
     }
 
     /// Number of lines in a plane.
     pub fn lines(&self, plane: usize) -> usize {
-        self.height >> usize::from(plane > 0)
+        self.height >> self.format.shifts(plane).1
     }
 
     /// The samples of a plane from the start of line `y` on. At least as many
     /// lines follow as the interpolation of a block needs.
     #[inline]
     pub fn samples<S: Sample>(&self, plane: usize, y: usize) -> &[S] {
-        let chunk_lines = self.chunk_lines >> usize::from(plane > 0);
+        let chunk_lines = self.chunk_lines >> self.format.shifts(plane).1;
         let chunk = self.wait_for(&self.chunks[y / chunk_lines]);
         &S::planes(&chunk.planes)[plane][y % chunk_lines * self.stride(plane)..]
     }
@@ -216,8 +216,7 @@ pub(crate) fn join_fields(mut frame: Publisher, fields: [Option<Arc<SharedPictur
         top.as_ref().or(bottom.as_ref()),
         bottom.as_ref().or(top.as_ref()),
     ) {
-        let depths = frame.picture.bit_depths;
-        let planes = if depths.is_eight() {
+        let planes = if frame.picture.format.is_eight() {
             Planes::Eight(join_planes(top, bottom))
         } else {
             Planes::Sixteen(join_planes(top, bottom))
@@ -273,7 +272,7 @@ impl Publisher {
                 break;
             }
             let range = |plane: usize| {
-                let shift = usize::from(plane > 0);
+                let (_, shift) = picture.format.shifts(plane);
                 let stride = picture.stride(plane);
                 (start >> shift) * stride..(end >> shift) * stride
             };
@@ -321,7 +320,7 @@ impl Drop for Publisher {
         let size = self.picture.width * self.picture.height;
         let count = size / 256;
         if self.published < self.picture.chunks.len() {
-            let planes = Planes::grey(size, self.picture.bit_depths);
+            let planes = Planes::grey(size, self.picture.format);
             self.publish_rest(planes, vec![Macroblock::new(None); count]);
         }
         let outcome = Outcome {
