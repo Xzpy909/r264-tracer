@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::frame::{Display, Frame, Scan};
+use crate::recovery::{Damage, Recovery, Trust};
 use crate::sample::Format;
-use crate::sei::PictureTiming;
+use crate::sei::{PictureTiming, RecoveryPoint, SeiMessage};
 use crate::shared::{SharedPicture, View};
 use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
 use crate::slice_context::ReferenceLists;
@@ -27,8 +28,8 @@ pub(crate) struct Reference {
     /// Those of the two fields of a frame. For a field both are its own.
     pub field_pocs: [i32; 2],
     pub is_long_term: bool,
-    /// Whether it stands in for a picture that is missing.
-    pub damaged: bool,
+    /// Whether it stands in for a picture that is missing, and since when.
+    pub damage: Damage,
 }
 
 impl Reference {
@@ -47,7 +48,7 @@ impl Reference {
             poc,
             field_pocs: [poc; 2],
             is_long_term: self.is_long_term,
-            damaged: self.damaged,
+            damage: self.damage,
         }
     }
 }
@@ -98,6 +99,10 @@ struct Entry {
     poc: [Option<i32>; 2],
     /// Whether it stands for a skipped value of `frame_num`.
     fills_gap: bool,
+    /// See [`Reference::damage`].
+    damage: Damage,
+    /// What it means if one of its fields is missing.
+    loss: Damage,
     /// `None` for a missing frame that nothing can stand in for.
     picture: Option<Arc<SharedPicture>>,
     /// The fields, if it was coded that way. While there is only one, the
@@ -190,7 +195,7 @@ impl Item<'_> {
             poc,
             field_pocs,
             is_long_term: self.is_long_term(),
-            damaged: entry.fills_gap,
+            damage: entry.damage,
         };
         // If one field is missing, the other one has to do.
         let [top, bottom] = &entry.fields;
@@ -206,7 +211,9 @@ impl Item<'_> {
                 _ => wanted,
             };
             reference = reference.field(parity);
-            reference.damaged |= parity != wanted;
+            if parity != wanted {
+                reference.damage.add(entry.loss);
+            }
         }
         Some(reference)
     }
@@ -260,6 +267,9 @@ pub(crate) struct Decoded {
     pub show: bool,
     pub timestamp: Option<i64>,
     pub timing: Option<PictureTiming>,
+    pub messages: Vec<SeiMessage>,
+    /// The number of the picture.
+    pub number: u64,
 }
 
 #[derive(Clone, Default)]
@@ -276,6 +286,9 @@ pub(crate) struct Dpb {
     open: Option<Open>,
     /// Whether the last picture that tells is interlaced.
     shows_fields: Option<bool>,
+    recovery: Recovery,
+    /// Stands in for pictures from before the start while there is no other.
+    grey: Option<Entry>,
     next_id: u32,
     ready: VecDeque<Frame>,
 }
@@ -318,7 +331,14 @@ impl Dpb {
     }
 
     /// Prepares for a new picture and derives its picture order count.
-    pub fn start_picture(&mut self, sps: &Sps, header: &SliceHeader) -> OrderCount {
+    /// `message` is the recovery point that comes with it.
+    pub fn start_picture(
+        &mut self,
+        sps: &Sps,
+        header: &SliceHeader,
+        message: Option<RecoveryPoint>,
+    ) -> (OrderCount, Trust) {
+        let number = self.recovery.count();
         let size = (sps.pic_width_in_mbs, sps.frame_height_in_mbs());
         let format = (size, sps.format(), !sps.frame_mbs_only_flag);
         if (self.size_in_mbs, self.format, self.is_interlaced) != format {
@@ -327,6 +347,7 @@ impl Dpb {
             self.output_all();
             self.entries.clear();
             self.shows_fields = None;
+            self.grey = None;
             (self.size_in_mbs, self.format, self.is_interlaced) = format;
         }
         if self.open.is_some() {
@@ -334,15 +355,64 @@ impl Dpb {
         } else if header.idr {
             self.previous = Some(Previous::default());
         } else {
-            self.fill_frame_num_gap(sps, header);
+            self.fill_frame_num_gap(sps, header, Damage::before(number));
         }
-        self.order_count(sps, header)
+        if message.is_some_and(|message| message.is_broken_link) {
+            // What is there is not what the encoder had there.
+            for entry in &mut self.entries {
+                entry.damage.add(Damage::before(number));
+            }
+        }
+        let order_count = self.order_count(sps, header);
+        let poc = match header.parity() {
+            Some(parity) => order_count.field(parity),
+            None => order_count.frame(),
+        };
+        let max_frame_num = 1 << sps.log2_max_frame_num;
+        let trust = self
+            .recovery
+            .start_picture(header, poc, max_frame_num, message);
+        // Frames that are shown later than a recovery point can come before it.
+        for entry in &mut self.entries {
+            let forgiven = self.recovery.forgiven(entry.poc());
+            if let Some(frame) = &mut entry.waiting {
+                frame.forgiven.add(forgiven);
+            }
+        }
+        if self.entries.is_empty() && self.recovery.is_announced() {
+            // Such a stream can refer to missing pictures right away.
+            self.grey = Some(self.grey_entry(sps, poc.wrapping_sub(2)));
+        }
+        (order_count, trust)
+    }
+
+    /// A frame in place of one from before the start. Decoders should take it to
+    /// be grey (clause D.2.8).
+    fn grey_entry(&mut self, sps: &Sps, poc: i32) -> Entry {
+        let (width, height) = self.size_in_mbs;
+        let size = (width as usize * 16, height as usize * 16);
+        let picture = SharedPicture::grey(size, sps.format(), !sps.frame_mbs_only_flag);
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        Entry {
+            id,
+            frame_num: 0,
+            marking: [Marking::ShortTerm; 2],
+            poc: [Some(poc); 2],
+            fills_gap: false,
+            damage: Damage::BEFORE_START,
+            loss: Damage::BEFORE_START,
+            picture: Some(picture),
+            fields: [None, None],
+            is_empty: false,
+            waiting: None,
+        }
     }
 
     /// Adds "non-existing" frames for skipped values of `frame_num`
     /// (clause 8.2.5.2). Streams that do not allow gaps have lost frames
     /// then, which are treated alike.
-    fn fill_frame_num_gap(&mut self, sps: &Sps, header: &SliceHeader) {
+    fn fill_frame_num_gap(&mut self, sps: &Sps, header: &SliceHeader, damage: Damage) {
         let Some(previous) = self.previous else {
             return;
         };
@@ -372,6 +442,8 @@ impl Dpb {
                 marking: [Marking::ShortTerm; 2],
                 poc: [Some(order_count.top), Some(order_count.bottom)],
                 fills_gap: true,
+                damage,
+                loss: damage,
                 picture: None,
                 fields: [None, None],
                 is_empty: false,
@@ -514,6 +586,8 @@ impl Dpb {
         let mut short_term = frames(false);
         let mut long_term = frames(true);
         long_term.sort_by_key(|item| item.entry.long_term_index());
+        // Of missing pictures that leave no trace in the lists.
+        let mut damage = Damage::NONE;
 
         let initial = match header.slice_type {
             // Clause 8.2.4.2.1 and 8.2.4.2.2: from the newest picture to the
@@ -527,7 +601,13 @@ impl Dpb {
             // nearest first.
             SliceType::B => {
                 if matches!(sps.pic_order_cnt, PicOrderCntType::Lsb { .. }) {
-                    // Their picture order count is not known.
+                    // Their picture order count is not known. If they were lost,
+                    // others are in their places now.
+                    if !sps.gaps_in_frame_num_value_allowed_flag {
+                        for item in short_term.iter().filter(|i| i.entry.fills_gap) {
+                            damage.add(item.entry.damage);
+                        }
+                    }
                     short_term.retain(|i| !i.entry.fills_gap);
                 }
                 short_term.sort_by_key(|i| i.entry.poc());
@@ -549,6 +629,9 @@ impl Dpb {
         for (list, initial) in initial.into_iter().enumerate() {
             if list == 0 || header.slice_type == SliceType::B {
                 lists[list] = self.modified_list(sps, header, order_count, list, initial);
+                for reference in lists[list].iter_mut().flatten() {
+                    reference.damage.add(damage);
+                }
             }
         }
         lists
@@ -600,13 +683,28 @@ impl Dpb {
         }
         // Where a picture is missing, the nearest one stands in for it.
         let stand_in = match list.iter().any(|item| item.is_none()) {
-            true => self.nearest(header, order_count).into_iter().next(),
+            true => {
+                let nearest = self.nearest(header, order_count).into_iter().next();
+                let parity = header.parity();
+                let grey = || {
+                    Item {
+                        entry: self.grey.as_ref()?,
+                        parity,
+                    }
+                    .reference()
+                };
+                nearest.or_else(grey)
+            }
             false => None,
         };
         list.into_iter()
             .map(|item| match item {
                 Some(item) => item.reference(),
-                None => stand_in.clone().map(|r| Reference { damaged: true, ..r }),
+                None => stand_in.clone().map(|mut reference| {
+                    // After a loss within the stream there are gaps instead.
+                    reference.damage.add(Damage::BEFORE_START);
+                    reference
+                }),
             })
             .collect()
     }
@@ -705,6 +803,7 @@ impl Dpb {
                 if operations.contains(&MarkingOperation::UnmarkAll) {
                     // From here on the picture counts as the first one.
                     self.output_all();
+                    self.recovery.restart_counts();
                     frame_num = 0;
                     let poc = order_count.frame();
                     order_count.top = order_count.top.wrapping_sub(poc);
@@ -726,7 +825,12 @@ impl Dpb {
             show,
             timestamp,
             timing,
+            messages,
+            number,
         } = decoded;
+        if show {
+            self.grey = None;
+        }
         let poc = [order_count.top, order_count.bottom];
         match (header.parity(), self.entries.last_mut()) {
             (Some(parity), Some(entry)) if is_second => {
@@ -734,6 +838,9 @@ impl Dpb {
                 entry.poc[parity] = Some(poc[parity]);
                 entry.fields[parity] = field;
                 entry.is_empty &= !show;
+                if let Some(frame) = &mut entry.waiting {
+                    frame.messages.extend(messages);
+                }
             }
             (parity, _) => {
                 let scan = self.scan(sps, header, order_count, timing);
@@ -751,6 +858,8 @@ impl Dpb {
                     }),
                     poc: [0, 1].map(|field| is_there(field).then_some(poc[field])),
                     fills_gap: false,
+                    damage: Damage::NONE,
+                    loss: Damage::within(number),
                     picture: Some(frame.clone()),
                     fields,
                     is_empty: !show,
@@ -759,6 +868,8 @@ impl Dpb {
                         crop: sps.crop,
                         timestamp,
                         display: Display::new(sps, scan),
+                        messages,
+                        forgiven: Damage::NONE,
                     }),
                 });
                 self.next_id = self.next_id.wrapping_add(1);
@@ -977,7 +1088,7 @@ impl Dpb {
     pub fn numbers(&self, sps: &Sps, header: &SliceHeader) -> [Vec<(i64, bool)>; 2] {
         let mut numbers = [Vec::new(), Vec::new()];
         for item in self.items(header) {
-            let exists = item.reference().is_some_and(|r| !r.damaged);
+            let exists = item.reference().is_some_and(|r| !r.damage.is_some());
             let wrap = item.entry.frame_num_wrap(header.frame_num, sps);
             let (list, number) = match item.marking() {
                 Marking::Unused => continue,

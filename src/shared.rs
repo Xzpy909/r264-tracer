@@ -7,6 +7,7 @@
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::picture::Macroblock;
+use crate::recovery::Damage;
 use crate::sample::{Format, Planes, Sample};
 
 /// Height of a chunk in luma lines when there are several.
@@ -27,13 +28,8 @@ struct Chunk {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Outcome {
     pub missing_macroblocks: usize,
-    pub uses_damaged_reference: bool,
-}
-
-impl Outcome {
-    pub fn is_damaged(self) -> bool {
-        self.missing_macroblocks > 0 || self.uses_damaged_reference
-    }
+    /// The latest one, here or in a picture that this one was predicted from.
+    pub damage: Damage,
 }
 
 pub(crate) struct SharedPicture {
@@ -73,6 +69,14 @@ impl SharedPicture {
             lock: Mutex::new(()),
             changed: Condvar::new(),
         }
+    }
+
+    /// A picture that is all grey, in place of one from before the start.
+    pub fn grey(size: (usize, usize), format: Format, has_fields: bool) -> Arc<SharedPicture> {
+        let picture = Arc::new(SharedPicture::new(size, format, false, has_fields));
+        // It is grey if nothing is published.
+        drop(Publisher::new(picture.clone(), Damage::BEFORE_START));
+        picture
     }
 
     pub fn stride(&self, plane: usize) -> usize {
@@ -200,15 +204,18 @@ pub(crate) fn join_fields(mut frame: Publisher, fields: [Option<Arc<SharedPictur
     let size = frame.picture.width * frame.picture.height;
     let mut outcome = Outcome {
         missing_macroblocks: 0,
-        uses_damaged_reference: false,
+        damage: Damage::NONE,
     };
     for field in &fields {
         match field.as_ref().map(|field| field.outcome()) {
             Some(field) => {
                 outcome.missing_macroblocks += field.missing_macroblocks;
-                outcome.uses_damaged_reference |= field.uses_damaged_reference;
+                outcome.damage.add(field.damage);
             }
-            None => outcome.missing_macroblocks += size / 512,
+            None => {
+                outcome.missing_macroblocks += size / 512;
+                outcome.damage.add(frame.damage);
+            }
         }
     }
     let [top, bottom] = &fields;
@@ -247,13 +254,17 @@ pub(crate) struct Publisher {
     picture: Arc<SharedPicture>,
     /// How many chunks are there already.
     published: usize,
+    /// What it means if this goes away early.
+    damage: Damage,
 }
 
 impl Publisher {
-    pub fn new(picture: Arc<SharedPicture>) -> Publisher {
+    /// `damage` is what it means for the picture to be lost.
+    pub fn new(picture: Arc<SharedPicture>, damage: Damage) -> Publisher {
         Publisher {
             picture,
             published: 0,
+            damage,
         }
     }
 
@@ -325,7 +336,7 @@ impl Drop for Publisher {
         }
         let outcome = Outcome {
             missing_macroblocks: count,
-            uses_damaged_reference: false,
+            damage: self.damage,
         };
         self.picture.set(&self.picture.outcome, outcome);
     }

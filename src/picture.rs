@@ -7,8 +7,9 @@ use crate::deblock;
 use crate::dpb::{OrderCount, Reference};
 use crate::inter::MotionVector;
 use crate::pps::Pps;
+use crate::recovery::{Damage, Trust};
 use crate::sample::{Format, Planes, grey, with_planes};
-use crate::sei::PictureTiming;
+use crate::sei::{PictureTiming, SeiMessage};
 use crate::shared::{Outcome, Publisher, SharedPicture};
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
@@ -120,6 +121,8 @@ pub(crate) struct Picture {
     /// For the user.
     pub timestamp: Option<i64>,
     pub timing: Option<PictureTiming>,
+    pub messages: Vec<SeiMessage>,
+    pub trust: Trust,
     pub width_in_mbs: usize,
     /// Whether macroblocks come in pairs, one above the other, that can be
     /// field or frame macroblocks (`MbaffFrameFlag`).
@@ -130,8 +133,8 @@ pub(crate) struct Picture {
     /// field macroblocks, the top field first, or frame macroblocks.
     pub macroblocks: Vec<Macroblock>,
     pub slices: Vec<SliceInfo>,
-    /// Whether it was predicted from stand-ins for missing pictures.
-    pub uses_damaged_reference: bool,
+    /// Of the missing pictures that others stood in for in prediction.
+    pub damage: Damage,
     /// The pictures it was predicted from.
     used: Vec<Arc<SharedPicture>>,
     publisher: Publisher,
@@ -149,10 +152,8 @@ impl Picture {
     pub fn new(
         sps: Arc<Sps>,
         first_header: SliceHeader,
-        order_count: OrderCount,
+        (order_count, trust): (OrderCount, Trust),
         in_chunks: bool,
-        timestamp: Option<i64>,
-        timing: Option<PictureTiming>,
     ) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
         let is_field = first_header.field_pic_flag;
@@ -167,17 +168,19 @@ impl Picture {
             sps,
             first_header,
             order_count,
-            timestamp,
-            timing,
+            timestamp: None,
+            timing: None,
+            messages: Vec::new(),
+            trust,
             width_in_mbs,
             has_pairs,
             format,
             planes: Planes::grey(count * 256, format),
             macroblocks: vec![Macroblock::new(None); count],
             slices: Vec::new(),
-            uses_damaged_reference: false,
+            damage: Damage::NONE,
             used: Vec::new(),
-            publisher: Publisher::new(Arc::new(shared)),
+            publisher: Publisher::new(Arc::new(shared), Damage::within(trust.number)),
             deblocked_rows: 0,
             complete_to: None,
             slice_limit: 0,
@@ -298,7 +301,7 @@ impl Picture {
 
     /// Remembers that the picture is predicted from this one.
     pub fn use_reference(&mut self, reference: &Reference) {
-        self.uses_damaged_reference |= reference.damaged;
+        self.damage.add(reference.damage);
         let picture = &reference.view.picture;
         if !self.used.iter().any(|used| Arc::ptr_eq(used, picture)) {
             self.used.push(picture.clone());
@@ -358,10 +361,16 @@ impl Picture {
         }
         conceal::conceal(&mut self, references);
         self.publisher.publish_rest(self.planes, self.macroblocks);
-        let is_damaged = |picture: &Arc<SharedPicture>| picture.outcome().is_damaged();
+        let mut damage = self.damage;
+        if missing_macroblocks > 0 {
+            damage.add(Damage::within(self.trust.number));
+        }
+        for picture in &self.used {
+            damage.add(picture.outcome().damage);
+        }
         self.publisher.finish(Outcome {
             missing_macroblocks,
-            uses_damaged_reference: self.uses_damaged_reference || self.used.iter().any(is_damaged),
+            damage: self.trust.judge(damage, !self.used.is_empty()),
         });
     }
 }

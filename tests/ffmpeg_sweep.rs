@@ -410,6 +410,126 @@ fn display_information_matches_ffmpeg() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Streams that can be started in other places than key frames.
+const STARTS: [(&str, &str); 12] = [
+    ("main", "intra-refresh=1:keyint=20:bframes=0"),
+    ("main", "intra-refresh=1:keyint=24:bframes=0:ref=4:slices=3"),
+    (
+        "main",
+        "intra-refresh=1:keyint=24:bframes=2:b-adapt=0:ref=3",
+    ),
+    (
+        "high",
+        "intra-refresh=1:keyint=17:bframes=3:b-adapt=0:ref=4:cabac=0",
+    ),
+    (
+        "high",
+        "intra-refresh=1:keyint=30:bframes=2:b-adapt=0:direct=temporal",
+    ),
+    (
+        "high",
+        "intra-refresh=1:keyint=20:ref=2:weightp=2:threads=2:sliced-threads=1",
+    ),
+    ("main", "open-gop=1:keyint=15:bframes=3:b-adapt=0:ref=3"),
+    (
+        "high",
+        "open-gop=1:keyint=15:bframes=3:b-adapt=0:ref=3:b-pyramid=normal:direct=temporal",
+    ),
+    (
+        "high",
+        "open-gop=1:keyint=9:bframes=2:b-adapt=0:b-pyramid=strict:cabac=0",
+    ),
+    (
+        "high",
+        "open-gop=1:keyint=15:bframes=2:b-adapt=0:ref=2:tff=1",
+    ),
+    (
+        "high",
+        "open-gop=1:keyint=12:bframes=3:b-adapt=0:ref=4:bff=1:direct=temporal",
+    ),
+    (
+        "high",
+        "intra-refresh=1:keyint=20:bframes=2:b-adapt=0:nal-hrd=vbr:vbv-maxrate=500:vbv-bufsize=500",
+    ),
+];
+
+#[test]
+#[ignore = "needs ffmpeg with libx264"]
+fn starts_in_the_middle() {
+    let dir = std::env::temp_dir().join(format!("r264-starts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::thread::scope(|scope| {
+        for (i, (profile, options)) in STARTS.into_iter().enumerate() {
+            let path = dir.join(format!("{i}.h264"));
+            scope.spawn(move || {
+                let options = format!("{options}:min-keyint=1:scenecut=0");
+                let source = "testsrc2=size=112x80:rate=25,noise=alls=12:allf=t";
+                let status = Command::new("ffmpeg")
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
+                    .args(["-frames:v", "90", "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+                    .args(["-profile:v", profile, "-qp", "30"])
+                    .args(["-x264-params", &options, "-f", "h264"])
+                    .arg(&path)
+                    .status()
+                    .expect("ffmpeg should be installed");
+                assert!(status.success(), "{options}");
+                let stream = std::fs::read(&path).unwrap();
+                assert!(common::check_starts(&stream, &options) >= 2, "{options}");
+            });
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs ffmpeg with libx264"]
+fn captions_match_ffmpeg() {
+    let path = std::env::temp_dir().join(format!("r264-captions-{}.h264", std::process::id()));
+    let mut random = 1u32;
+    let mut random = |n: u32| {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (random >> 16) % n
+    };
+    let source = "testsrc2=size=96x64:rate=25";
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
+        .args(["-frames:v", "60", "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+        .args(["-x264-params", "bframes=3:b-adapt=0:slices=2", "-f", "h264"])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg should be installed");
+    assert!(status.success());
+    let mut stream = Vec::new();
+    for unit in nal::annex_b_units(&std::fs::read(&path).unwrap()) {
+        let is_first_slice = matches!(unit[0] & 0x1f, 1 | 5) && unit[1] & 0x80 != 0;
+        if is_first_slice && random(4) > 0 {
+            let packets = (0..1 + random(31)).map(|_| [0; 3].map(|_: u8| random(4) as u8 * 85));
+            stream.extend([0, 0, 0, 1]);
+            stream.extend(common::captions(&packets.collect::<Vec<_>>()));
+        }
+        stream.extend([0, 0, 0, 1]);
+        stream.extend(unit);
+    }
+    std::fs::write(&path, &stream).unwrap();
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!("movie={}[out+subcc]", path.display()))
+        .args(["-map", "0:s", "-c", "copy", "-f", "data", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let frames = common::decode(&stream);
+    let ours: Vec<u8> = frames.iter().flat_map(|f| f.captions()).flatten().collect();
+    assert!(ours.len() > 1000);
+    assert!(
+        ours == output.stdout,
+        "{} {}",
+        ours.len(),
+        output.stdout.len()
+    );
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A SEI NAL unit with a random picture timing message, for streams without
 /// parameters of the hypothetical reference decoder.
 fn picture_timing(options: &str, is_fields: bool, random: &mut impl FnMut(u32) -> u32) -> Vec<u8> {

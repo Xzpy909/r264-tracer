@@ -23,6 +23,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Weighted prediction | Explicit and implicit |
 | Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
 | Output | In display order, with aspect ratio, colour description, and field order of interlaced video |
+| Messages | Captions (CEA-608 and CEA-708), and all others (SEI) as they are |
 | Slices | Several per picture, in any order, slice groups (FMO), redundant slices |
 | Deblocking | Complete for the above |
 
@@ -40,6 +41,10 @@ like that around them, or from what surrounds them. The frame counts them, and
 frames that were predicted from damaged ones say so too. When one field of a
 frame is not in the stream, the frame shows the other one with its lines doubled.
 
+Decoding can start anywhere in a stream. Frames that need something from before
+that count as damaged until the picture is clean, also in streams without key
+frames that refresh the picture bit by bit.
+
 ## Plan
 
 1. **Intra pictures** (done): headers, CAVLC, intra prediction, deblocking.
@@ -56,7 +61,7 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 9. **Display information** (done): colour description, sample aspect ratio, and
    whether a frame is interlaced and which field comes first.
 10. **4:4:4 and RGB** (done): 4:4:4 chroma with 8 to 10 bits, also lossless.
-11. **Captions and clean starts**: captions and other SEI messages, and knowing
+11. **Captions and clean starts** (done): captions and other SEI messages, and knowing
     when the picture is clean again after a start without a key frame.
 12. **High bit depths**: 11 to 14 bits per sample.
 13. **3D video**: the second view of MVC streams.
@@ -100,6 +105,13 @@ first. Many streams say nothing about colours.
 RGB video has the planes green, blue and red, in this order. `Frame::is_rgb` tells
 them apart from Y, Cb and Cr. They are not converted, so take them with
 `Frame::rows` and not with `to_i420`.
+
+`Frame::captions` gives the closed captions that came with a frame, ready for a
+decoder for CEA-608 or CEA-708. `Frame::sei_messages` has all messages.
+
+After a start in the middle of a stream, for instance of live television, skip
+frames while `Frame::is_damaged` is true. The first one that is not is clean, and
+normally so are all after it, unless something gets lost.
 
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:

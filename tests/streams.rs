@@ -16,7 +16,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 39] = [
+const STREAMS: [(&str, &[u8], &str); 40] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -67,6 +67,8 @@ const STREAMS: [(&str, &[u8], &str); 39] = [
     stream!("lossless-rgb"),
     stream!("random-high10-444"),
     stream!("random-pairs-lossless-444"),
+    // Without key frames after the first.
+    stream!("refresh"),
     // With a description of its colours.
     stream!("display"),
 ];
@@ -192,6 +194,55 @@ fn frames_with_rgb() {
         assert_eq!(frame.chroma_format(), ChromaFormat::Yuv444);
         assert!(frame.is_rgb());
     }
+}
+
+#[test]
+fn messages_come_with_their_frame() {
+    // With frames in another order, and with two fields for each frame.
+    for name in ["main", "random-fields"] {
+        let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == name).unwrap();
+        let captions = |number: u8| [[0xfc, number, 0], [0, 0, 3], [0xff, 0, number]];
+        for threads in [0, 2] {
+            let mut decoder = Decoder::with_threads(threads);
+            let mut number = 0;
+            for unit in nal::annex_b_units(stream) {
+                // The first slice of a picture starts with macroblock 0.
+                if is_slice(unit) && unit[1] & 0x80 != 0 {
+                    number += 1;
+                    decoder
+                        .decode_nal(&common::message(200, &[number; 3]))
+                        .unwrap();
+                    let unit = common::captions(&captions(number));
+                    decoder.decode_nal(&unit).unwrap();
+                    decoder.set_timestamp(Some(number.into()));
+                }
+                decoder.decode_nal(unit).unwrap();
+            }
+            decoder.flush();
+            let mut seen = 0;
+            while let Some(frame) = decoder.next_frame() {
+                let first = frame.timestamp().unwrap() as u8;
+                let count = frame.sei_messages().len() as u8 / 2;
+                assert!(count == 1 || (count == 2 && name == "random-fields"));
+                let numbers = first..first + count;
+                let kept = frame.sei_messages().iter().filter(|m| m.kind == 200);
+                let kept: Vec<_> = kept.map(|message| message.payload.clone()).collect();
+                let expected: Vec<_> = numbers.clone().map(|n| vec![n; 3]).collect();
+                assert_eq!(kept, expected, "{name}");
+                let expected: Vec<_> = numbers.flat_map(captions).collect();
+                assert_eq!(frame.captions(), expected, "{name}");
+                seen += count;
+            }
+            assert_eq!(seen, number, "{name}");
+        }
+    }
+}
+
+#[test]
+fn starts_without_a_key_frame() {
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "refresh").unwrap();
+    let recovery_points = common::check_starts(stream, "refresh");
+    assert_eq!(recovery_points, 3);
 }
 
 #[test]

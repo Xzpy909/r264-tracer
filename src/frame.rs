@@ -2,7 +2,9 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::recovery::Damage;
 use crate::sample::Sample;
+use crate::sei::{self, SeiMessage};
 use crate::shared::SharedPicture;
 use crate::sps::{ColourDescription, Crop, Sps};
 
@@ -81,6 +83,9 @@ pub struct Frame {
     pub(crate) crop: Crop,
     pub(crate) timestamp: Option<i64>,
     pub(crate) display: Display,
+    pub(crate) messages: Vec<SeiMessage>,
+    /// Damage up to this one does not matter.
+    pub(crate) forgiven: Damage,
 }
 
 impl PartialEq for Frame {
@@ -89,7 +94,9 @@ impl PartialEq for Frame {
             && self.timestamp == other.timestamp
             && self.display == other.display
             && self.picture.format == other.picture.format
-            && self.picture.outcome() == other.picture.outcome()
+            && self.messages == other.messages
+            && self.missing_macroblocks() == other.missing_macroblocks()
+            && self.is_damaged() == other.is_damaged()
             && (0..3).all(|plane| match self.is_eight_bit() {
                 true => self.samples::<u8>(plane).eq(other.samples(plane)),
                 false => self.samples::<u16>(plane).eq(other.samples(plane)),
@@ -212,6 +219,24 @@ impl Frame {
         (top..top + height).map(move |y| &self.picture.samples(plane, y)[left..left + width])
     }
 
+    /// The messages that came with the frame, also of types that this library
+    /// does not know, in the order of the stream. See [`Frame::captions`] for
+    /// the ones with captions.
+    pub fn sei_messages(&self) -> &[SeiMessage] {
+        &self.messages
+    }
+
+    /// The captions of the frame as ATSC A/53 Part 4 packs them, which is how
+    /// American television and many streams send them: `cc_data_pkt` structures
+    /// of three bytes, with CEA-608 or CEA-708 data. Empty if there are none.
+    ///
+    /// The first byte of each has the bit `cc_valid` (4) and the type in the
+    /// lowest two bits: 0 and 1 for the fields of CEA-608, 2 and 3 for CEA-708.
+    /// Decoders for captions take them in the order in which frames are shown.
+    pub fn captions(&self) -> Vec<[u8; 3]> {
+        self.messages.iter().flat_map(sei::captions).collect()
+    }
+
     /// Number of macroblocks that were lost or damaged. They are filled in
     /// from other frames or from what is around them.
     ///
@@ -223,8 +248,13 @@ impl Frame {
 
     /// Whether parts of the frame may look wrong, because macroblocks are
     /// missing here or in a frame that this one was predicted from.
+    ///
+    /// That is also so after a start in the middle of a stream, until all that
+    /// comes from before it has gone. To begin with a clean picture, skip
+    /// frames as long as this is true. Some streams never have a key frame, but
+    /// announce from which frame on all is well.
     pub fn is_damaged(&self) -> bool {
-        self.picture.outcome().is_damaged()
+        self.picture.outcome().damage > self.forgiven
     }
 
     /// The visible picture as planar I420 bytes without padding. Samples with

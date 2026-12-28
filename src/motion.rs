@@ -7,6 +7,7 @@ use crate::inter::{self, Area, Lines, MotionVector};
 use crate::macroblock::SliceDecoder;
 use crate::neighbours::Neighbours;
 use crate::picture::{Kind, Macroblock};
+use crate::recovery::Damage;
 use crate::slice_context::SliceContext;
 
 /// A partition of a macroblock, in units of 4x4 blocks.
@@ -439,7 +440,9 @@ impl SliceDecoder<'_> {
                         .iter()
                         .position(|r| r.as_ref().is_some_and(|r| r.id == id));
                     // Only after damage it is not there.
-                    self.picture.uses_damaged_reference |= found.is_none();
+                    if found.is_none() {
+                        self.picture.damage.add(Damage::BEFORE_START);
+                    }
                     found.unwrap_or(0)
                 };
                 let first = self.context.reference(0, index)?;

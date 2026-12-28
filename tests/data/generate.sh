@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 encode() { # name, frames, source, qp, x264 options, profile, pixel format
     ffmpeg -v error -y -f lavfi -i "$3" -frames:v "$2" -pix_fmt "${7:-yuv420p}" \
         -c:v "${encoder:-libx264}" -profile:v "${6:-baseline}" -qp "$4" -x264-params "$5" \
-        -bsf:v filter_units=remove_types=6 -f h264 "$1.h264"
+        ${keep_messages--bsf:v filter_units=remove_types=6} -f h264 "$1.h264"
 }
 
 encode slices 3 "testsrc2=size=150x86:rate=5" 24 keyint=1:slices=4
@@ -33,6 +33,10 @@ encoder=libx264rgb
 encode rgb 4 "testsrc2=size=70x54:rate=5" 28 keyint=4:bframes=1:b-adapt=0:partitions=all high444 rgb24
 encode lossless-rgb 3 "testsrc2=size=70x54:rate=5" 0 keyint=3:bframes=1:b-adapt=0:partitions=all high444 rgb24
 encoder=libx264
+# With recovery points in place of key frames.
+keep_messages=
+encode refresh 45 "testsrc2=size=64x48:rate=25" 32 intra-refresh=1:keyint=12:bframes=2:b-adapt=0:ref=3 main
+unset keep_messages
 encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:fullrange=on main
 
 for stream in *.h264; do
