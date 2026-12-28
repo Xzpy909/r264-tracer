@@ -1,12 +1,12 @@
-//! NAL units: finding them in a byte stream and unpacking them
-//! (clause 7.3.1, 7.4.1 and Annex B).
+//! NAL units, which are the parts that a stream consists of.
+
+// Clause 7.3.1, 7.4.1 and Annex B.
 
 use crate::error::{Error, Result};
 
 /// The `nal_unit_type` values this crate gives a name to (Table 7-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum NalType {
+pub(crate) enum NalType {
     /// Slice of a non-IDR picture.
     Slice,
     /// Data partition A of a slice, with everything but its transform coefficients
@@ -52,7 +52,7 @@ pub enum NalType {
 
 /// The longer header that slices have in MVC streams (clause H.7.3.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewHeader {
+pub(crate) struct ViewHeader {
     /// Whether the slice belongs to an IDR picture, the opposite of
     /// `non_idr_flag`.
     pub idr: bool,
@@ -83,8 +83,8 @@ impl ViewHeader {
 
 /// The longer header that slices have in SVC streams (clause G.7.3.1.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(missing_docs)] // Fields are named after the syntax elements.
-pub struct LayerHeader {
+// Fields are named after the syntax elements.
+pub(crate) struct LayerHeader {
     /// Whether the slice belongs to an IDR picture.
     pub idr: bool,
     pub priority_id: u8,
@@ -128,7 +128,7 @@ impl LayerHeader {
 
 /// A NAL unit with its header decoded and its payload unpacked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NalUnit {
+pub(crate) struct NalUnit {
     /// `nal_ref_idc`: 0 means that no other picture refers to this one.
     pub ref_idc: u8,
     /// What the NAL unit holds.

@@ -2,8 +2,7 @@
 
 mod common;
 
-use r264_tracer::nal::{self, NalType, NalUnit};
-use r264_tracer::{Decoder, Frame};
+use r264_tracer::{Decoder, Frame, nal};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -44,8 +43,8 @@ fn is_lowest(unit: &[u8]) -> bool {
 }
 
 fn is_slice(unit: &[u8]) -> bool {
-    let is_higher = |unit: NalUnit| unit.kind == NalType::LayerSlice;
-    is_lowest(unit) || NalUnit::parse(unit).is_ok_and(is_higher)
+    // Type 20 with svc_extension_flag.
+    is_lowest(unit) || (unit[0] & 0x1f == 20 && unit[1] & 0x80 != 0)
 }
 
 #[test]

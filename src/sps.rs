@@ -12,7 +12,7 @@ const MAX_FRAME_MBS: u32 = 139_264;
 
 /// A sequence parameter set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)] // Fields are named after the syntax elements.
+// Fields are named after the syntax elements.
 pub struct Sps {
     pub profile_idc: u8,
     /// `constraint_set0_flag` is the most significant bit.
@@ -44,7 +44,6 @@ pub struct Sps {
 
 /// How picture order counts are coded (`pic_order_cnt_type`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub enum PicOrderCntType {
     /// Type 0: the slice header has the low bits.
     Lsb { log2_max_pic_order_cnt_lsb: u8 },
@@ -61,7 +60,6 @@ pub enum PicOrderCntType {
 
 /// Cropping, in luma samples from each edge of the coded frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct Crop {
     pub left: u32,
     pub right: u32,
@@ -133,7 +131,6 @@ fn parse_scaling_list<const N: usize>(r: &mut BitReader) -> Result<ScalingList<N
 
 /// Video usability information (Annex E).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct Vui {
     /// Width and height of a sample, or `None` if unspecified.
     pub sample_aspect_ratio: Option<(u16, u16)>,
@@ -161,7 +158,6 @@ pub struct ColourDescription {
 
 /// Timing information. A frame lasts two ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct Timing {
     pub num_units_in_tick: u32,
     pub time_scale: u32,
@@ -170,7 +166,6 @@ pub struct Timing {
 
 /// Widths in bits of numbers in picture timing SEI messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct DelayLengths {
     pub cpb_removal_delay: u8,
     pub dpb_output_delay: u8,
@@ -179,7 +174,6 @@ pub struct DelayLengths {
 
 /// The restrictions that matter for output order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct BitstreamRestriction {
     pub max_num_reorder_frames: u32,
     pub max_dec_frame_buffering: u32,

@@ -176,11 +176,13 @@ fn partitions_need_their_slice() {
 fn planes_do_not_depend_on_each_other() {
     let plane_of = |unit: &[u8]| {
         // After three Exp-Golomb codes.
-        let mut reader = r264_tracer::BitReader::new(&unit[1..]);
+        let bit = |at: usize| usize::from(unit[1 + at / 8] >> (7 - at % 8) & 1);
+        let mut at = 0;
         for _ in 0..3 {
-            reader.ue().unwrap();
+            let zeros = (at..).take_while(|&at| bit(at) == 0).count();
+            at += 2 * zeros + 1;
         }
-        reader.bits(2).unwrap() as usize
+        2 * bit(at) + bit(at + 1)
     };
     let row = |frame: &Frame, plane: usize| frame.rows(plane).unwrap().flatten().copied().collect();
     for (name, stream, _) in [PLANES, PLANES_FIELDS] {

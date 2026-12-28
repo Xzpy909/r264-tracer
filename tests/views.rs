@@ -2,8 +2,7 @@
 
 mod common;
 
-use r264_tracer::nal::{self, NalType, NalUnit};
-use r264_tracer::{ChromaFormat, Decoder, Frame};
+use r264_tracer::{ChromaFormat, Decoder, Frame, nal};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -41,7 +40,8 @@ fn decode(units: &[&[u8]], threads: usize) -> (Vec<Frame>, usize) {
 }
 
 fn is_other_view(unit: &[u8]) -> bool {
-    NalUnit::parse(unit).is_ok_and(|unit| unit.kind == NalType::ViewSlice)
+    // Type 20 without svc_extension_flag.
+    unit[0] & 0x1f == 20 && unit[1] & 0x80 == 0
 }
 
 fn is_first_view(unit: &[u8]) -> bool {

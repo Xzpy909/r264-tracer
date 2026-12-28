@@ -201,8 +201,12 @@ impl Frame {
         self.display.scan
     }
 
-    /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr.
+    /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr. There are no others,
+    /// so their size is (0, 0).
     pub fn plane_size(&self, plane: usize) -> (usize, usize) {
+        if plane > 2 {
+            return (0, 0);
+        }
         // Cropping is in steps of whole chroma samples.
         let (x, y) = self.format().shifts(plane);
         (self.width() >> x, self.height() >> y)
@@ -214,8 +218,12 @@ impl Frame {
     }
 
     /// Bits per sample of a plane: 8 to 14. Luma and chroma can differ.
+    /// 0 for a plane that does not exist.
     pub fn bit_depth(&self, plane: usize) -> u8 {
-        self.format().depth(plane)
+        match plane {
+            0..3 => self.format().depth(plane),
+            _ => 0,
+        }
     }
 
     fn format(&self) -> Format {
@@ -246,15 +254,15 @@ impl Frame {
     }
 
     /// The visible rows of a plane, from top to bottom, if all planes have
-    /// 8 bits per sample.
+    /// 8 bits per sample. `None` for a plane that does not exist.
     pub fn rows(&self, plane: usize) -> Option<impl Iterator<Item = &[u8]>> {
-        self.is_eight_bit().then(|| self.samples(plane))
+        (plane < 3 && self.is_eight_bit()).then(|| self.samples(plane))
     }
 
     /// The visible rows of a plane, from top to bottom, if any plane has more
     /// than 8 bits per sample. Values go up to 2^[`Frame::bit_depth`] - 1.
     pub fn rows_16(&self, plane: usize) -> Option<impl Iterator<Item = &[u16]>> {
-        (!self.is_eight_bit()).then(|| self.samples(plane))
+        (plane < 3 && !self.is_eight_bit()).then(|| self.samples(plane))
     }
 
     fn samples<S: Sample>(&self, plane: usize) -> impl Iterator<Item = &[S]> {

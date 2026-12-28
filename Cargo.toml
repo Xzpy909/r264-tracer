@@ -1,17 +1,22 @@
 [package]
 name = "r264-tracer"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
 description = "An H.264/AVC video decoder in safe Rust with no dependencies"
 license = "MIT OR Apache-2.0"
-publish = false
+repository = "https://github.com/Xzpy909/r264-tracer"
+readme = "README.md"
+keywords = ["h264", "avc", "video", "decoder"]
+categories = ["multimedia::video", "multimedia::encoding"]
+exclude = [".github", "CLAUDE.md", "assets"]
 
 [dependencies]
 
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
+missing_debug_implementations = "warn"
 
 # For tests/fuzz.rs.
 [profile.fuzz]

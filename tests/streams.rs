@@ -2,9 +2,7 @@
 
 mod common;
 
-use r264_tracer::nal::{self, NalType, NalUnit};
-use r264_tracer::{ChromaFormat, ColourDescription, Decoder, Frame, Scan};
-use r264_tracer::{pps::Pps, slice::SliceHeader, sps::Sps};
+use r264_tracer::{ChromaFormat, ColourDescription, Decoder, Error, Frame, Scan, StreamInfo, nal};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -458,69 +456,6 @@ fn lost_slices_are_concealed() {
 }
 
 #[test]
-fn redundant_slices_replace_lost_ones() {
-    let (_, stream, _) = STREAMS
-        .into_iter()
-        .find(|s| s.0 == "random-groups")
-        .unwrap();
-    let intact = common::decode(stream);
-    // For each slice whether it is a redundant one, its picture and its first
-    // macroblock. Each picture has its own picture parameter set.
-    let (mut sps, mut pps, mut picture) = (None, None, 0);
-    let mut slices = Vec::new();
-    for unit in nal::annex_b_units(stream) {
-        let nal = NalUnit::parse(unit).unwrap();
-        slices.push(match nal.kind {
-            NalType::Sps => {
-                sps = Some(Sps::parse(&nal.rbsp).unwrap());
-                None
-            }
-            NalType::Pps => {
-                pps = Some(Pps::parse(&nal.rbsp, |_| 1).unwrap());
-                picture += 1;
-                None
-            }
-            _ => {
-                let (sps, pps) = (sps.as_ref().unwrap(), pps.as_ref().unwrap());
-                let (header, _) = SliceHeader::parse(&nal, sps, pps).unwrap();
-                let is_copy = header.redundant_pic_cnt > 0;
-                Some((is_copy, picture, header.first_mb_in_slice))
-            }
-        });
-    }
-    let has_copy = |slice: &Option<(bool, u32, u32)>| {
-        slice.is_some_and(|(is_copy, picture, first)| {
-            !is_copy && slices.contains(&Some((true, picture, first)))
-        })
-    };
-    let units = || nal::annex_b_units(stream).zip(&slices);
-    assert!(slices.iter().filter(|slice| has_copy(slice)).count() > 40);
-
-    // Every slice with a copy is lost.
-    let kept = || {
-        units()
-            .filter(|(_, slice)| !has_copy(slice))
-            .map(|(u, _)| u)
-    };
-    let (frames, errors) = decode_damaged(kept());
-    assert_eq!(errors, 0);
-    assert!(frames == intact);
-    assert!(decode_with_threads(kept(), 2) == intact);
-
-    // They end early.
-    let cut = || {
-        units().map(|(unit, slice)| match has_copy(slice) {
-            true => &unit[..unit.len() * 2 / 3],
-            false => unit,
-        })
-    };
-    let (frames, errors) = decode_damaged(cut());
-    assert!(errors > 0);
-    assert!(frames == intact);
-    assert!(decode_with_threads(cut(), 2) == intact);
-}
-
-#[test]
 fn half_a_pair_is_filled_in() {
     let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "interlaced").unwrap();
     let units: Vec<_> = nal::annex_b_units(stream).collect();
@@ -545,39 +480,6 @@ fn half_a_pair_is_filled_in() {
         assert!(difference < limit, "{end}: {difference}");
     }
     assert!(has_half);
-}
-
-#[test]
-fn a_missing_field_is_filled_in() {
-    let (_, stream, _) = STREAMS
-        .into_iter()
-        .find(|s| s.0 == "random-fields")
-        .unwrap();
-    // The stream ends before the second field of its last such frame. Each
-    // picture has its own picture parameter set.
-    let mut units: Vec<_> = nal::annex_b_units(stream).collect();
-    let sps = Sps::parse(&NalUnit::parse(units[0]).unwrap().rbsp).unwrap();
-    let is_field = |pair: &[&[u8]]| {
-        let [pps, slice] = [0, 1].map(|i| NalUnit::parse(pair[i]).unwrap());
-        pps.kind == NalType::Pps && {
-            let pps = Pps::parse(&pps.rbsp, |_| 1).unwrap();
-            let (header, _) = SliceHeader::parse(&slice, &sps, &pps).unwrap();
-            header.field_pic_flag
-        }
-    };
-    let last = units.windows(2).rposition(is_field).unwrap();
-    units.truncate(last);
-    for threads in [0, 2] {
-        let damaged = decode_with_threads(units.iter().copied(), threads);
-        let is_incomplete = |frame: &&Frame| frame.missing_macroblocks() > 0;
-        let incomplete: Vec<_> = damaged.iter().filter(is_incomplete).collect();
-        let [half] = incomplete[..] else {
-            panic!("{} frames are incomplete", incomplete.len());
-        };
-        assert_eq!(half.missing_macroblocks(), 6 * 6 / 2);
-        let rows: Vec<_> = luma(half).collect();
-        assert!(rows.chunks(2).all(|pair| pair[0] == pair[1]));
-    }
 }
 
 #[test]
@@ -633,39 +535,82 @@ fn damaged_streams_do_not_panic() {
 }
 
 #[test]
-fn headers_of_random_bytes_do_not_panic() {
-    let mut state = 7u32;
-    let mut valid = [0; 3];
-    for _ in 0..20_000 {
-        let mut bytes = [0u8; 48];
-        for byte in &mut bytes {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            // Mostly ones, which stand for small values.
-            *byte = (state >> 24 | state >> 16) as u8;
-        }
-        bytes[0] = [66, 77, 100, 244][(state >> 9) as usize % 4];
-        let Ok(sps) = Sps::parse(&bytes) else {
-            continue;
-        };
-        valid[0] += 1;
-        let Ok(pps) = Pps::parse(&bytes[9..], |_| sps.chroma_format_idc) else {
-            continue;
-        };
-        valid[1] += 1;
-        let nal = NalUnit::parse(&[&[0x41], &bytes[20..]].concat()).unwrap();
-        valid[2] += usize::from(SliceHeader::parse(&nal, &sps, &pps).is_ok());
-    }
-    assert!(valid.iter().all(|&n| n > 50), "{valid:?}");
-}
-
-#[test]
 fn missing_parameter_sets_are_errors() {
-    use r264_tracer::Error;
-
     let mut decoder = Decoder::new();
     let (_, stream, _) = STREAMS[0];
     let slice = nal::annex_b_units(stream).find(|u| is_slice(u)).unwrap();
     assert_eq!(decoder.decode_nal(slice), Err(Error::MissingParameterSet));
     decoder.flush();
     assert!(decoder.next_frame().is_none());
+}
+
+/// The configuration of an MP4 file with the parameter sets of a stream.
+fn config(stream: &[u8]) -> Vec<u8> {
+    let find = |kind| nal::annex_b_units(stream).find(|unit| unit[0] & 0x1f == kind);
+    let (sps, pps) = (find(7).unwrap(), find(8).unwrap());
+    let mut config = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
+    for (i, unit) in [sps, pps].into_iter().enumerate() {
+        config.extend((i > 0).then_some(1));
+        config.extend((unit.len() as u16).to_be_bytes());
+        config.extend(unit);
+    }
+    config
+}
+
+#[test]
+fn stream_info_is_that_of_the_frames() {
+    for (name, stream, _) in STREAMS {
+        let config = config(stream);
+        let info = StreamInfo::from_config(&config).unwrap();
+        let frame = &common::decode(stream)[0];
+        assert_eq!(
+            (info.width(), info.height()),
+            (frame.width(), frame.height()),
+            "{name}"
+        );
+        assert_eq!(info.chroma_format(), frame.chroma_format(), "{name}");
+        for plane in 0..4 {
+            assert_eq!(info.bit_depth(plane), frame.bit_depth(plane), "{name}");
+        }
+        assert_eq!(info.sample_aspect_ratio(), frame.sample_aspect_ratio());
+        assert_eq!(info.colour_description(), frame.colour_description());
+        assert_eq!(info.is_full_range(), frame.is_full_range());
+        let numbers = [info.profile(), info.constraint_flags(), info.level()];
+        assert_eq!(numbers, config[1..4]);
+    }
+    let slice = nal::annex_b_units(STREAMS[0].1).find(|unit| is_slice(unit));
+    assert!(StreamInfo::from_nal(slice.unwrap()).is_err());
+    assert!(StreamInfo::from_nal(&[]).is_err());
+    let empty = [1, 66, 0, 30, 0xff, 0xe0, 0];
+    let missing = Err(Error::MissingParameterSet);
+    assert_eq!(StreamInfo::from_config(&empty), missing);
+}
+
+#[test]
+fn large_pictures_are_refused() {
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "high").unwrap();
+    let frame = &common::decode(stream)[0];
+    let size = frame.width().next_multiple_of(16) * frame.height().next_multiple_of(16);
+    let mut decoder = Decoder::new();
+    decoder.set_max_picture_size(size);
+    assert_eq!(decoder.configure(&config(stream)), Ok(()));
+    decoder.set_max_picture_size(size - 1);
+    // Also when the parameter set was there before.
+    for unit in nal::annex_b_units(stream).filter(|unit| is_slice(unit)) {
+        assert_eq!(decoder.decode_nal(unit), Err(Error::PictureTooLarge));
+    }
+    let result = decoder.configure(&config(stream));
+    assert_eq!(result, Err(Error::PictureTooLarge));
+    decoder.flush();
+    assert!(decoder.next_frame().is_none());
+}
+
+#[test]
+fn there_are_only_three_planes() {
+    for name in ["high", "high10"] {
+        let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == name).unwrap();
+        let frame = &common::decode(stream)[0];
+        assert!(frame.rows(3).is_none() && frame.rows_16(3).is_none());
+        assert_eq!((frame.plane_size(3), frame.bit_depth(3)), ((0, 0), 0));
+    }
 }

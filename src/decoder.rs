@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::dpb::{Base, Decoded, Dpb, OrderCount, OtherViews, Quality};
@@ -42,6 +43,8 @@ pub struct Decoder {
     decodes_all_views: bool,
     decodes_all_layers: bool,
     decodes_alpha: bool,
+    /// In luma samples.
+    max_picture_size: usize,
     /// Used from the first parameter set for higher layers on.
     layers: Option<Layers>,
     /// From the unit before a slice of the first view.
@@ -86,6 +89,18 @@ impl Default for Decoder {
     }
 }
 
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder")
+            .field("threads", &self.pool.as_ref().map_or(0, Pool::size))
+            .field("decodes_all_views", &self.decodes_all_views)
+            .field("decodes_all_layers", &self.decodes_all_layers)
+            .field("decodes_alpha", &self.decodes_alpha)
+            .field("max_picture_size", &self.max_picture_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Decoder {
     /// A decoder that waits for its first parameter sets.
     pub fn new() -> Decoder {
@@ -99,6 +114,7 @@ impl Decoder {
             decodes_all_views: false,
             decodes_all_layers: false,
             decodes_alpha: false,
+            max_picture_size: usize::MAX,
             layers: None,
             prefix: None,
             recovery: None,
@@ -146,6 +162,28 @@ impl Decoder {
     pub fn decode_alpha(&mut self, alpha: bool) {
         self.remove_other_views();
         self.decodes_alpha = alpha;
+    }
+
+    /// Refuses pictures with more than `samples` luma samples, which is width times
+    /// height, with [`Error::PictureTooLarge`]. At the start all sizes are allowed
+    /// that the standard knows, up to 35.7 million.
+    ///
+    /// This is for files that nobody can vouch for. A few bytes are enough to ask for
+    /// the largest pictures, and up to 17 of them can be in memory at once, or as many
+    /// for each view with [`Decoder::decode_all_views`].
+    ///
+    /// What counts is the size before cropping, which is in steps of 16, or of 32 for
+    /// the height of interlaced video. So 1920 * 1088 is needed for 1080p.
+    pub fn set_max_picture_size(&mut self, samples: usize) {
+        self.max_picture_size = samples;
+    }
+
+    fn check_size(&self, sps: &Sps) -> Result<()> {
+        let macroblocks = sps.pic_width_in_mbs as usize * sps.frame_height_in_mbs() as usize;
+        match macroblocks * 256 > self.max_picture_size {
+            true => Err(Error::PictureTooLarge),
+            false => Ok(()),
+        }
     }
 
     fn remove_other_views(&mut self) {
@@ -213,8 +251,9 @@ impl Decoder {
                     self.layers = has_layers.then(Layers::default);
                 }
                 let id = usize::from(sps.sps.seq_parameter_set_id);
+                let result = self.check_size(&sps.sps);
                 self.subset_sps[id] = Some(sps);
-                Ok(())
+                result
             }
             NalType::PartitionA if self.layers.is_none() => self.slice(nal),
             NalType::PartitionB => self.partition(0, nal.rbsp),
@@ -223,9 +262,11 @@ impl Decoder {
                 self.finish_before_parameters();
                 let sps = Sps::parse(&nal.rbsp)?;
                 let id = usize::from(sps.seq_parameter_set_id);
+                // It is kept in any case: slices must not use the one before it.
+                let result = self.check_size(&sps);
                 self.sps[id] = Some(Arc::new(sps));
                 self.alpha_sps[id] = None;
-                Ok(())
+                result
             }
             NalType::SpsExtension => {
                 self.finish_before_parameters();
@@ -536,6 +577,7 @@ impl Decoder {
                 (sps.ok_or(Error::MissingParameterSet)?, None)
             }
         };
+        self.check_size(&sps)?;
         if sps.separate_colour_plane_flag {
             // The standard does not allow this.
             return Err(Error::Invalid("separate_colour_plane_flag"));
@@ -663,6 +705,7 @@ impl Decoder {
             }
         };
         let mut sps = sps.ok_or(Error::MissingParameterSet)?;
+        self.check_size(&sps)?;
         if nal.kind == NalType::AlphaSlice {
             let view = &self.views[0];
             let open = (view.picture.as_ref()).map(|open| (&open.sps, &open.first_header));
@@ -884,5 +927,113 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn dpb(&self) -> &Dpb {
         &self.views[0].dpb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decodes whatever can be decoded. Returns the frames and the error count.
+    fn decode<'a>(
+        units: impl IntoIterator<Item = &'a [u8]>,
+        threads: usize,
+    ) -> (Vec<Frame>, usize) {
+        let mut decoder = Decoder::with_threads(threads);
+        let results = units.into_iter().map(|unit| decoder.decode_nal(unit));
+        let errors = results.filter(Result::is_err).count();
+        decoder.flush();
+        let frames = std::iter::from_fn(|| decoder.next_frame()).collect();
+        (frames, errors)
+    }
+
+    #[test]
+    fn redundant_slices_replace_lost_ones() {
+        let stream = include_bytes!("../tests/data/random-groups.h264");
+        let intact = decode(nal::annex_b_units(stream), 0).0;
+        // For each slice whether it is a redundant one, its picture and its first
+        // macroblock. Each picture has its own picture parameter set.
+        let (mut sps, mut pps, mut picture) = (None, None, 0);
+        let mut slices = Vec::new();
+        for unit in nal::annex_b_units(stream) {
+            let nal = NalUnit::parse(unit).unwrap();
+            slices.push(match nal.kind {
+                NalType::Sps => {
+                    sps = Some(Sps::parse(&nal.rbsp).unwrap());
+                    None
+                }
+                NalType::Pps => {
+                    pps = Some(Pps::parse(&nal.rbsp, |_| 1).unwrap());
+                    picture += 1;
+                    None
+                }
+                _ => {
+                    let (sps, pps) = (sps.as_ref().unwrap(), pps.as_ref().unwrap());
+                    let (header, _) = SliceHeader::parse(&nal, sps, pps).unwrap();
+                    let is_copy = header.redundant_pic_cnt > 0;
+                    Some((is_copy, picture, header.first_mb_in_slice))
+                }
+            });
+        }
+        let has_copy = |slice: &Option<(bool, u32, u32)>| {
+            slice.is_some_and(|(is_copy, picture, first)| {
+                !is_copy && slices.contains(&Some((true, picture, first)))
+            })
+        };
+        let units = || nal::annex_b_units(stream).zip(&slices);
+        assert!(slices.iter().filter(|slice| has_copy(slice)).count() > 40);
+
+        // Every slice with a copy is lost.
+        let kept = || {
+            units()
+                .filter(|(_, slice)| !has_copy(slice))
+                .map(|(u, _)| u)
+        };
+        let (frames, errors) = decode(kept(), 0);
+        assert_eq!(errors, 0);
+        assert!(frames == intact);
+        assert!(decode(kept(), 2).0 == intact);
+
+        // They end early.
+        let cut = || {
+            units().map(|(unit, slice)| match has_copy(slice) {
+                true => &unit[..unit.len() * 2 / 3],
+                false => unit,
+            })
+        };
+        let (frames, errors) = decode(cut(), 0);
+        assert!(errors > 0);
+        assert!(frames == intact);
+        assert!(decode(cut(), 2).0 == intact);
+    }
+
+    #[test]
+    fn a_missing_field_is_filled_in() {
+        let stream = include_bytes!("../tests/data/random-fields.h264");
+        // The stream ends before the second field of its last such frame. Each
+        // picture has its own picture parameter set.
+        let mut units: Vec<_> = nal::annex_b_units(stream).collect();
+        let sps = Sps::parse(&NalUnit::parse(units[0]).unwrap().rbsp).unwrap();
+        let is_field = |pair: &[&[u8]]| {
+            let [pps, slice] = [0, 1].map(|i| NalUnit::parse(pair[i]).unwrap());
+            pps.kind == NalType::Pps && {
+                let pps = Pps::parse(&pps.rbsp, |_| 1).unwrap();
+                let (header, _) = SliceHeader::parse(&slice, &sps, &pps).unwrap();
+                header.field_pic_flag
+            }
+        };
+        let last = units.windows(2).rposition(is_field).unwrap();
+        units.truncate(last);
+        for threads in [0, 2] {
+            let damaged = decode(units.iter().copied(), threads).0;
+            let is_incomplete = |frame: &&Frame| frame.missing_macroblocks() > 0;
+            let incomplete: Vec<_> = damaged.iter().filter(is_incomplete).collect();
+            let [half] = incomplete[..] else {
+                panic!("{} frames are incomplete", incomplete.len());
+            };
+            assert_eq!(half.missing_macroblocks(), 6 * 6 / 2);
+            let rows: Vec<_> = half.rows(0).unwrap().collect();
+            assert!(rows.chunks(2).all(|pair| pair[0] == pair[1]));
+        }
     }
 }
