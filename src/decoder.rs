@@ -9,7 +9,6 @@ use crate::nal::{self, AvcConfig, NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::recovery::Damage;
-use crate::sample::MAX_BIT_DEPTH;
 use crate::sei::{self, PictureTiming, RecoveryPoint, SeiMessage};
 use crate::shared::{Publisher, SharedPicture};
 use crate::slice::{SliceHeader, SliceType};
@@ -354,16 +353,10 @@ impl Decoder {
 
 /// Whether the decoder has every feature the parameter set asks for.
 fn check_supported(sps: &Sps) -> Result<()> {
-    let missing = [
-        (
-            sps.separate_colour_plane_flag,
-            "separately coded colour planes",
-        ),
-        (
-            sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,
-            "more than 10 bits per sample",
-        ),
-    ];
+    let missing = [(
+        sps.separate_colour_plane_flag,
+        "separately coded colour planes",
+    )];
     match missing.iter().find(|(present, _)| *present) {
         Some((_, feature)) => Err(Error::Unsupported(feature)),
         None => Ok(()),

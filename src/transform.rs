@@ -63,24 +63,39 @@ pub(crate) fn chroma_qp(qp_y: i8, offset: i8, depth: u8) -> i8 {
     }
 }
 
-/// Keeps a value to the 18 bits that 10-bit video needs. This changes nothing
+/// Keeps a value to the 22 bits that 14-bit video needs. This changes nothing
 /// in conforming streams and keeps damaged ones from overflowing later on.
 pub(crate) fn limit(value: i32) -> i32 {
     #[cfg(test)]
     note_magnitude(value);
-    value.clamp(-1 << 17, (1 << 17) - 1)
+    value.clamp(-1 << 21, (1 << 21) - 1)
 }
 
 /// Multiplies a level with a factor, which is in units of 2^-`fraction_bits`,
 /// and with 2^`shift`.
 fn scale_level(level: i32, scale: i32, shift: u8, fraction_bits: u8) -> i32 {
-    let value = limit(level) * scale;
-    limit(if shift >= fraction_bits {
-        limit(value) << (shift - fraction_bits)
+    #[cfg(test)]
+    note_magnitude(level);
+    // Even damaged levels have far less than 32 bits, so this has enough.
+    let value = i64::from(level) * i64::from(scale);
+    limit_wide(if shift >= fraction_bits {
+        value << (shift - fraction_bits)
     } else {
         let shift = fraction_bits - shift;
         (value + (1 << (shift - 1))) >> shift
     })
+}
+
+/// The same as [`limit`] for a value that may not fit in 32 bits.
+fn limit_wide(value: i64) -> i32 {
+    let limited = value.clamp(-1 << 21, (1 << 21) - 1) as i32;
+    #[cfg(test)]
+    note_magnitude(if value == limited.into() {
+        limited
+    } else {
+        i32::MAX
+    });
+    limited
 }
 
 /// Scales the coefficients of a 4x4 block from `first` on and puts them in
@@ -151,10 +166,8 @@ pub(crate) const CHROMA_DC_SCAN_422: [usize; 8] = [0, 2, 1, 5, 3, 6, 4, 7];
 pub(crate) fn chroma_dc(levels: &[i32; 4], scale: &Scale4x4, qp: u8) -> [i32; 4] {
     let [a, b, c, d] = *levels;
     let scale = scale[usize::from(qp % 6)][0];
-    [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d].map(|f| {
-        let value = i64::from(limit(f) * scale) << (qp / 6) >> 5;
-        limit(value.clamp(i32::MIN.into(), i32::MAX.into()) as i32)
-    })
+    [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
+        .map(|f| limit_wide((i64::from(f) * i64::from(scale)) << (qp / 6) >> 5))
 }
 
 /// The same for 4:2:2, where the result is in raster order of two blocks in a
@@ -355,14 +368,14 @@ mod tests {
     #[test]
     fn extreme_levels_do_not_overflow() {
         let scan = Scan::new(false);
-        for level in [-1 << 18, 1 << 18] {
-            for qp in 0..=63 {
+        for level in [-1 << 24, 1 << 24] {
+            for qp in 0..=87 {
                 let mut block = [0; 16];
                 scale_4x4(&[level; 16], 0, scan, &[[255 * 29; 16]; 6], qp, &mut block);
-                add_residual_4x4(&mut block, &mut [0u16; 16], 0, 4, 10);
+                add_residual_4x4(&mut block, &mut [0u16; 16], 0, 4, 14);
                 let mut block = [0; 64];
                 scale_8x8(&[level; 64], scan, &[[255 * 58; 64]; 6], qp, &mut block);
-                add_residual_8x8(&mut block, &mut [0u16; 64], 0, 8, 10);
+                add_residual_8x8(&mut block, &mut [0u16; 64], 0, 8, 14);
                 luma_dc(&[level; 16], scan, &[[255 * 29; 16]; 6], qp);
                 chroma_dc(&[level; 4], &[[255 * 29; 16]; 6], qp);
                 chroma_dc_422(&[level; 8], &[[255 * 29; 16]; 6], qp);

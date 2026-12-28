@@ -6,8 +6,8 @@
 //! # Status
 //!
 //! Decodes video of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
-//! and of the High 4:4:4 Predictive profile with up to 10 bits per sample: 4:4:4
-//! chroma, RGB and lossless video.
+//! and of the High 4:4:4 Predictive profile: 4:4:4 chroma, RGB, lossless video
+//! and up to 14 bits per sample, but no separately coded colour planes.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!

@@ -1,9 +1,6 @@
-//! Samples of 8 bits, and of 9 or 10 bits, which take up 16.
+//! Samples of 8 bits, and of 9 to 14 bits, which take up 16.
 
 use crate::frame::ChromaFormat;
-
-/// The most bits per sample that the arithmetic has room for.
-pub(crate) const MAX_BIT_DEPTH: u8 = 10;
 
 /// How the samples of a picture are laid out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -127,10 +124,6 @@ pub(crate) trait Sample:
 
     fn average(a: Self, b: Self) -> Self;
 
-    fn to_i16(self) -> i16;
-
-    fn from_i16(value: i16) -> Self;
-
     /// The 6-tap filter of clause 8.4.2.2.1.
     fn six_tap(samples: [Self; 6]) -> Self::Sum;
 
@@ -164,16 +157,6 @@ macro_rules! sample {
             #[inline(always)]
             fn average(a: $type, b: $type) -> $type {
                 ((u16::from(a) + u16::from(b) + 1) >> 1) as $type
-            }
-
-            #[inline(always)]
-            fn to_i16(self) -> i16 {
-                self as i16
-            }
-
-            #[inline(always)]
-            fn from_i16(value: i16) -> $type {
-                value as $type
             }
 
             #[inline(always)]

@@ -48,6 +48,9 @@ for stream in *.h264; do
     [ "$stream" = random-grey.h264 ] && filter=hue=s=0
     format=yuv420p
     case $stream in
+    *high12-422*) format=yuv422p12le ;;
+    *high14-444*) format=yuv444p14le ;;
+    *high14*) format=yuv420p14le ;;
     *high10-444*) format=yuv444p10le ;;
     *444*) format=yuv444p ;;
     *rgb*) format=gbrp ;;

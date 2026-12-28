@@ -421,15 +421,25 @@ fn chroma<S: Sample, const W: usize>(
         return;
     }
     let weights = [(8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy];
+    // 16 bits have just enough room for samples of 10 bits.
+    let is_deep = S::depth(plane.depth) > 10;
     fill(out, out_stride, area.height, |y| {
         let (a, b) = (source.row::<W>(0, y), source.row::<W>(1, y));
         let (c, d) = (source.row::<W>(0, y + 1), source.row::<W>(1, y + 1));
         let mut row = [S::default(); W];
-        for i in 0..W {
-            let [a, b, c, d]: [u16; 4] = [a[i], b[i], c[i], d[i]].map(Into::into);
-            // This has just enough room for 10 bits.
-            let sum = a * weights[0] + b * weights[1] + c * weights[2] + d * weights[3];
-            row[i] = S::truncate(((sum + 32) >> 6).into());
+        if is_deep {
+            let weights = weights.map(u32::from);
+            for i in 0..W {
+                let [a, b, c, d]: [u32; 4] = [a[i], b[i], c[i], d[i]].map(Into::into);
+                let sum = a * weights[0] + b * weights[1] + c * weights[2] + d * weights[3];
+                row[i] = S::truncate(((sum + 32) >> 6) as i32);
+            }
+        } else {
+            for i in 0..W {
+                let [a, b, c, d]: [u16; 4] = [a[i], b[i], c[i], d[i]].map(Into::into);
+                let sum = a * weights[0] + b * weights[1] + c * weights[2] + d * weights[3];
+                row[i] = S::truncate(((sum + 32) >> 6).into());
+            }
         }
         row
     });
