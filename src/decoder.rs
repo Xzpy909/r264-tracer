@@ -8,13 +8,18 @@ use crate::job::{HalfFrame, Job, Pool, Slice, Task};
 use crate::nal::{self, AvcConfig, NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
+use crate::recovery::Damage;
 use crate::sample::MAX_BIT_DEPTH;
-use crate::sei::RawTiming;
+use crate::sei::{self, PictureTiming, RecoveryPoint, SeiMessage};
 use crate::shared::{Publisher, SharedPicture};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
 use crate::sps::Sps;
+
+/// How many messages to keep for the next picture. If none can be decoded, they
+/// must not pile up forever.
+const MAX_MESSAGES: usize = 256;
 
 /// Decodes a sequence of NAL units into frames.
 pub struct Decoder {
@@ -29,7 +34,7 @@ pub struct Decoder {
     pub(crate) dpb: Dpb,
     /// For the next picture.
     timestamp: Option<i64>,
-    timing: Option<RawTiming>,
+    messages: Vec<SeiMessage>,
     /// Bytes of the length before each NAL unit of a sample.
     length_size: usize,
     pool: Option<Pool>,
@@ -54,7 +59,7 @@ impl Decoder {
             half: None,
             dpb: Dpb::default(),
             timestamp: None,
-            timing: None,
+            messages: Vec::new(),
             length_size: 4,
             pool: None,
             in_progress: VecDeque::new(),
@@ -108,13 +113,15 @@ impl Decoder {
             // These start a new access unit (clause 7.4.1.2.3).
             NalType::AccessUnitDelimiter | NalType::EndOfSequence | NalType::EndOfStream => {
                 self.finish_picture();
-                self.timing = None;
+                self.messages.clear();
                 Ok(())
             }
             // So does this. Decoding can do without it if it is damaged.
             NalType::Sei => {
                 self.finish_picture();
-                self.timing = RawTiming::find(&nal.rbsp).or(self.timing.take());
+                self.messages.extend(sei::messages(&nal.rbsp));
+                let excess = self.messages.len().saturating_sub(MAX_MESSAGES);
+                self.messages.drain(..excess);
                 Ok(())
             }
             NalType::Filler | NalType::Other(_) => Ok(()),
@@ -141,7 +148,7 @@ impl Decoder {
     /// with the next one. If there are several, this returns the first.
     pub fn decode_sample(&mut self, data: &[u8], timestamp: Option<i64>) -> Result<()> {
         self.finish_picture();
-        self.timing = None;
+        self.messages.clear();
         self.set_timestamp(timestamp);
         let mut result = Ok(());
         for unit in nal::length_prefixed_units(data, self.length_size) {
@@ -166,7 +173,7 @@ impl Decoder {
         self.half = None;
         self.dpb = Dpb::default();
         self.timestamp = None;
-        self.timing = None;
+        self.messages.clear();
     }
 
     /// Takes the next frame in output order.
@@ -190,7 +197,7 @@ impl Decoder {
     }
 
     fn finish_picture(&mut self) {
-        let Some(picture) = self.picture.take() else {
+        let Some(mut picture) = self.picture.take() else {
             return;
         };
         let sps = picture.sps.clone();
@@ -198,6 +205,8 @@ impl Decoder {
         let order_count = picture.order_count;
         let timestamp = picture.timestamp;
         let timing = picture.timing;
+        let messages = std::mem::take(&mut picture.messages);
+        let number = picture.trust.number;
         let shared = picture.shared();
         let references = self.dpb.nearest(&header, order_count);
         let can_conceal = !references.is_empty();
@@ -210,7 +219,7 @@ impl Decoder {
             let size = (shared.width, shared.height * 2);
             let joined = SharedPicture::new(size, shared.format, false, true);
             let half = HalfFrame {
-                frame: Publisher::new(Arc::new(joined)),
+                frame: Publisher::new(Arc::new(joined), Damage::within(number)),
                 field: shared.clone(),
                 parity,
             };
@@ -238,6 +247,8 @@ impl Decoder {
             show,
             timestamp,
             timing,
+            messages,
+            number,
         };
         self.dpb.finish_picture(&sps, &header, order_count, decoded);
         self.half = next_half;
@@ -297,16 +308,18 @@ impl Decoder {
             self.close_frame();
         }
         let picture = self.picture.get_or_insert_with(|| {
-            let order_count = self.dpb.start_picture(&sps, &header);
-            let timing = self.timing.take();
-            Picture::new(
-                sps.clone(),
-                header.clone(),
-                order_count,
-                self.pool.is_some(),
-                self.timestamp,
-                timing.and_then(|timing| timing.read(sps.vui.as_ref())),
-            )
+            let messages = std::mem::take(&mut self.messages);
+            let recovery = messages.iter().rev().find_map(RecoveryPoint::read);
+            let started = self.dpb.start_picture(&sps, &header, recovery);
+            let in_chunks = self.pool.is_some();
+            let mut picture = Picture::new(sps.clone(), header.clone(), started, in_chunks);
+            picture.timestamp = self.timestamp;
+            picture.timing = sps.vui.as_ref().and_then(|vui| {
+                let mut latest = messages.iter().rev();
+                latest.find_map(|message| PictureTiming::read(message, vui))
+            });
+            picture.messages = messages;
+            picture
         });
         // Without threads, all that comes before a copy is decoded already.
         if self.pool.is_none() && header.redundant_pic_cnt > 0 && !picture.needs_copy(&header) {

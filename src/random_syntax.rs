@@ -620,7 +620,7 @@ impl<'a> Generator<'a> {
         // Ones are valid for what is left, and it does not matter here.
         intra.0.push_str("1111111111111111");
         let (header, _) = self.parse(&kind, &intra, &pps);
-        let order_count = dpb.start_picture(&self.sps, &header);
+        let order_count = dpb.start_picture(&self.sps, &header, None).0;
         let numbers = dpb.numbers(&self.sps, &header);
 
         let mut restarted = false;
@@ -1151,15 +1151,8 @@ impl<'a> Generator<'a> {
         numbers: &[usize],
         slice: &mut Bits,
     ) {
-        let order_count = Dpb::default().start_picture(&self.sps, header);
-        let mut picture = Picture::new(
-            self.sps.clone(),
-            header.clone(),
-            order_count,
-            false,
-            None,
-            None,
-        );
+        let order_count = Dpb::default().start_picture(&self.sps, header, None);
+        let mut picture = Picture::new(self.sps.clone(), header.clone(), order_count, false);
         let number = picture.add_slice(header, pps);
         let qp = header.slice_qp;
         if pps.entropy_coding_mode_flag {
@@ -1408,7 +1401,7 @@ fn is_usable(
     let in_range = !any(&is_far);
     let is_pcm = any(&|mb| mb.kind == Kind::Pcm);
     let is_direct = any(&|mb| mb.direct_blocks != 0);
-    let damaged = std::mem::take(&mut picture.uses_damaged_reference);
+    let damaged = std::mem::take(&mut picture.damage).is_some();
     let format = picture.format;
     // The levels of both components count, so the lower depth decides.
     let limit = 1 << (7 + format.luma_depth.min(format.chroma_depth));

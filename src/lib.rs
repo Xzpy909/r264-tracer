@@ -54,6 +54,7 @@ mod picture;
 pub mod pps;
 #[cfg(test)]
 mod random_syntax;
+mod recovery;
 mod sample;
 mod scaling;
 mod sei;
@@ -69,4 +70,5 @@ pub use bits::BitReader;
 pub use decoder::Decoder;
 pub use error::{Error, Result};
 pub use frame::{ChromaFormat, Frame, Scan};
+pub use sei::SeiMessage;
 pub use sps::ColourDescription;
