@@ -59,9 +59,8 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 12. **High bit depths**: 11 to 14 bits per sample.
 13. **3D video**: the second view of MVC streams.
 14. **Scalable video**: the enhancement layers of SVC streams.
-
-Not planned, because hardly any files use them: separately coded colour planes,
-alpha pictures, SP and SI slices, data partitioning.
+15. **Very long term**: what hardly any files use, namely separately coded
+    colour planes, alpha pictures, SP and SI slices, and data partitioning.
 
 ## Use
 
