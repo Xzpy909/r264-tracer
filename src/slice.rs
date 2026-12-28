@@ -9,7 +9,6 @@ use crate::sps::{PicOrderCntType, Sps};
 
 /// `slice_type` without the "all slices alike" variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub enum SliceType {
     P,
     B,
@@ -20,7 +19,7 @@ pub enum SliceType {
 
 /// A slice header.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)] // Fields are named after the syntax elements.
+// Fields are named after the syntax elements.
 pub struct SliceHeader {
     pub nal_ref_idc: u8,
     /// Whether the slice belongs to an IDR picture.
@@ -61,7 +60,6 @@ pub struct SliceHeader {
 
 /// One `modification_of_pic_nums_idc` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub enum ListModification {
     /// Subtract `abs_diff_pic_num_minus1 + 1` from the predicted number.
     Subtract(u32),
@@ -79,7 +77,6 @@ pub enum ListModification {
 
 /// Weights and offsets for explicit weighted prediction.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct PredWeightTable {
     pub luma_log2_weight_denom: u8,
     pub chroma_log2_weight_denom: u8,
@@ -89,7 +86,6 @@ pub struct PredWeightTable {
 
 /// `dec_ref_pic_marking()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub enum RefPicMarking {
     /// `nal_ref_idc` is 0, so the picture is not a reference.
     NotReference,
@@ -104,7 +100,6 @@ pub enum RefPicMarking {
 
 /// One `memory_management_control_operation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub enum MarkingOperation {
     /// Operation 1.
     UnmarkShortTerm { difference_of_pic_nums: u32 },
@@ -488,5 +483,36 @@ fn parse_marking(r: &mut BitReader, idr: bool) -> Result<RefPicMarking> {
         if operations.len() > MAX_OPERATIONS {
             return Err(Error::Invalid("dec_ref_pic_marking"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_of_random_bytes_do_not_panic() {
+        let mut state = 7u32;
+        let mut valid = [0; 3];
+        for _ in 0..20_000 {
+            let mut bytes = [0u8; 48];
+            for byte in &mut bytes {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Mostly ones, which stand for small values.
+                *byte = (state >> 24 | state >> 16) as u8;
+            }
+            bytes[0] = [66, 77, 100, 244][(state >> 9) as usize % 4];
+            let Ok(sps) = Sps::parse(&bytes) else {
+                continue;
+            };
+            valid[0] += 1;
+            let Ok(pps) = Pps::parse(&bytes[9..], |_| sps.chroma_format_idc) else {
+                continue;
+            };
+            valid[1] += 1;
+            let nal = NalUnit::parse(&[&[0x41], &bytes[20..]].concat()).unwrap();
+            valid[2] += usize::from(SliceHeader::parse(&nal, &sps, &pps).is_ok());
+        }
+        assert!(valid.iter().all(|&n| n > 50), "{valid:?}");
     }
 }

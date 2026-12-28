@@ -11,6 +11,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::Decoder;
+use crate::bits::BitReader;
 use crate::cabac::{Cabac, Contexts, next_context, range_lps};
 use crate::cavlc::LONGEST_PREFIX;
 use crate::dpb::{Dpb, OtherViews, Quality, picture_number};
@@ -27,7 +29,6 @@ use crate::slice_groups::GroupMap;
 use crate::sps::{PicOrderCntType, Sps};
 use crate::syntax::Entropy;
 use crate::transform::{LARGEST_MAGNITUDE, chroma_qp};
-use crate::{BitReader, Decoder};
 
 const WIDTH_IN_MBS: u32 = 6;
 const HEIGHT_IN_MBS: u32 = 5;

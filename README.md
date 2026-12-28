@@ -166,6 +166,23 @@ if let Some(alpha) = frame.alpha() {
 This is the alpha plane that the H.264 standard has. Many programs store the
 opacity as a second video in the same file, which is then for the program to combine.
 
+To know the size, colours or frame rate before decoding, for instance to set up a
+window, use `StreamInfo`:
+
+```rust
+// Or `StreamInfo::from_nal` with a sequence parameter set.
+let info = StreamInfo::from_config(&config)?;
+println!("{}x{}, {:?} per second", info.width(), info.height(), info.frame_rate());
+```
+
+A few bytes of a hostile or damaged file are enough to ask for the largest pictures of
+the standard, which can take gigabytes of memory. For files from anywhere, set a limit:
+
+```rust
+// 4K. Larger pictures give `Error::PictureTooLarge`.
+decoder.set_max_picture_size(4096 * 2304);
+```
+
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:
 
@@ -257,6 +274,9 @@ the first view could be compared, and it matches.
 The 64 official streams with scalable video come with decoded frames for each of
 their layers, 159 in all, and every one matches. None of them is interlaced, so
 that was checked with streams made with JSVM.
+
+On GitHub, the tests run on Linux and Windows for each change, with a shorter run of
+the following one.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:

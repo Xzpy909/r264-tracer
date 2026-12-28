@@ -6,7 +6,7 @@ use crate::sps::ScalingMatrix;
 
 /// A picture parameter set.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)] // Fields are named after the syntax elements.
+// Fields are named after the syntax elements.
 pub struct Pps {
     pub pic_parameter_set_id: u8,
     pub seq_parameter_set_id: u8,
@@ -34,7 +34,6 @@ pub struct Pps {
 
 /// Slice groups, also called flexible macroblock ordering.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub struct SliceGroups {
     pub count: u8,
     pub map: SliceGroupMap,
@@ -42,7 +41,6 @@ pub struct SliceGroups {
 
 /// `slice_group_map_type` and its parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(missing_docs)]
 pub enum SliceGroupMap {
     /// Type 0, with `run_length_minus1 + 1` for each group.
     Interleaved { run_lengths: Vec<u32> },

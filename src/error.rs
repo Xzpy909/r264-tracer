@@ -15,6 +15,9 @@ pub enum Error {
     Unsupported(&'static str),
     /// A picture or slice refers to a parameter set that has not been received.
     MissingParameterSet,
+    /// The pictures are larger than
+    /// [`Decoder::set_max_picture_size`](crate::Decoder::set_max_picture_size) allows.
+    PictureTooLarge,
 }
 
 impl fmt::Display for Error {
@@ -24,6 +27,7 @@ impl fmt::Display for Error {
             Error::Invalid(what) => write!(f, "invalid stream: {what}"),
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
             Error::MissingParameterSet => f.write_str("missing parameter set"),
+            Error::PictureTooLarge => f.write_str("the picture is too large"),
         }
     }
 }
