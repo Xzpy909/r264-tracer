@@ -75,9 +75,11 @@ fn damaged_units(random: &mut Random, streams: &[Vec<u8>]) -> Vec<Vec<u8>> {
 
 /// Decodes a stream and returns the frames, and how long the slowest NAL unit
 /// took.
-fn decode(units: &[Vec<u8>], threads: usize) -> (Vec<Frame>, Duration) {
+fn decode(units: &[Vec<u8>], threads: usize, alpha: bool) -> (Vec<Frame>, Duration) {
     let mut decoder = Decoder::with_threads(threads);
-    decoder.decode_all_views(true);
+    // Only one of these can be on.
+    decoder.decode_all_views(!alpha);
+    decoder.decode_alpha(alpha);
     decoder.decode_all_layers(true);
     let mut frames = Vec::new();
     let mut slowest = Duration::ZERO;
@@ -94,9 +96,9 @@ fn decode(units: &[Vec<u8>], threads: usize) -> (Vec<Frame>, Duration) {
     (frames, slowest)
 }
 
-fn check(units: &[Vec<u8>], threads: usize) -> Duration {
-    let (frames, time) = decode(units, 0);
-    assert!(decode(units, threads).0 == frames, "threads differ");
+fn check(units: &[Vec<u8>], threads: usize, alpha: bool) -> Duration {
+    let (frames, time) = decode(units, 0, alpha);
+    assert!(decode(units, threads, alpha).0 == frames, "threads differ");
     time
 }
 
@@ -127,7 +129,7 @@ fn damaged_streams() {
                 return (slowest, failed);
             }
             let units = damaged_units(&mut Random::new(seed), &streams);
-            match panic::catch_unwind(|| check(&units, 1 + seed as usize % 4)) {
+            match panic::catch_unwind(|| check(&units, 1 + seed as usize % 4, seed / 4 % 2 == 1)) {
                 Ok(time) => slowest = slowest.max((time, seed)),
                 Err(_) => failed.push(seed),
             }

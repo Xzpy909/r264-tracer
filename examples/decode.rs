@@ -12,7 +12,8 @@
 //!
 //! With `--views` after that, the other views of 3D video go into files of their
 //! own, such as `clip.yuv.1` for view 1. With `--layers`, all layers of scalable
-//! video are decoded and not only the basic one.
+//! video are decoded and not only the basic one. With `--alpha`, the opacity of video
+//! that has it goes into `clip.yuv.alpha`, one byte for each place.
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::OsString;
@@ -35,8 +36,12 @@ fn main() -> ExitCode {
             decoder.decode_all_layers(true);
             (input, output)
         }
+        [input, output, option] if option == "--alpha" => {
+            decoder.decode_alpha(true);
+            (input, output)
+        }
         _ => {
-            eprintln!("usage: decode <input.h264> <output.yuv> [--views | --layers]");
+            eprintln!("usage: decode <input.h264> <output.yuv> [--views | --layers | --alpha]");
             return ExitCode::FAILURE;
         }
     };
@@ -60,22 +65,20 @@ fn main() -> ExitCode {
 fn decode(mut decoder: Decoder, input: &OsString, output: &OsString) -> io::Result<(usize, usize)> {
     let stream = std::fs::read(input)?;
     let mut out = BufWriter::new(File::create(output)?);
-    let mut other_views = BTreeMap::new();
+    let mut other_files = BTreeMap::new();
     let (mut frames, mut errors) = (0, 0);
     let mut drain = |decoder: &mut Decoder| -> io::Result<()> {
         while let Some(frame) = decoder.next_frame() {
             write(&frame, &mut out)?;
             for view in frame.views() {
-                let id = view.view_id();
-                let out = match other_views.entry(id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let mut name = output.clone();
-                        name.push(format!(".{id}"));
-                        entry.insert(BufWriter::new(File::create(name)?))
-                    }
-                };
-                write(view, out)?;
+                write(
+                    view,
+                    open(&mut other_files, output, view.view_id().to_string())?,
+                )?;
+            }
+            if let Some(alpha) = frame.alpha() {
+                let out = open(&mut other_files, output, "alpha".to_string())?;
+                out.write_all(&alpha.to_bytes())?;
             }
             frames += 1;
         }
@@ -91,10 +94,26 @@ fn decode(mut decoder: Decoder, input: &OsString, output: &OsString) -> io::Resu
     decoder.flush();
     drain(&mut decoder)?;
     out.flush()?;
-    for out in other_views.values_mut() {
+    for out in other_files.values_mut() {
         out.flush()?;
     }
     Ok((frames, errors))
+}
+
+/// The file next to `output` with another ending, which is created the first time.
+fn open<'a>(
+    files: &'a mut BTreeMap<String, BufWriter<File>>,
+    output: &OsString,
+    ending: String,
+) -> io::Result<&'a mut BufWriter<File>> {
+    Ok(match files.entry(ending) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let mut name = output.clone();
+            name.push(format!(".{}", entry.key()));
+            entry.insert(BufWriter::new(File::create(name)?))
+        }
+    })
 }
 
 fn write(frame: &Frame, out: &mut impl Write) -> io::Result<()> {

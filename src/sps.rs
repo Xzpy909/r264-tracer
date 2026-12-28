@@ -38,6 +38,8 @@ pub struct Sps {
     pub crop: Crop,
     /// Also `None` when the VUI is damaged: decoding can do without it.
     pub vui: Option<Vui>,
+    /// If this is for an alpha plane, see [`Sps::of_alpha`].
+    pub(crate) alpha: Option<AlphaFormat>,
 }
 
 /// How picture order counts are coded (`pic_order_cnt_type`).
@@ -298,6 +300,7 @@ impl Sps {
             direct_8x8_inference_flag,
             crop,
             vui,
+            alpha: None,
         })
     }
 
@@ -315,6 +318,7 @@ impl Sps {
                 3 => ChromaFormat::Yuv444,
                 _ => ChromaFormat::Yuv420,
             },
+            is_single_plane: self.separate_colour_plane_flag,
         }
     }
 
@@ -327,9 +331,67 @@ impl Sps {
         }
     }
 
+    /// The parameters of the alpha plane that goes with the video, given the extension
+    /// of this parameter set. It is a picture without chroma. `None` if there is none.
+    pub(crate) fn of_alpha(&self, extension: &SpsExtension) -> Option<Sps> {
+        let alpha = extension.alpha?;
+        Some(Sps {
+            chroma_format_idc: 0,
+            separate_colour_plane_flag: false,
+            bit_depth_luma: alpha.bit_depth,
+            alpha: Some(alpha),
+            ..self.clone()
+        })
+    }
+
     /// `FrameHeightInMbs`.
     pub fn frame_height_in_mbs(&self) -> u32 {
         self.pic_height_in_map_units * if self.frame_mbs_only_flag { 1 } else { 2 }
+    }
+}
+
+/// What the samples of an alpha plane mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlphaFormat {
+    pub bit_depth: u8,
+    /// Whether the picture is multiplied by it already.
+    pub is_premultiplied: bool,
+    /// `alpha_incr_flag`
+    pub is_incremented: bool,
+    pub opaque_value: u16,
+    pub transparent_value: u16,
+}
+
+/// A sequence parameter set extension (clause 7.3.2.1.2).
+#[derive(Debug)]
+pub(crate) struct SpsExtension {
+    pub seq_parameter_set_id: u8,
+    /// `None` if there are no auxiliary pictures or if they are for something else.
+    pub alpha: Option<AlphaFormat>,
+}
+
+impl SpsExtension {
+    pub fn parse(rbsp: &[u8]) -> Result<SpsExtension> {
+        let r = &mut BitReader::new(rbsp);
+        let seq_parameter_set_id = r.ue_max(31, "seq_parameter_set_id")? as u8;
+        let aux_format_idc = r.ue()?;
+        let mut alpha = None;
+        if let 1 | 2 = aux_format_idc {
+            let extra_bits = r.ue_max(4, "bit_depth_aux_minus8")?;
+            let format = AlphaFormat {
+                bit_depth: 8 + extra_bits as u8,
+                is_premultiplied: aux_format_idc == 2,
+                is_incremented: r.flag()?,
+                opaque_value: r.bits(9 + extra_bits)? as u16,
+                transparent_value: r.bits(9 + extra_bits)? as u16,
+            };
+            // Without a difference it is not for blending.
+            alpha = (format.opaque_value != format.transparent_value).then_some(format);
+        }
+        Ok(SpsExtension {
+            seq_parameter_set_id,
+            alpha,
+        })
     }
 }
 

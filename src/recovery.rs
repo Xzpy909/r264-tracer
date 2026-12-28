@@ -156,7 +156,7 @@ impl Recovery {
         }
         // Many streams have intra pictures without telling. References to
         // pictures before them are seldom, and noticed in most cases.
-        let is_intra = header.slice_type == SliceType::I;
+        let is_intra = matches!(header.slice_type, SliceType::I | SliceType::Si);
         let is_anchor = header.view.is_some_and(|view| view.is_anchor);
         let is_start = (is_intra || is_anchor) && header.nal_ref_idc != 0;
         let has_point = self.points.last().is_some_and(|point| point.0 == poc);

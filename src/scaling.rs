@@ -82,6 +82,17 @@ impl LevelScale {
                 .collect(),
         }
     }
+
+    /// For Y, Cb or Cr as a picture of its own: puts what is for that plane in the place
+    /// of what is for luma. Needs all lists of 4:4:4.
+    pub fn select_plane(&mut self, plane: usize) {
+        for kind in [0, 3] {
+            self.scale_4x4[kind] = self.scale_4x4[kind + plane];
+        }
+        for kind in [0, 1] {
+            self.scale_8x8[kind] = self.scale_8x8[kind + 2 * plane];
+        }
+    }
 }
 
 fn choose<const N: usize>(

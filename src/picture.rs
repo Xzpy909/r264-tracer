@@ -21,6 +21,8 @@ pub(crate) enum Kind {
     Intra8x8,
     Intra16x16,
     Pcm,
+    /// The macroblock type of SI slices, which is predicted like Intra_4x4.
+    Switching,
     /// Any inter macroblock besides the following.
     Inter,
     /// B_Direct_16x16.
@@ -41,6 +43,8 @@ pub(crate) struct Macroblock {
     /// each macroblock has the lines of one field.
     pub is_field: bool,
     pub kind: Kind,
+    /// Whether it is in an SP or SI slice.
+    pub is_switching: bool,
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
     pub qp: i8,
     /// `TotalCoeff` of each 4x4 block in raster order: 16 of Y, then 16 each
@@ -77,6 +81,8 @@ pub(crate) struct Macroblock {
     /// `base_mode_flag`. Until a layer is complete, these are of kind
     /// [`Kind::Inter`].
     pub base_mode: bool,
+    /// Whether its levels were in a data partition that is lost.
+    pub has_lost_levels: bool,
 }
 
 impl Macroblock {
@@ -86,6 +92,7 @@ impl Macroblock {
             slice,
             is_field: false,
             kind: Kind::Inter,
+            is_switching: false,
             qp: 0,
             total_coeff: [0; 48],
             transform_8x8: false,
@@ -101,13 +108,19 @@ impl Macroblock {
             direct_blocks: 0,
             inherited_blocks: [0; 2],
             base_mode: false,
+            has_lost_levels: false,
         }
     }
 
     pub fn is_intra(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Intra4x4 | Kind::Intra8x8 | Kind::Intra16x16 | Kind::Pcm | Kind::IntraBase
+            Kind::Intra4x4
+                | Kind::Intra8x8
+                | Kind::Intra16x16
+                | Kind::Pcm
+                | Kind::Switching
+                | Kind::IntraBase
         )
     }
 }
@@ -317,6 +330,32 @@ impl Picture {
                     planes[plane][at + y * stride..][..width].fill(grey as _);
                 }
             });
+        }
+    }
+
+    /// Takes note of what the lost data partitions of the latest slice do to it. Intra
+    /// macroblocks are of no use without their levels, but others still have their motion.
+    pub fn give_up_lost_levels(&mut self) {
+        let slice = self.slices.len() as u32 - 1;
+        let mut has_losses = false;
+        for address in 0..self.macroblocks.len() {
+            let mb = &self.macroblocks[address];
+            if mb.slice != Some(slice) || !mb.has_lost_levels {
+                continue;
+            }
+            has_losses = true;
+            if mb.is_intra() {
+                let is_field = mb.is_field;
+                self.blank(address);
+                self.macroblocks[address] = Macroblock {
+                    is_field,
+                    ..Macroblock::new(None)
+                };
+            }
+        }
+        if has_losses {
+            self.mark_damaged_slice();
+            self.mark_damaged();
         }
     }
 

@@ -9,8 +9,13 @@ use crate::error::{Error, Result};
 pub enum NalType {
     /// Slice of a non-IDR picture.
     Slice,
-    /// Slice data partition A, B or C (Extended profile).
-    DataPartition,
+    /// Data partition A of a slice, with everything but its transform coefficients
+    /// (Extended profile).
+    PartitionA,
+    /// Data partition B, with those of intra macroblocks.
+    PartitionB,
+    /// Data partition C, with those of inter macroblocks.
+    PartitionC,
     /// Slice of an IDR picture.
     IdrSlice,
     /// Supplemental enhancement information.
@@ -27,6 +32,10 @@ pub enum NalType {
     EndOfStream,
     /// Filler data.
     Filler,
+    /// What the sequence parameter set before it lacks to describe an alpha plane.
+    SpsExtension,
+    /// Slice of an alpha plane, which is a picture of its own.
+    AlphaSlice,
     /// What an MVC or SVC stream says about the slice that follows, which is one
     /// of the first view or the lowest layer.
     Prefix,
@@ -150,7 +159,9 @@ impl NalUnit {
         }
         let kind = match header & 0x1f {
             1 => NalType::Slice,
-            2..=4 => NalType::DataPartition,
+            2 => NalType::PartitionA,
+            3 => NalType::PartitionB,
+            4 => NalType::PartitionC,
             5 => NalType::IdrSlice,
             6 => NalType::Sei,
             7 => NalType::Sps,
@@ -159,8 +170,10 @@ impl NalUnit {
             10 => NalType::EndOfSequence,
             11 => NalType::EndOfStream,
             12 => NalType::Filler,
+            13 => NalType::SpsExtension,
             14 => NalType::Prefix,
             15 => NalType::SubsetSps,
+            19 => NalType::AlphaSlice,
             20 if view.is_some() => NalType::ViewSlice,
             20 => NalType::LayerSlice,
             other => NalType::Other(other),
@@ -280,6 +293,19 @@ impl<'a> AvcConfig<'a> {
                 parameter_sets.push(take(length.into())?);
             }
         }
+        // Files with an alpha plane go on: with three bytes that repeat what the parameter
+        // sets say, and with their extensions.
+        let mut take_extensions = || {
+            take(3)?;
+            for _ in 0..take(1)?[0] {
+                let length = take(2)?;
+                let length = u16::from_be_bytes([length[0], length[1]]);
+                parameter_sets.push(take(length.into())?);
+            }
+            Ok(())
+        };
+        // Many files leave them out where they should not.
+        let _: Result<()> = take_extensions();
         Ok(AvcConfig {
             length_size: usize::from(header[4] & 3) + 1,
             parameter_sets,

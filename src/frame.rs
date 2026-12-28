@@ -3,10 +3,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::recovery::Damage;
-use crate::sample::Sample;
+use crate::sample::{Format, Sample};
 use crate::sei::{self, SeiMessage};
 use crate::shared::SharedPicture;
-use crate::sps::{ColourDescription, Crop, Sps};
+use crate::sps::{AlphaFormat, ColourDescription, Crop, Sps};
 
 /// How many samples Cb and Cr have.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub(crate) struct Display {
     colour_description: Option<ColourDescription>,
     is_full_range: bool,
     pub scan: Scan,
+    /// For an alpha plane.
+    alpha: Option<AlphaFormat>,
 }
 
 impl Display {
@@ -63,6 +65,7 @@ impl Display {
             colour_description: vui.and_then(|vui| vui.colour_description),
             is_full_range: vui.is_some_and(|vui| vui.video_full_range_flag),
             scan,
+            alpha: sps.alpha,
         }
     }
 
@@ -96,7 +99,9 @@ pub struct Frame {
     pub(crate) messages: Vec<SeiMessage>,
     /// Damage up to this one does not matter.
     pub(crate) forgiven: Damage,
+    /// `colour_plane_id` if the planes are coded separately.
     pub(crate) view_id: u16,
+    /// The other planes in that case, or the alpha plane alone.
     pub(crate) views: Vec<Frame>,
 }
 
@@ -131,7 +136,7 @@ impl fmt::Debug for Frame {
             .field("missing_macroblocks", &self.missing_macroblocks())
             .field("is_damaged", &self.is_damaged())
             .field("view_id", &self.view_id)
-            .field("views", &self.views)
+            .field("views", &self.views())
             .finish_non_exhaustive()
     }
 }
@@ -197,18 +202,31 @@ impl Frame {
     /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr.
     pub fn plane_size(&self, plane: usize) -> (usize, usize) {
         // Cropping is in steps of whole chroma samples.
-        let (x, y) = self.picture.format.shifts(plane);
+        let (x, y) = self.format().shifts(plane);
         (self.width() >> x, self.height() >> y)
     }
 
     /// Whether Cb and Cr are 4:2:0, 4:2:2 or 4:4:4.
     pub fn chroma_format(&self) -> ChromaFormat {
-        self.picture.format.chroma
+        self.format().chroma
     }
 
     /// Bits per sample of a plane: 8 to 14. Luma and chroma can differ.
     pub fn bit_depth(&self, plane: usize) -> u8 {
-        self.picture.format.depth(plane)
+        self.format().depth(plane)
+    }
+
+    fn format(&self) -> Format {
+        self.picture.format.of_all_planes()
+    }
+
+    /// The frames that Y, Cb and Cr are decoded as, if each is coded on its own.
+    fn plane_frames(&self) -> impl Iterator<Item = &Frame> {
+        let others = match self.picture.format.is_single_plane {
+            true => &self.views[..],
+            false => &[],
+        };
+        std::iter::once(self).chain(others)
     }
 
     fn is_eight_bit(&self) -> bool {
@@ -229,10 +247,17 @@ impl Frame {
 
     fn samples<S: Sample>(&self, plane: usize) -> impl Iterator<Item = &[S]> {
         let (width, height) = self.plane_size(plane);
-        let (shift_x, shift_y) = self.picture.format.shifts(plane);
+        let (shift_x, shift_y) = self.format().shifts(plane);
+        let mut frames = self.plane_frames().skip(1);
+        let single = frames.find(|frame| usize::from(frame.view_id) == plane);
+        let (picture, plane) = match single {
+            Some(frame) => (&frame.picture, 0),
+            None if self.picture.format.is_single_plane => (&self.picture, 0),
+            None => (&self.picture, plane),
+        };
         let left = self.crop.left as usize >> shift_x;
         let top = self.crop.top as usize >> shift_y;
-        (top..top + height).map(move |y| &self.picture.samples(plane, y)[left..left + width])
+        (top..top + height).map(move |y| &picture.samples(plane, y)[left..left + width])
     }
 
     /// The messages that came with the frame, also of types that this library
@@ -259,7 +284,19 @@ impl Frame {
     /// show. Video for two eyes has one more. If a view was lost, it is not
     /// there.
     pub fn views(&self) -> &[Frame] {
-        &self.views
+        match self.picture.format.is_single_plane || self.alpha().is_some() {
+            true => &[],
+            false => &self.views,
+        }
+    }
+
+    /// How opaque the frame is at each place, if the video has an alpha plane and
+    /// [`Decoder::decode_alpha`](crate::Decoder::decode_alpha) is on. If the plane of
+    /// this frame was lost, it is not there.
+    pub fn alpha(&self) -> Option<Alpha<'_>> {
+        let frame = self.views.first()?;
+        let format = frame.display.alpha?;
+        Some(Alpha { frame, format })
     }
 
     /// The number that the stream gives to the camera of this frame. It only
@@ -272,9 +309,12 @@ impl Frame {
     /// from other frames or from what is around them.
     ///
     /// When an interlaced frame has only one field, the other one counts as
-    /// missing. Its lines are those of the field that is there.
+    /// missing. Its lines are those of the field that is there. If the planes are
+    /// coded separately, each has macroblocks of its own.
     pub fn missing_macroblocks(&self) -> usize {
-        self.picture.outcome().missing_macroblocks
+        self.plane_frames()
+            .map(|frame| frame.picture.outcome().missing_macroblocks)
+            .sum()
     }
 
     /// Whether parts of the frame may look wrong, because macroblocks are
@@ -285,7 +325,8 @@ impl Frame {
     /// frames as long as this is true. Some streams never have a key frame, but
     /// announce from which frame on all is well.
     pub fn is_damaged(&self) -> bool {
-        self.picture.outcome().damage > self.forgiven
+        self.plane_frames()
+            .any(|frame| frame.picture.outcome().damage > frame.forgiven)
     }
 
     /// The visible picture as planar I420 bytes without padding. Samples with
@@ -352,5 +393,68 @@ impl Frame {
             }));
             use_row(&mean);
         }
+    }
+}
+
+/// The alpha plane of a frame, see [`Frame::alpha`]. It is as large as the frame.
+#[derive(Debug, Clone, Copy)]
+pub struct Alpha<'a> {
+    frame: &'a Frame,
+    format: AlphaFormat,
+}
+
+impl Alpha<'_> {
+    /// Whether the samples of the frame are multiplied by their opacity already, so that
+    /// they are right on black. If not, that is for the player to do.
+    pub fn is_premultiplied(&self) -> bool {
+        self.format.is_premultiplied
+    }
+
+    /// Bits per sample: 8 to 12.
+    pub fn bit_depth(&self) -> u8 {
+        self.format.bit_depth
+    }
+
+    /// Whether parts of the plane may be wrong, as for [`Frame::is_damaged`].
+    pub fn is_damaged(&self) -> bool {
+        self.frame.is_damaged()
+    }
+
+    /// The opacity from 0, for places that cannot be seen, to 255, in rows from top to
+    /// bottom.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.scaled(255, |value| value as u8)
+    }
+
+    /// The same up to 65535.
+    pub fn to_u16(&self) -> Vec<u16> {
+        self.scaled(65535, |value| value as u16)
+    }
+
+    fn scaled<T: Copy>(&self, max: u32, convert: impl Fn(u32) -> T) -> Vec<T> {
+        let AlphaFormat {
+            is_incremented,
+            opaque_value,
+            transparent_value,
+            ..
+        } = self.format;
+        let [opaque, transparent] = [opaque_value, transparent_value].map(i32::from);
+        let range = opaque.abs_diff(transparent);
+        let table: Vec<T> = (0..1 << self.format.bit_depth)
+            .map(|sample: i32| {
+                let is_higher = sample > opaque.min(transparent);
+                let value = sample + i32::from(is_incremented && is_higher);
+                let value = value.clamp(opaque.min(transparent), opaque.max(transparent));
+                convert((value.abs_diff(transparent) * max + range / 2) / range)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(self.frame.width() * self.frame.height());
+        match self.frame.is_eight_bit() {
+            true => (self.frame.samples::<u8>(0))
+                .for_each(|row| out.extend(row.iter().map(|&s| table[usize::from(s)]))),
+            false => (self.frame.samples::<u16>(0))
+                .for_each(|row| out.extend(row.iter().map(|&s| table[usize::from(s)]))),
+        }
+        out
     }
 }

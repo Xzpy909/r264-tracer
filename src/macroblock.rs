@@ -8,11 +8,13 @@ use crate::intra::{self, Available, Target};
 use crate::job::Slice;
 use crate::layers::LayerPart;
 use crate::neighbours::{Neighbours, Usable};
+use crate::partitions::LevelReaders;
 use crate::picture::{Kind, Macroblock, Picture};
 use crate::sample::{Sample, grey, qp_offset, with_planes};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
+use crate::switching::{self, Quantizers};
 use crate::syntax::{Entropy, ResidualBlock};
 use crate::transform::{
     CHROMA_DC_SCAN_422, Direction, add_lossless, add_residual_4x4, add_residual_8x8, chroma_dc,
@@ -28,7 +30,11 @@ pub(crate) const BLOCK_ORDER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 1
 pub(crate) fn decode_slice(picture: &mut Picture, slice: &Slice, reader: BitReader) -> Result<()> {
     let start = picture.start_of(&slice.header);
     picture.make_room(start);
-    SliceDecoder::of_slice(picture, slice, reader)?.run(start)
+    let result = SliceDecoder::of_slice(picture, slice, reader)?.run(start);
+    if slice.partitions.is_some() {
+        picture.give_up_lost_levels();
+    }
+    result
 }
 
 /// The initial CABAC contexts of a slice.
@@ -66,6 +72,8 @@ pub(crate) struct SliceDecoder<'a> {
     /// What is needed in SVC streams. Samples are not predicted then, because
     /// other layers can come on top.
     pub layer: Option<LayerPart<'a>>,
+    /// Where the levels are, if the slice is in data partitions.
+    pub partitions: Option<LevelReaders<'a>>,
 }
 
 /// Where the samples of a macroblock are in a plane.
@@ -128,6 +136,7 @@ impl<'a> SliceDecoder<'a> {
             SliceDecoder::new(picture, number, &slice.context, entropy, header.slice_qp);
         decoder.field_contexts = slice.field_contexts.as_deref();
         decoder.groups = slice.groups.as_ref();
+        decoder.partitions = slice.partitions.as_ref().map(LevelReaders::new);
         Ok(decoder)
     }
 
@@ -172,6 +181,7 @@ impl<'a> SliceDecoder<'a> {
             skip_run: None,
             level_range: None,
             layer: None,
+            partitions: None,
         }
     }
 
@@ -314,14 +324,17 @@ impl<'a> SliceDecoder<'a> {
     pub(crate) fn new_macroblock(&self) -> Macroblock {
         Macroblock {
             is_field: self.is_field,
+            is_switching: self.context.switching.is_some(),
             ..Macroblock::new(Some(self.slice))
         }
     }
 
-    /// Whether intra prediction may use samples of a neighbour.
-    fn is_usable(&self, address: usize) -> bool {
+    /// Whether intra prediction of a macroblock may use samples of a neighbour.
+    fn is_usable(&self, current: &Macroblock, address: usize) -> bool {
+        let other = &self.picture.macroblocks[address];
         !self.context.constrained_intra_pred
-            || self.is_like_intra(&self.picture.macroblocks[address])
+            || (self.is_like_intra(other)
+                && (other.kind != Kind::Switching || current.kind == Kind::Switching))
     }
 
     /// Whether a macroblock counts as intra for `constrained_intra_pred_flag`.
@@ -385,6 +398,9 @@ impl<'a> SliceDecoder<'a> {
         current.qp = self.qp;
         self.previous_qp_changed = false;
         self.skip_prediction(address, &neighbours, &mut current)?;
+        if self.context.switching.is_some() {
+            self.switch_inter(address, &current, &Levels::new());
+        }
         Ok(current)
     }
 
@@ -405,7 +421,13 @@ impl<'a> SliceDecoder<'a> {
         }
         let neighbours = self.neighbours(address);
         let mut current = self.new_macroblock();
-        let mb_type = self.mb_type(&neighbours)?;
+        let mut mb_type = self.mb_type(&neighbours)?;
+        if self.context.has_switching_type() {
+            match mb_type.checked_sub(1) {
+                Some(other) => mb_type = other,
+                None => current.kind = Kind::Switching,
+            }
+        }
         // In P and B slices the inter types come first.
         let inter_types = match self.context.slice_type {
             SliceType::I => 0,
@@ -418,6 +440,9 @@ impl<'a> SliceDecoder<'a> {
             if current.coded_block_pattern == 0 {
                 current.qp = self.qp;
                 self.previous_qp_changed = false;
+                if self.context.switching.is_some() {
+                    self.switch_inter(address, &current, &Levels::new());
+                }
                 return Ok(current);
             }
             let has_luma = current.coded_block_pattern & 15 != 0;
@@ -425,6 +450,10 @@ impl<'a> SliceDecoder<'a> {
                 current.transform_8x8 = self.transform_8x8_flag(&neighbours)?;
             }
             let levels = self.levels(&neighbours, &mut current, LumaMode::Inter)?;
+            if self.context.switching.is_some() {
+                self.switch_inter(address, &current, &levels);
+                return Ok(current);
+            }
             self.reconstruct_luma(address, 0, None, &current, &levels, LumaMode::Inter)?;
             if self.context.is_444 {
                 self.chroma_like_luma(address, &neighbours, None, &mut current, LumaMode::Inter)?;
@@ -435,7 +464,7 @@ impl<'a> SliceDecoder<'a> {
         };
         if mb_type == 25 {
             current.kind = Kind::Pcm;
-            self.pcm(address)?;
+            current.has_lost_levels = !self.read_levels(true, |this| this.pcm(address))?;
             self.previous_qp_changed = false;
             current.total_coeff = [16; 48];
             current.coded_block_pattern = 0x2f;
@@ -443,7 +472,6 @@ impl<'a> SliceDecoder<'a> {
             return Ok(current);
         }
 
-        let usable = Usable::new(&neighbours, |other| self.is_usable(other));
         let mode = if mb_type == 0 {
             current.transform_8x8 =
                 self.context.transform_8x8_mode && self.transform_8x8_flag(&neighbours)?;
@@ -452,13 +480,16 @@ impl<'a> SliceDecoder<'a> {
             } else {
                 (Kind::Intra4x4, LumaMode::Intra4x4)
             };
-            current.kind = kind;
+            if current.kind != Kind::Switching {
+                current.kind = kind;
+            }
             self.intra_modes(&neighbours, &mut current)?;
             mode
         } else {
             current.kind = Kind::Intra16x16;
             LumaMode::Intra16x16((mb_type - 1) % 4)
         };
+        let usable = Usable::new(&neighbours, |other| self.is_usable(&current, other));
         if self.context.has_chroma {
             current.intra_chroma_mode = self.intra_chroma_mode(&neighbours)?;
         }
@@ -470,6 +501,9 @@ impl<'a> SliceDecoder<'a> {
             return Err(Error::Invalid("chroma pattern"));
         }
         let levels = self.levels(&neighbours, &mut current, mode)?;
+        if current.has_lost_levels {
+            return Ok(current);
+        }
         self.reconstruct_luma(address, 0, Some(&usable), &current, &levels, mode)?;
         if self.context.is_444 {
             self.chroma_like_luma(address, &neighbours, Some(&usable), &mut current, mode)?;
@@ -477,6 +511,10 @@ impl<'a> SliceDecoder<'a> {
         }
         if self.context.has_chroma {
             self.predict_chroma(address, &usable, current.intra_chroma_mode)?;
+        }
+        if current.kind == Kind::Switching {
+            self.switch_chroma(address, &current, &levels);
+            return Ok(current);
         }
         self.reconstruct_chroma(address, &current, &levels);
         Ok(current)
@@ -498,11 +536,46 @@ impl<'a> SliceDecoder<'a> {
             let offset = i32::from(qp_offset(self.picture.format.luma_depth));
             let from_0 = i32::from(self.qp) + offset + delta;
             self.qp = (from_0.rem_euclid(52 + offset) - offset) as i8;
-            self.luma_residual(neighbours, current, 0, &mut levels, mode)?;
-            self.chroma_residual(neighbours, current, &mut levels)?;
+            let is_complete = self.read_levels(current.is_intra(), |this| {
+                this.luma_residual(neighbours, current, 0, &mut levels, mode)?;
+                this.chroma_residual(neighbours, current, &mut levels)
+            })?;
+            if !is_complete {
+                levels = Levels::new();
+                current.total_coeff = [0; 48];
+                current.coded_dc = 0;
+                current.has_lost_levels = true;
+            }
+        } else if let Some(partitions) = &self.partitions {
+            // It would be predicted from others that are lost.
+            current.has_lost_levels = current.is_intra() && partitions.are_lost[0];
         }
         current.qp = self.qp;
         Ok(levels)
+    }
+
+    /// Reads levels or samples of a macroblock with `read`, from the data partition that has
+    /// them if there are any. Returns whether they are there.
+    fn read_levels(
+        &mut self,
+        is_intra: bool,
+        read: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<bool> {
+        let Some(partitions) = &mut self.partitions else {
+            return read(self).map(|()| true);
+        };
+        let Some(reader) = partitions.take(is_intra) else {
+            return Ok(false);
+        };
+        let first = std::mem::replace(&mut self.entropy, Entropy::Cavlc(reader));
+        let result = read(self);
+        let entropy = std::mem::replace(&mut self.entropy, first);
+        if let (Ok(()), Entropy::Cavlc(reader), Some(partitions)) =
+            (result, entropy, &mut self.partitions)
+        {
+            partitions.put_back(is_intra, reader);
+        }
+        Ok(result.is_ok())
     }
 
     /// Reads the residual of Cb and Cr in 4:4:4 and reconstructs them, which
@@ -713,6 +786,40 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
+    /// Completes an inter macroblock of an SP slice. The prediction is in the picture.
+    fn switch_inter(&mut self, address: usize, current: &Macroblock, levels: &Levels) {
+        let place = self.place(address, 0);
+        let context = self.context;
+        with_planes!(&mut self.picture.planes, planes => {
+            for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
+                switch_block(&mut planes[0], place, block, levels, current, context);
+            }
+        });
+        self.switch_chroma(address, current, levels);
+    }
+
+    /// The same for the chroma of any macroblock that goes through the second
+    /// quantizer.
+    fn switch_chroma(&mut self, address: usize, current: &Macroblock, levels: &Levels) {
+        let context = self.context;
+        for component in 0..2 {
+            let Place { at, stride, .. } = self.place(address, 1 + component);
+            let mut blocks = [[0; 16]; 4];
+            for (block, levels) in blocks.iter_mut().zip(&levels.chroma_ac[component]) {
+                for (&level, &at) in levels.iter().zip(&context.scan.blocks_4x4[1..]) {
+                    block[at] = level;
+                }
+            }
+            let [a, b, c, d, ..] = levels.chroma_dc[component];
+            if let Some(quantizers) = quantizers(current, context, 1 + component) {
+                with_planes!(&mut self.picture.planes, planes => {
+                    let plane = &mut planes[1 + component];
+                    switching::add_chroma(plane, at, stride, &[a, b, c, d], &blocks, &quantizers);
+                });
+            }
+        }
+    }
+
     /// Whether the levels of a macroblock are differences of samples, without
     /// a transform (`TransformBypassModeFlag`).
     fn is_lossless(&self, macroblock: &Macroblock) -> bool {
@@ -727,6 +834,47 @@ impl<'a> SliceDecoder<'a> {
             stride,
             depth: self.picture.format.depth(plane),
         }
+    }
+}
+
+/// The quantizers of a plane for a macroblock that has two. They are only for 8-bit
+/// video.
+fn quantizers<'a>(
+    current: &Macroblock,
+    context: &'a SliceContext,
+    plane: usize,
+) -> Option<Quantizers<'a>> {
+    let switching = context.switching?;
+    let of_plane = |qp: i8| match plane {
+        0 => qp,
+        _ => chroma_qp(qp, context.chroma_qp_index_offset[plane - 1], 8),
+    } as u8;
+    let kind = if current.is_intra() { 0 } else { 3 };
+    Some(Quantizers {
+        qp: of_plane(current.qp),
+        qs: of_plane(switching.qs),
+        is_switch: switching.is_switch,
+        scale: &context.level_scale.scale_4x4[kind + plane],
+    })
+}
+
+/// Completes a 4x4 luma block, given its raster position and its levels in scanning
+/// order. The prediction is in the picture.
+fn switch_block<S: Sample>(
+    plane: &mut [S],
+    place: Place,
+    block: usize,
+    levels: &[i32],
+    current: &Macroblock,
+    context: &SliceContext,
+) {
+    let mut raster = [0; 16];
+    for (&level, &at) in levels.iter().zip(&context.scan.blocks_4x4) {
+        raster[at] = level;
+    }
+    let at = place.at + block / 4 * 4 * place.stride + block % 4 * 4;
+    if let Some(quantizers) = quantizers(current, context, 0) {
+        switching::add_luma(plane, at, place.stride, &raster, &quantizers);
     }
 }
 
@@ -827,6 +975,10 @@ fn reconstruct_luma<S: Sample>(
                 };
                 let mode = current.intra_modes[block];
                 intra::predict_4x4(&mut target, mode, available, top_right)?;
+                if current.kind == Kind::Switching {
+                    switch_block(plane, place, block, levels, current, context);
+                    continue;
+                }
                 scale_4x4(levels, 0, context.scan, scale, qp, &mut coeffs);
                 total_coeff[block] > 0
             }

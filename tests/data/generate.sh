@@ -76,8 +76,37 @@ encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:t
 #   layers-pairs    64x64 and 96x128, GOPSize=4 QP=38 MGSControl=2 SliceSkip=1,
 #                   MbAff=1 in the higher layer
 
+# The streams with rare features come from JM 19.0 again. The pictures are
+#   testsrc2=size=96x64:rate=10
+# or `rate=20,tinterlace=interleave_top` for -fields and -pairs. Settings besides those
+# that turn everything unusual off:
+#   switching         SPPicturePeriodicity=3 QPSPSlice=30 QPSP2Slice=28 SPSwitchPeriod=2
+#                     SP2_FRAMES=1, between two streams made with SP_output=1 and QP 28
+#                     and 34
+#   switching-intra   the same with SI_FRAMES=1. That program does not use the
+#                     macroblock type SI, so 70% of those with mb_type 1 got it
+#                     afterwards, which changes nothing else in the syntax.
+#   switching-pairs   SPPicturePeriodicity=2 QPSPSlice=26 MbInterlace=1
+#                     RandomIntraMBRefresh=3 SliceMode=1 SliceArgument=10
+#   partitions-fields PartitionMode=1 NumberBFrames=1 PicInterlace=1
+#                     RandomIntraMBRefresh=4 SliceMode=1 SliceArgument=11
+#   partitions-pairs  PartitionMode=1 NumberBFrames=1 MbInterlace=1
+#                     RandomIntraMBRefresh=5 UseConstrainedIntraPred=1
+#   planes            SeparateColourPlane=1 NumberBFrames=1 SliceMode=1
+#                     SliceArgument=15 and scaling lists from q_matrix.cfg
+#   planes-fields     three streams without chroma, NumberBFrames=1 PicInterlace=1
+#                     SliceMode=1 SliceArgument=11 SymbolMode=0. Their slices were put
+#                     together in random order, each with its `colour_plane_id`.
+#   alpha-fields      two such streams, the second with 10 bits and without chroma,
+#                     whose slices got `nal_unit_type` 19. -opacity has the checksums
+#                     of its samples, plus 1 above 0, times 65535 / 1024.
+# The checksums are those of JM's decoder after some repairs. In `itrans_sp_cr`, the two
+# middle chroma DC coefficients are the wrong way around, as the official streams show.
+# For SI macroblocks it does not read or use the prediction modes, takes the wrong
+# quantizer to undo the scaling, and does not clear the coefficients of the one before.
+
 for stream in *.h264; do
-    case $stream in views* | layers*) continue ;; esac
+    case $stream in views* | layers* | switching* | partitions* | planes* | alpha*) continue ;; esac
     # FFmpeg has no slice groups. These checksums are of what OpenH264 makes of
     # the stream without its redundant slices.
     [ "$stream" = random-groups.h264 ] && continue

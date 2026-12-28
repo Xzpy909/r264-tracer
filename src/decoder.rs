@@ -7,6 +7,7 @@ use crate::frame::Frame;
 use crate::job::{HalfFrame, Job, Pool, Slice, Task};
 use crate::layers::{LayerSlice, Layers, Pending, pair_fields};
 use crate::nal::{self, AvcConfig, NalType, NalUnit, ViewHeader};
+use crate::partitions::{Part, Partitions};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::sei::{self, PictureTiming, RecoveryPoint, SeiMessage};
@@ -14,18 +15,24 @@ use crate::shared::SharedPicture;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
-use crate::sps::Sps;
+use crate::sps::{Sps, SpsExtension};
 use crate::views::{MAX_VIEWS, SubsetSps, Views};
 
 /// How many messages to keep for the next picture. If none can be decoded, they
 /// must not pile up forever.
 const MAX_MESSAGES: usize = 256;
 
+/// No profile has this.
+const SEPARATE_PLANES: Error =
+    Error::Unsupported("separately coded colour planes in 3D or scalable video");
+
 /// Decodes a sequence of NAL units into frames.
 pub struct Decoder {
     pub(crate) sps: [Option<Arc<Sps>>; 32],
     /// Those for other views have numbers of their own.
     subset_sps: [Option<SubsetSps>; 32],
+    /// Those of alpha planes.
+    alpha_sps: [Option<Arc<Sps>>; 32],
     pps: Vec<Option<Arc<Pps>>>,
     /// In decoding order. Those after the first one come with their first
     /// slice.
@@ -34,6 +41,7 @@ pub struct Decoder {
     current: usize,
     decodes_all_views: bool,
     decodes_all_layers: bool,
+    decodes_alpha: bool,
     /// Used from the first parameter set for higher layers on.
     layers: Option<Layers>,
     /// From the unit before a slice of the first view.
@@ -84,11 +92,13 @@ impl Decoder {
         Decoder {
             sps: [const { None }; 32],
             subset_sps: [const { None }; 32],
+            alpha_sps: [const { None }; 32],
             pps: vec![None; 256],
             views: vec![ViewDecoder::default()],
             current: 0,
             decodes_all_views: false,
             decodes_all_layers: false,
+            decodes_alpha: false,
             layers: None,
             prefix: None,
             recovery: None,
@@ -123,13 +133,28 @@ impl Decoder {
     ///
     /// Frames come a little later with this, when the next one starts.
     pub fn decode_all_views(&mut self, all: bool) {
+        self.remove_other_views();
+        self.decodes_all_views = all;
+    }
+
+    /// Whether to decode the alpha plane that some video has, for
+    /// [`Frame::alpha`]. That is off at the start, because it is as much work as another
+    /// picture without colours. It has no effect together with
+    /// [`Decoder::decode_all_views`] or on video with several layers.
+    ///
+    /// Frames come a little later with this, when the next one starts.
+    pub fn decode_alpha(&mut self, alpha: bool) {
+        self.remove_other_views();
+        self.decodes_alpha = alpha;
+    }
+
+    fn remove_other_views(&mut self) {
         self.finish_picture();
         for view in 1..self.views.len() {
             self.close_frame(view);
         }
         self.views.truncate(1);
         self.current = 0;
-        self.decodes_all_views = all;
     }
 
     /// Whether to decode all layers of scalable video (SVC), for the largest
@@ -156,6 +181,9 @@ impl Decoder {
     /// An error concerns this NAL unit only: the decoder can go on with the
     /// next one. Macroblocks lost that way are concealed and counted in the
     /// frame.
+    ///
+    /// Slices in data partitions are decoded later, when all parts are there. What
+    /// is wrong or missing in them only shows in [`Frame::is_damaged`].
     pub fn decode_nal(&mut self, data: &[u8]) -> Result<()> {
         let mut nal = NalUnit::parse(data)?;
         let prefix = self.prefix.take();
@@ -188,13 +216,29 @@ impl Decoder {
                 self.subset_sps[id] = Some(sps);
                 Ok(())
             }
-            NalType::DataPartition => Err(Error::Unsupported("data partitioning")),
+            NalType::PartitionA if self.layers.is_none() => self.slice(nal),
+            NalType::PartitionB => self.partition(0, nal.rbsp),
+            NalType::PartitionC => self.partition(1, nal.rbsp),
             NalType::Sps => {
                 self.finish_before_parameters();
                 let sps = Sps::parse(&nal.rbsp)?;
                 let id = usize::from(sps.seq_parameter_set_id);
                 self.sps[id] = Some(Arc::new(sps));
+                self.alpha_sps[id] = None;
                 Ok(())
+            }
+            NalType::SpsExtension => {
+                self.finish_before_parameters();
+                let extension = SpsExtension::parse(&nal.rbsp)?;
+                let id = usize::from(extension.seq_parameter_set_id);
+                let sps = self.sps[id].as_ref().ok_or(Error::MissingParameterSet)?;
+                self.alpha_sps[id] = sps.of_alpha(&extension).map(Arc::new);
+                Ok(())
+            }
+            NalType::AlphaSlice
+                if self.decodes_alpha && !self.decodes_all_views && self.layers.is_none() =>
+            {
+                self.slice(nal)
             }
             NalType::Pps => {
                 self.finish_before_parameters();
@@ -227,6 +271,8 @@ impl Decoder {
             | NalType::SubsetSps
             | NalType::ViewSlice
             | NalType::LayerSlice
+            | NalType::PartitionA
+            | NalType::AlphaSlice
             | NalType::Other(_) => Ok(()),
         }
     }
@@ -321,6 +367,10 @@ impl Decoder {
     fn finish_picture(&mut self) {
         self.start_layers();
         self.decode_picture();
+        let finished = self.views.iter().filter_map(|view| view.finished.as_ref());
+        let mut planes = finished.filter(|plane| plane.sps.separate_colour_plane_flag);
+        // The planes of a frame only make sense together.
+        let shows_planes = planes.any(|plane| plane.decoded.show);
         let mut frames = Vec::new();
         // The first view takes the frames of the others.
         for (place, view) in self.views.iter_mut().enumerate().rev() {
@@ -333,6 +383,7 @@ impl Decoder {
                 order_count,
                 mut decoded,
             } = finished;
+            decoded.show |= shows_planes;
             if place == 0 {
                 frames.reverse();
                 decoded.views = std::mem::take(&mut frames);
@@ -342,10 +393,34 @@ impl Decoder {
         }
     }
 
-    /// Decodes the picture whose slices have all arrived.
+    /// Decodes the picture whose slices have all arrived. There are three if the planes
+    /// are coded separately.
     fn decode_picture(&mut self) {
-        let other_views = self.other_views(self.current, None);
-        let view = &mut self.views[self.current];
+        let mut open = self.views.iter().filter_map(|view| view.picture.as_ref());
+        let first = open.next().filter(|first| first.format.is_single_plane);
+        if let Some((sps, header)) = first.map(|first| (first.sps.clone(), &first.first_header)) {
+            let header = header.clone();
+            for plane in 0..3 {
+                // One without any slices is concealed.
+                self.add_view(plane);
+                if self.views[plane].picture.is_none() {
+                    let colour_plane_id = plane as u8;
+                    let header = SliceHeader {
+                        colour_plane_id,
+                        ..header.clone()
+                    };
+                    self.start_picture(plane, &sps, &header);
+                }
+            }
+        }
+        for place in 0..self.views.len() {
+            self.decode_view(place);
+        }
+    }
+
+    fn decode_view(&mut self, place: usize) {
+        let other_views = self.other_views(place, None);
+        let view = &mut self.views[place];
         let Some(mut picture) = view.picture.take() else {
             return;
         };
@@ -397,11 +472,11 @@ impl Decoder {
             timing,
             messages,
             number,
-            view_id: header.view.map_or(0, |view| view.view_id),
+            view_id: (header.view).map_or(header.colour_plane_id.into(), |view| view.view_id),
             views: Vec::new(),
             base,
         };
-        self.views[self.current].finished = Some(Finished {
+        self.views[place].finished = Some(Finished {
             sps,
             header,
             order_count,
@@ -446,13 +521,15 @@ impl Decoder {
                 (sps.ok_or(Error::MissingParameterSet)?, None)
             }
         };
-        check_supported(&sps)?;
+        if sps.separate_colour_plane_flag {
+            return Err(SEPARATE_PLANES);
+        }
         if !Layers::supports(&sps) {
             return Err(Error::Unsupported("this format in scalable video"));
         }
         let (header, layer, reader) = SliceHeader::parse_layer(&nal, &sps, &pps, layer_sps)?;
         if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
-            return Err(Error::Unsupported("SP and SI slices"));
+            return Err(Error::Invalid("slice_type"));
         }
         let start = reader.position();
         let layer = match layer {
@@ -484,7 +561,10 @@ impl Decoder {
     /// can be predicted from. Without `views`, that is only to conceal losses.
     fn other_views(&self, place: usize, views: Option<(&Views, ViewHeader)>) -> OtherViews {
         let Some((picture, others)) = (self.views[place].picture.as_ref())
-            .filter(|_| place > 0)
+            .filter(|picture| {
+                let has_views = !picture.format.is_single_plane && picture.sps.alpha.is_none();
+                place > 0 && has_views
+            })
             .map(|picture| (picture, &self.views[..place]))
         else {
             return OtherViews::default();
@@ -543,7 +623,7 @@ impl Decoder {
         pool.submit(task);
     }
 
-    fn slice(&mut self, nal: NalUnit) -> Result<()> {
+    fn slice(&mut self, mut nal: NalUnit) -> Result<()> {
         let pps_id = SliceHeader::peek_pps_id(&nal.rbsp)?;
         let pps = self.pps[usize::from(pps_id)]
             .clone()
@@ -567,11 +647,49 @@ impl Decoder {
                 Some(subset.sps.clone())
             }
         };
-        let sps = sps.ok_or(Error::MissingParameterSet)?;
-        check_supported(&sps)?;
+        let mut sps = sps.ok_or(Error::MissingParameterSet)?;
+        if nal.kind == NalType::AlphaSlice {
+            let view = &self.views[0];
+            let open = (view.picture.as_ref()).map(|open| (&open.sps, &open.first_header));
+            let first = open.or((view.finished.as_ref()).map(|done| (&done.sps, &done.header)));
+            let first = first.filter(|(first_sps, _)| Arc::ptr_eq(first_sps, &sps));
+            let alpha_sps = self.alpha_sps[sps_id].clone();
+            let (Some((_, first)), Some(alpha_sps)) = (first, alpha_sps) else {
+                // It is something else, or its picture is lost.
+                return Ok(());
+            };
+            if sps.separate_colour_plane_flag {
+                return Err(Error::Unsupported(
+                    "alpha with separately coded colour planes",
+                ));
+            }
+            // The rest is as for the picture it belongs to.
+            nal.kind = match first.idr {
+                true => NalType::IdrSlice,
+                false => NalType::Slice,
+            };
+            sps = alpha_sps;
+            place = 1;
+        }
+        if sps.separate_colour_plane_flag && views.is_some() {
+            return Err(SEPARATE_PLANES);
+        }
         let (header, reader) = SliceHeader::parse(&nal, &sps, &pps)?;
+        let mut reader = reader;
+        let partitions = match nal.kind {
+            NalType::PartitionA => Some(Partitions {
+                id: reader.ue()?,
+                ..Partitions::default()
+            }),
+            _ => None,
+        };
         let start = reader.position();
-        if let Some(picture) = &self.views[self.current].picture {
+        // The slices of planes that are coded separately can come in turns.
+        if sps.separate_colour_plane_flag {
+            place = header.colour_plane_id.into();
+        }
+        let mut open = self.views.iter().filter_map(|view| view.picture.as_ref());
+        if let Some(picture) = open.next() {
             let first = &picture.first_header;
             // The copy of an IDR picture does not have to be one. It is no use
             // then, because the references are not the same.
@@ -579,27 +697,52 @@ impl Decoder {
             if header.redundant_pic_cnt > 0 && is_other_kind {
                 return Ok(());
             }
-            if place == self.current && !first.same_picture(&header) {
+            let is_same = first.same_picture(&header);
+            if sps.separate_colour_plane_flag {
+                if !is_same || !Arc::ptr_eq(&sps, &picture.sps) {
+                    self.finish_picture();
+                }
+            } else if place == self.current && !is_same {
                 self.finish_picture();
             }
         }
-        if place != self.current || self.views[place].finished.is_some() {
+        if sps.separate_colour_plane_flag {
+            if self.views.iter().any(|view| view.finished.is_some()) {
+                self.finish_picture();
+            }
+            self.current = 0;
+        } else if place != self.current || self.views[place].finished.is_some() {
             // Later views belong to the same moment, others to the next one.
             match place > self.current {
                 true => self.decode_picture(),
                 false => self.finish_picture(),
             }
+            // If the slices before are of another kind, there can be one already.
+            if self.views[place..]
+                .iter()
+                .any(|view| view.finished.is_some())
+            {
+                self.finish_picture();
+            }
             self.current = place;
         }
-        while self.views.len() <= place {
-            let dpb = Dpb::for_other_view(self.views.len());
-            self.views.push(ViewDecoder {
-                dpb,
-                ..ViewDecoder::default()
-            });
-        }
-        if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
-            return Err(Error::Unsupported("SP and SI slices"));
+        self.add_view(place);
+        // The Extended profile does not have these together with anything from others.
+        if pps.entropy_coding_mode_flag
+            || pps.transform_8x8_mode_flag
+            || (
+                sps.chroma_array_type(),
+                sps.bit_depth_luma,
+                sps.bit_depth_chroma,
+            ) != (1, 8, 8)
+            || sps.qpprime_y_zero_transform_bypass_flag
+        {
+            if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
+                return Err(Error::Unsupported("SP and SI slices of this kind"));
+            }
+            if partitions.is_some() {
+                return Err(Error::Unsupported("data partitioning of this kind"));
+            }
         }
         if self.views[place].picture.is_none() {
             self.start_picture(place, &sps, &header);
@@ -610,8 +753,10 @@ impl Decoder {
         };
         let view = &mut self.views[place];
         let picture = view.picture.as_mut().expect("it was started");
-        // Without threads, all that comes before a copy is decoded already.
-        if self.pool.is_none() && header.redundant_pic_cnt > 0 && !picture.needs_copy(&header) {
+        // Data partitions have to wait for each other, and other slices for them.
+        let can_wait = self.pool.is_some() || partitions.is_some() || !view.slices.is_empty();
+        // Otherwise all that comes before a copy is decoded already.
+        if !can_wait && header.redundant_pic_cnt > 0 && !picture.needs_copy(&header) {
             return Ok(());
         }
         let groups = match &pps.slice_groups {
@@ -634,11 +779,47 @@ impl Decoder {
             groups,
             rbsp: nal.rbsp,
             start,
+            partitions,
         };
-        if self.pool.is_none() {
+        if !can_wait {
             return slice.decode(picture);
         }
         view.slices.push(slice);
+        Ok(())
+    }
+
+    /// Prepares for the view at `place` in decoding order.
+    fn add_view(&mut self, place: usize) {
+        while self.views.len() <= place {
+            let dpb = Dpb::for_other_view(self.views.len());
+            self.views.push(ViewDecoder {
+                dpb,
+                ..ViewDecoder::default()
+            });
+        }
+    }
+
+    /// Adds data partition B (0) or C (1) to its slice.
+    fn partition(&mut self, which: usize, rbsp: Vec<u8>) -> Result<()> {
+        const LOST_SLICE: Error = Error::Invalid("slice_id");
+        let id = Part::peek_id(&rbsp)?;
+        let slices = self.views[self.current].slices.iter_mut().rev();
+        let mut slices = slices.filter(|slice| {
+            let partitions = slice.partitions.as_ref();
+            partitions.is_some_and(|partitions| partitions.id == id)
+        });
+        // The slice may have copies with the same number.
+        let first = slices.next().ok_or(LOST_SLICE)?;
+        let (part, redundant_pic_cnt) = Part::parse(rbsp, &first.pps)?;
+        let slice = std::iter::once(first)
+            .chain(slices)
+            .find(|slice| slice.header.redundant_pic_cnt == redundant_pic_cnt);
+        let partitions = slice.and_then(|slice| slice.partitions.as_mut());
+        let place = &mut partitions.ok_or(LOST_SLICE)?.parts[which];
+        if place.is_some() {
+            return Err(LOST_SLICE);
+        }
+        *place = Some(part);
         Ok(())
     }
 
@@ -651,16 +832,20 @@ impl Decoder {
                 _ => self.close_frame(place),
             }
         }
-        let first = self.views[0].finished.as_ref();
-        // All that comes with the picture of the first view goes for all.
-        let number = first.map(|first| first.decoded.number);
+        // All that comes with the first picture of a moment goes for all.
+        let number = self.views.iter().find_map(|view| {
+            let finished = view.finished.as_ref();
+            let open = view.picture.as_ref();
+            (finished.map(|finished| finished.decoded.number))
+                .or(open.map(|open| open.trust.number))
+        });
+        if number.is_none() {
+            self.recovery = self.messages.iter().rev().find_map(RecoveryPoint::read);
+        }
         let messages = match place {
             0 => std::mem::take(&mut self.messages),
             _ => Vec::new(),
         };
-        if number.is_none() {
-            self.recovery = messages.iter().rev().find_map(RecoveryPoint::read);
-        }
         let in_chunks = self.pool.is_some();
         let view = &mut self.views[place];
         let started = view.dpb.start_picture(sps, header, self.recovery, number);
@@ -688,17 +873,5 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn dpb(&self) -> &Dpb {
         &self.views[0].dpb
-    }
-}
-
-/// Whether the decoder has every feature the parameter set asks for.
-fn check_supported(sps: &Sps) -> Result<()> {
-    let missing = [(
-        sps.separate_colour_plane_flag,
-        "separately coded colour planes",
-    )];
-    match missing.iter().find(|(present, _)| *present) {
-        Some((_, feature)) => Err(Error::Unsupported(feature)),
-        None => Ok(()),
     }
 }
