@@ -334,10 +334,6 @@ fn check_supported(sps: &Sps) -> Result<()> {
             sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,
             "more than 10 bits per sample",
         ),
-        (
-            sps.qpprime_y_zero_transform_bypass_flag,
-            "lossless transform bypass",
-        ),
     ];
     match missing.iter().find(|(present, _)| *present) {
         Some((_, feature)) => Err(Error::Unsupported(feature)),

@@ -181,6 +181,24 @@ const INTERLACED: [(u32, &str); 13] = [
     ),
 ];
 
+/// Lossless video, which has only one quantizer.
+const LOSSLESS: [(u32, &str); 14] = [
+    (3, "keyint=1:partitions=all"),
+    (3, "keyint=1:partitions=none:8x8dct=0"),
+    (3, "keyint=1:partitions=i8x8:cabac=0:slices=3"),
+    (3, "keyint=1:partitions=i4x4:cabac=0"),
+    (3, "keyint=1:constrained-intra=1:slice-max-mbs=7"),
+    (8, "bframes=0:ref=3:partitions=all:cabac=0:weightp=2"),
+    (8, "bframes=0:ref=2:constrained-intra=1:partitions=all"),
+    (8, "bframes=3:b-adapt=0:ref=3:partitions=all:direct=spatial"),
+    (8, "bframes=3:b-adapt=0:ref=3:direct=temporal:weightb=1"),
+    (8, "bframes=2:b-adapt=0:sliced-threads=1:threads=3:cabac=0"),
+    (3, "tff=1:keyint=1:partitions=all"),
+    (3, "bff=1:keyint=1:cabac=0"),
+    (8, "tff=1:bframes=2:b-adapt=0:ref=3:partitions=all"),
+    (8, "bff=1:bframes=2:b-adapt=0:ref=3:cabac=0:direct=temporal"),
+];
+
 #[test]
 #[ignore = "needs ffmpeg with libx264"]
 fn matches_ffmpeg() {
@@ -190,6 +208,11 @@ fn matches_ffmpeg() {
         for (i, source) in SOURCES.into_iter().enumerate() {
             let path = dir.join(format!("{i}.h264"));
             scope.spawn(move || {
+                for (frames, options) in LOSSLESS {
+                    for profile in ["lossless", "lossless-10", "lossless-422", "lossless-422-10"] {
+                        compare(source, frames, 0, profile, options, &path);
+                    }
+                }
                 for qp in QPS {
                     for (frames, options) in BASELINE {
                         compare(source, frames, qp, "baseline", options, &path);
@@ -234,6 +257,10 @@ fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path
         "high10" => (profile, "yuv420p10le"),
         "high422" => (profile, "yuv422p"),
         "high422-10" => ("high422", "yuv422p10le"),
+        "lossless" => ("high444", "yuv420p"),
+        "lossless-10" => ("high444", "yuv420p10le"),
+        "lossless-422" => ("high444", "yuv422p"),
+        "lossless-422-10" => ("high444", "yuv422p10le"),
         _ => (profile, "yuv420p"),
     };
     let status = Command::new("ffmpeg")

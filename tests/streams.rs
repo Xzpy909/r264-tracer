@@ -15,7 +15,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 28] = [
+const STREAMS: [(&str, &[u8], &str); 32] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -54,6 +54,11 @@ const STREAMS: [(&str, &[u8], &str); 28] = [
     stream!("interlaced-422"),
     stream!("random-422"),
     stream!("random-pairs-high10-422"),
+    // Lossless macroblocks.
+    stream!("lossless"),
+    stream!("lossless-high10-422"),
+    stream!("random-lossless"),
+    stream!("random-pairs-lossless-high10-422"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {

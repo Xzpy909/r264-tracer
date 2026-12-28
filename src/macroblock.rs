@@ -14,8 +14,8 @@ use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
 use crate::syntax::{Entropy, ResidualBlock};
 use crate::transform::{
-    add_residual_4x4, add_residual_8x8, chroma_dc, chroma_dc_422, chroma_qp, luma_dc, scale_4x4,
-    scale_8x8,
+    CHROMA_DC_SCAN_422, Direction, add_lossless, add_residual_4x4, add_residual_8x8, chroma_dc,
+    chroma_dc_422, chroma_qp, limit, luma_dc, place_levels, scale_4x4, scale_8x8,
 };
 
 /// Raster position of each luma 4x4 block in decoding order (Figure 6-10).
@@ -564,8 +564,14 @@ impl<'a> SliceDecoder<'a> {
     ) -> Result<()> {
         let place = self.place(address, 0);
         let context = self.context;
+        let is_lossless = self.is_lossless(current);
         with_planes!(&mut self.picture.planes, planes => {
-            reconstruct_luma(&mut planes[0], place, usable, current, context, levels, mode)
+            let plane = &mut planes[0];
+            if is_lossless {
+                lossless_luma(plane, place, usable, current, context, levels, mode)
+            } else {
+                reconstruct_luma(plane, place, usable, current, context, levels, mode)
+            }
         })
     }
 
@@ -592,11 +598,23 @@ impl<'a> SliceDecoder<'a> {
             let place = self.place(address, 1 + component);
             let context = self.context;
             let format = self.picture.format.chroma;
+            let is_lossless = self.is_lossless(current);
             with_planes!(&mut self.picture.planes, planes => {
                 let plane = &mut planes[1 + component];
-                add_chroma(plane, place, format, component, current, context, levels);
+                if is_lossless {
+                    add_lossless_chroma(plane, place, format, component, current, context, levels);
+                } else {
+                    add_chroma(plane, place, format, component, current, context, levels);
+                }
             });
         }
+    }
+
+    /// Whether the levels of a macroblock are differences of samples, without
+    /// a transform (`TransformBypassModeFlag`).
+    fn is_lossless(&self, macroblock: &Macroblock) -> bool {
+        let lowest = -qp_offset(self.picture.format.luma_depth);
+        self.context.allows_lossless && macroblock.qp == lowest
     }
 
     fn place(&self, address: usize, plane: usize) -> Place {
@@ -700,6 +718,117 @@ fn reconstruct_luma<S: Sample>(
         }
     }
     Ok(())
+}
+
+/// The same as [`reconstruct_luma`] for a lossless macroblock.
+fn lossless_luma<S: Sample>(
+    plane: &mut [S],
+    place: Place,
+    usable: Option<&Usable>,
+    current: &Macroblock,
+    context: &SliceContext,
+    levels: &Levels,
+    mode: LumaMode,
+) -> Result<()> {
+    let Place { at, stride, depth } = place;
+    let direction = |mode: u8| match mode {
+        0 => Some(Direction::Vertical),
+        1 => Some(Direction::Horizontal),
+        _ => None,
+    };
+    let scan = &context.scan.blocks_4x4;
+    if let (LumaMode::Intra16x16(mode), Some(usable)) = (mode, usable) {
+        let mut target = Target {
+            plane,
+            at,
+            stride,
+            depth,
+        };
+        intra::predict_16x16(&mut target, mode, usable.whole())?;
+        // The differences add up over the whole macroblock.
+        let mut all = [0; 256];
+        for (block, levels) in BLOCK_ORDER.into_iter().zip(levels.luma.chunks_exact(16)) {
+            let first = block / 4 * 4 * 16 + block % 4 * 4;
+            place_levels(&levels[..15], 1, scan, 4, &mut all[first..], 16);
+        }
+        for (&level, &block) in levels.luma_dc.iter().zip(scan) {
+            all[block / 4 * 4 * 16 + block % 4 * 4] = limit(level);
+        }
+        add_lossless(&mut all, 16, direction(mode), plane, at, stride, depth);
+        return Ok(());
+    }
+
+    // The width of a block in samples and in 4x4 blocks.
+    let (width, size) = if current.transform_8x8 {
+        (8, 2)
+    } else {
+        (4, 1)
+    };
+    let blocks = BLOCK_ORDER.into_iter().step_by(size * size);
+    for (block, levels) in blocks.zip(levels.luma.chunks_exact(width * width)) {
+        let (x, y) = (block % 4, block / 4);
+        let at = at + y * 4 * stride + x * 4;
+        let mode = current.intra_modes[block];
+        if let Some(usable) = usable {
+            let (available, top_right) = usable.of_block(x, y, size);
+            let mut target = Target {
+                plane,
+                at,
+                stride,
+                depth,
+            };
+            if current.transform_8x8 {
+                intra::predict_8x8(&mut target, mode, available, top_right)?;
+            } else {
+                intra::predict_4x4(&mut target, mode, available, top_right)?;
+            }
+        }
+        let mut differences = [0; 64];
+        let differences = &mut differences[..width * width];
+        let scan = match current.transform_8x8 {
+            true => &context.scan.blocks_8x8[..],
+            false => scan,
+        };
+        place_levels(levels, 0, scan, width, differences, width);
+        let direction = usable.and_then(|_| direction(mode));
+        add_lossless(differences, width, direction, plane, at, stride, depth);
+    }
+    Ok(())
+}
+
+/// The same as [`add_chroma`] for a lossless macroblock.
+fn add_lossless_chroma<S: Sample>(
+    plane: &mut [S],
+    place: Place,
+    format: ChromaFormat,
+    component: usize,
+    current: &Macroblock,
+    context: &SliceContext,
+    levels: &Levels,
+) {
+    if current.coded_block_pattern >> 4 == 0 {
+        return;
+    }
+    let Place { at, stride, depth } = place;
+    // Where the DC level of each block is.
+    let dc_scan = match format {
+        ChromaFormat::Yuv420 => &[0, 1, 2, 3][..],
+        ChromaFormat::Yuv422 => &CHROMA_DC_SCAN_422,
+    };
+    let mut all = [0; 128];
+    let all = &mut all[..dc_scan.len() * 16];
+    for (block, &dc) in dc_scan.iter().enumerate() {
+        let first = block / 2 * 4 * 8 + block % 2 * 4;
+        let ac = &levels.chroma_ac[component][block][..15];
+        place_levels(ac, 1, &context.scan.blocks_4x4, 4, &mut all[first..], 8);
+        all[first] = limit(levels.chroma_dc[component][dc]);
+    }
+    let direction = match current.intra_chroma_mode {
+        1 if current.is_intra() => Some(Direction::Horizontal),
+        2 if current.is_intra() => Some(Direction::Vertical),
+        _ => None,
+    };
+    add_lossless(all, 8, direction, plane, at, stride, depth);
 }
 
 /// Adds the residual of a chroma component to the prediction.

@@ -19,7 +19,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
-| Transform | 4x4 and 8x8, with scaling matrices |
+| Transform | 4x4 and 8x8, with scaling matrices, or none in lossless macroblocks |
 | Weighted prediction | Explicit and implicit |
 | Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
 | Output | In display order |
@@ -28,8 +28,10 @@ from the public specification (ITU-T H.264). There is no encoder.
 
 That covers all of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
 which is what **most video files** contain, also many from professional cameras.
-Everything else is reported as `Error::Unsupported`. All parameter sets and slice
-headers are parsed already, also for features that are not decoded.
+Of the High 4:4:4 Predictive profile, lossless video is there with the same kinds
+of pictures, but not 4:4:4 itself. Everything else is reported as
+`Error::Unsupported`. All parameter sets and slice headers are parsed already,
+also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. If the stream has a redundant slice for a lost one, that takes
@@ -50,7 +52,7 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 6. **Speed** (done): benchmarks and tuning, threads.
 7. **Later** (done): 10-bit video, pictures from MP4 and MKV files, interlaced
    video, slice groups and redundant slices, 4:2:2 chroma.
-8. **Lossless**: transform bypass for 4:2:0 and 4:2:2 video.
+8. **Lossless** (done): transform bypass for 4:2:0 and 4:2:2 video.
 9. **Display information**: colour description, sample aspect ratio, and
    whether a frame is interlaced and which field comes first.
 10. **4:4:4 and RGB**: 4:4:4 chroma with 8 to 10 bits, also lossless.
@@ -134,7 +136,7 @@ Larger tests run on request. Two compare with FFmpeg:
 cargo test --release matches_ffmpeg -- --ignored
 ```
 
-- `tests/ffmpeg_sweep.rs` encodes 3676 small streams with x264 at different
+- `tests/ffmpeg_sweep.rs` encodes 3900 small streams with x264 at different
   quantizers, slice layouts, prediction and filter settings.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures,

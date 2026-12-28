@@ -32,6 +32,8 @@ pub(crate) struct SliceContext {
     /// Whether there is chroma at all.
     pub has_chroma: bool,
     pub transform_8x8_mode: bool,
+    /// Whether macroblocks with the lowest quantizer are lossless.
+    pub allows_lossless: bool,
     pub level_scale: Arc<LevelScale>,
     weighting: Weighting,
 }
@@ -71,6 +73,7 @@ impl SliceContext {
             constrained_intra_pred: pps.constrained_intra_pred_flag,
             has_chroma: sps.chroma_array_type() != 0,
             transform_8x8_mode: pps.transform_8x8_mode_flag,
+            allows_lossless: sps.qpprime_y_zero_transform_bypass_flag,
             level_scale: Arc::new(LevelScale::new(
                 sps.scaling_matrix.as_ref(),
                 pps.scaling_matrix.as_ref(),
