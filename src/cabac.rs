@@ -2,7 +2,7 @@
 //! residual blocks with it.
 
 use crate::bits::BitReader;
-use crate::cabac_tables::{CONTEXT_COUNT, CONTEXT_INIT};
+use crate::cabac_tables::{CONTEXT_COUNT, CONTEXT_INIT, COPIES};
 use crate::error::{Error, Result};
 
 /// Table 9-44: `rangeTabLPS`.
@@ -81,15 +81,22 @@ pub(crate) fn range_lps(context: u8, range: u32) -> u32 {
 /// Initial contexts (clause 9.3.1.1). `table` is 0 for I slices and
 /// `cabac_init_idc + 1` for others.
 pub(crate) fn initial_contexts(table: usize, slice_qp: i8) -> Contexts {
-    CONTEXT_INIT[table].map(|(m, n)| {
+    let mut contexts = [0; CONTEXT_COUNT];
+    for (context, &(m, n)) in contexts.iter_mut().zip(&CONTEXT_INIT[table]) {
         let state = ((i32::from(m) * i32::from(slice_qp.max(0))) >> 4) + i32::from(n);
         let state = state.clamp(1, 126) as u8;
-        if state <= 63 {
+        *context = if state <= 63 {
             (63 - state) << 1
         } else {
             (state - 64) << 1 | 1
+        };
+    }
+    for (from, copies, count) in COPIES {
+        for &to in copies {
+            contexts.copy_within(from..from + count, to);
         }
-    })
+    }
+    contexts
 }
 
 pub(crate) struct Cabac<'a> {
@@ -267,36 +274,65 @@ impl<'a> Cabac<'a> {
     }
 
     /// `residual_block_cabac()`: like the function for CAVLC, but `category`
-    /// is `ctxBlockCat` and `increment` belongs to `coded_block_flag`.
-    /// `is_field` tells whether it is in a field macroblock.
+    /// is `ctxBlockCat` for luma, or for chroma that is not 4:4:4. For Cb and
+    /// Cr in 4:4:4 it is that of the same kind of luma block, and `plane` is 1
+    /// or 2. `increment` belongs to `coded_block_flag`, and is `None` if there
+    /// is no such flag. `is_field` tells whether it is in a field macroblock.
     pub fn residual_block(
         &mut self,
+        plane: usize,
         category: usize,
-        increment: usize,
+        increment: Option<usize>,
         is_field: bool,
         coeffs: &mut [i32],
     ) -> Result<u8> {
-        // Offsets for each category (Table 9-40).
-        const CODED: [usize; 5] = [85, 89, 93, 97, 101];
+        // The first context for each plane and category (Tables 9-34 and 9-40).
+        // Categories 3 and 4 only exist for plane 0.
+        const CODED: [[usize; 6]; 3] = [
+            [85, 89, 93, 97, 101, 1012],
+            [460, 464, 468, 0, 0, 1016],
+            [472, 476, 480, 0, 0, 1020],
+        ];
         /// For frame macroblocks, then for field macroblocks.
-        const SIGNIFICANT: [[usize; 6]; 2] = [
-            [105, 120, 134, 149, 152, 402],
-            [277, 292, 306, 321, 324, 436],
+        const SIGNIFICANT: [[[usize; 6]; 3]; 2] = [
+            [
+                [105, 120, 134, 149, 152, 402],
+                [484, 499, 513, 0, 0, 660],
+                [528, 543, 557, 0, 0, 718],
+            ],
+            [
+                [277, 292, 306, 321, 324, 436],
+                [776, 791, 805, 0, 0, 675],
+                [820, 835, 849, 0, 0, 733],
+            ],
         ];
-        const LAST: [[usize; 6]; 2] = [
-            [166, 181, 195, 210, 213, 417],
-            [338, 353, 367, 382, 385, 451],
+        const LAST: [[[usize; 6]; 3]; 2] = [
+            [
+                [166, 181, 195, 210, 213, 417],
+                [572, 587, 601, 0, 0, 690],
+                [616, 631, 645, 0, 0, 748],
+            ],
+            [
+                [338, 353, 367, 382, 385, 451],
+                [864, 879, 893, 0, 0, 699],
+                [908, 923, 937, 0, 0, 757],
+            ],
         ];
-        const LEVEL: [usize; 6] = [227, 237, 247, 257, 266, 426];
+        const LEVEL: [[usize; 6]; 3] = [
+            [227, 237, 247, 257, 266, 426],
+            [952, 962, 972, 0, 0, 708],
+            [982, 992, 1002, 0, 0, 766],
+        ];
         const CHROMA_DC: usize = 3;
         const LUMA_8X8: usize = 5;
 
-        // 8x8 blocks have no flag, because `coded_block_pattern` says it all.
-        if category != LUMA_8X8 && !self.decision(CODED[category] + increment) {
-            return Ok(0);
+        if let Some(increment) = increment {
+            if !self.decision(CODED[plane][category] + increment) {
+                return Ok(0);
+            }
         }
-        let first_significant = SIGNIFICANT[usize::from(is_field)][category];
-        let first_last = LAST[usize::from(is_field)][category];
+        let first_significant = SIGNIFICANT[usize::from(is_field)][plane][category];
+        let first_last = LAST[usize::from(is_field)][plane][category];
         let significance_8x8 = match is_field {
             false => &SIGNIFICANCE_8X8,
             true => &FIELD_SIGNIFICANCE_8X8,
@@ -330,7 +366,7 @@ impl<'a> Cabac<'a> {
             count += 1;
         }
 
-        let first = LEVEL[category];
+        let first = LEVEL[plane][category];
         let max_above_one = if category == CHROMA_DC { 3 } else { 4 };
         let (mut ones, mut above_one) = (0, 0);
         for &position in positions[..count].iter().rev() {

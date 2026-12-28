@@ -1,9 +1,10 @@
 //! Decodes a raw H.264 stream (Annex B) into a raw file with the planes
-//! of each frame: Y, Cb, Cr.
+//! of each frame: Y, Cb, Cr, or green, blue, red.
 //!
 //! Most video is 4:2:0 with 8 bits, which FFmpeg calls `yuv420p`. Above 8 bits,
 //! each sample takes two bytes, low byte first: `yuv420p10le`. With 4:2:2 chroma
-//! it is `yuv422p` or `yuv422p10le`.
+//! it is `yuv422p` or `yuv422p10le`, with 4:4:4 `yuv444p` or `yuv444p10le`, and
+//! RGB is `gbrp` or `gbrp10le`.
 //!
 //! ```sh
 //! cargo run --release --example decode -- clip.h264 clip.yuv

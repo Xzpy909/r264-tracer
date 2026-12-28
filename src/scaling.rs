@@ -36,15 +36,20 @@ pub(crate) type Scale8x8 = [[i32; 64]; 6];
 pub(crate) struct LevelScale {
     /// Y, Cb and Cr of intra macroblocks, then of inter ones.
     pub scale_4x4: [Scale4x4; 6],
-    /// Luma of intra macroblocks, then of inter ones.
-    pub scale_8x8: [Scale8x8; 2],
+    /// Luma of intra macroblocks, then of inter ones. In 4:4:4 the same follows
+    /// for Cb and for Cr.
+    pub scale_8x8: Vec<Scale8x8>,
 }
 
 impl LevelScale {
     /// Takes the scaling matrices of the SPS and the PPS.
-    pub fn new(sps: Option<&ScalingMatrix>, pps: Option<&ScalingMatrix>) -> LevelScale {
+    pub fn new(
+        sps: Option<&ScalingMatrix>,
+        pps: Option<&ScalingMatrix>,
+        is_444: bool,
+    ) -> LevelScale {
         let mut lists_4x4 = [[16; 16]; 6];
-        let mut lists_8x8 = [[16; 64]; 2];
+        let mut lists_8x8 = [[16; 64]; 6];
         // What the first list of each kind falls back to: the default lists,
         // unless a PPS follows an SPS that has a matrix itself.
         let mut first_4x4 = DEFAULT_4X4;
@@ -58,16 +63,23 @@ impl LevelScale {
                 };
                 lists_4x4[i] = choose(&matrix.lists_4x4[i], &DEFAULT_4X4[kind], &fall_back);
             }
-            for kind in 0..2 {
-                let sent = &matrix.lists_8x8[kind];
-                lists_8x8[kind] = choose(sent, &DEFAULT_8X8[kind], &first_8x8[kind]);
+            for i in 0..6 {
+                let kind = i % 2;
+                let fall_back = match i / 2 {
+                    0 => first_8x8[kind],
+                    _ => lists_8x8[i - 2],
+                };
+                lists_8x8[i] = choose(&matrix.lists_8x8[i], &DEFAULT_8X8[kind], &fall_back);
             }
             first_4x4 = [lists_4x4[0], lists_4x4[3]];
-            first_8x8 = lists_8x8;
+            first_8x8 = [lists_8x8[0], lists_8x8[1]];
         }
         LevelScale {
             scale_4x4: lists_4x4.map(|list| level_scale_4x4(&list)),
-            scale_8x8: lists_8x8.map(|list| level_scale_8x8(&list)),
+            scale_8x8: lists_8x8[..if is_444 { 6 } else { 2 }]
+                .iter()
+                .map(level_scale_8x8)
+                .collect(),
         }
     }
 }
@@ -145,34 +157,38 @@ mod tests {
     }
 
     /// The first factors, which belong to the first weights, over their norms.
-    fn first_weights(scale: &LevelScale) -> ([i32; 6], [i32; 2]) {
+    fn first_weights(scale: &LevelScale) -> ([i32; 6], [i32; 6]) {
         (
             scale.scale_4x4.map(|s| s[0][0] / 10),
-            scale.scale_8x8.map(|s| s[0][0] / 20),
+            std::array::from_fn(|i| scale.scale_8x8[i][0][0] / 20),
         )
     }
 
     #[test]
     fn lists_fall_back() {
-        let flat = LevelScale::new(None, None);
-        assert_eq!(first_weights(&flat), ([16; 6], [16; 2]));
+        let flat = LevelScale::new(None, None, true);
+        assert_eq!(first_weights(&flat), ([16; 6], [16; 6]));
 
         // Rule set A: the default lists.
         let mut sps = matrix();
         sps.lists_4x4[1] = ScalingList::Explicit([40; 16]);
-        let expected = ([6, 40, 40, 10, 10, 10], [6, 9]);
-        let scale = LevelScale::new(Some(&sps), None);
+        let expected = ([6, 40, 40, 10, 10, 10], [6, 9, 6, 9, 6, 9]);
+        let scale = LevelScale::new(Some(&sps), None, true);
         assert_eq!(first_weights(&scale), expected);
-        let scale = LevelScale::new(None, Some(&sps));
+        let scale = LevelScale::new(None, Some(&sps), true);
         assert_eq!(first_weights(&scale), expected);
 
         // Rule set B: those of the SPS, but only for the first of each kind.
         sps.lists_4x4[0] = ScalingList::Explicit([50; 16]);
         sps.lists_8x8[1] = ScalingList::Explicit([60; 64]);
         let mut pps = matrix();
+        pps.lists_8x8[3] = ScalingList::Explicit([80; 64]);
         pps.lists_4x4[4] = ScalingList::Default;
         pps.lists_4x4[5] = ScalingList::Explicit([70; 16]);
-        let scale = LevelScale::new(Some(&sps), Some(&pps));
-        assert_eq!(first_weights(&scale), ([50, 50, 50, 10, 10, 70], [6, 60]));
+        let scale = LevelScale::new(Some(&sps), Some(&pps), true);
+        let expected = ([50, 50, 50, 10, 10, 70], [6, 60, 6, 80, 6, 80]);
+        assert_eq!(first_weights(&scale), expected);
+        let scale = LevelScale::new(Some(&sps), Some(&pps), false);
+        assert_eq!(scale.scale_8x8.len(), 2);
     }
 }

@@ -1,12 +1,39 @@
 //! Initial values of the CABAC context variables (Tables 9-12 to 9-24).
 
-/// Number of contexts for everything but separately coded 4:4:4 components.
-pub(crate) const CONTEXT_COUNT: usize = 460;
+/// Number of contexts.
+pub(crate) const CONTEXT_COUNT: usize = 1024;
+
+/// Number of contexts for everything but the residual of Cb and Cr in 4:4:4 and
+/// `coded_block_flag` of 8x8 blocks.
+const TABLE_SIZE: usize = 460;
+
+/// The other contexts (Tables 9-25 to 9-33) have the same initial values as
+/// those for luma: where the latter start, where the copies start, and how many
+/// there are.
+pub(crate) const COPIES: [(usize, &[usize], usize); 12] = [
+    // coded_block_flag, and that of 8x8 blocks.
+    (85, &[460, 472], 12),
+    (93, &[1012, 1016, 1020], 4),
+    // significant_coeff_flag for frame and for field macroblocks.
+    (105, &[484, 528], 44),
+    (277, &[776, 820], 44),
+    // last_significant_coeff_flag.
+    (166, &[572, 616], 44),
+    (338, &[864, 908], 44),
+    // coeff_abs_level_minus1.
+    (227, &[952, 982], 30),
+    // The same for 8x8 blocks.
+    (402, &[660, 718], 15),
+    (436, &[675, 733], 15),
+    (417, &[690, 748], 9),
+    (451, &[699, 757], 9),
+    (426, &[708, 766], 10),
+];
 
 /// (m, n) for each context: first for I slices, then for `cabac_init_idc` 0
 /// to 2. Contexts that a slice type does not use are (0, 0).
 #[rustfmt::skip]
-pub(crate) static CONTEXT_INIT: [[(i8, i8); CONTEXT_COUNT]; 4] = [
+pub(crate) static CONTEXT_INIT: [[(i8, i8); TABLE_SIZE]; 4] = [
     [
         (20, -15), (2, 54), (3, 74), (20, -15), (2, 54), (3, 74), (-28, 127), (-23, 104), (-6, 53), (-1, 54),
         (7, 51), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0),

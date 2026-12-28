@@ -31,6 +31,13 @@ impl Format {
         self.luma_depth == 8 && self.chroma_depth == 8
     }
 
+    /// Whether a plane is luma or coded in the same way, as Cb and Cr are in
+    /// 4:4:4.
+    #[inline]
+    pub fn is_like_luma(self, plane: usize) -> bool {
+        plane == 0 || self.chroma == ChromaFormat::Yuv444
+    }
+
     /// How far to shift a horizontal and a vertical position in luma samples
     /// to the right for the one in a plane.
     #[inline]
@@ -39,6 +46,7 @@ impl Format {
             (0, _) => (0, 0),
             (_, ChromaFormat::Yuv420) => (1, 1),
             (_, ChromaFormat::Yuv422) => (1, 0),
+            (_, ChromaFormat::Yuv444) => (0, 0),
         }
     }
 

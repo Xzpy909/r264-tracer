@@ -29,8 +29,11 @@ pub(crate) struct SliceContext {
     pub direct_8x8_inference: bool,
     pub chroma_qp_index_offset: [i8; 2],
     pub constrained_intra_pred: bool,
-    /// Whether there is chroma at all.
+    /// Whether there is chroma that is coded in its own way, as in 4:2:0 and
+    /// 4:2:2.
     pub has_chroma: bool,
+    /// Whether Cb and Cr are coded in the same way as luma, in 4:4:4.
+    pub is_444: bool,
     pub transform_8x8_mode: bool,
     /// Whether macroblocks with the lowest quantizer are lossless.
     pub allows_lossless: bool,
@@ -71,12 +74,14 @@ impl SliceContext {
             direct_8x8_inference: sps.direct_8x8_inference_flag,
             chroma_qp_index_offset: pps.chroma_qp_index_offset,
             constrained_intra_pred: pps.constrained_intra_pred_flag,
-            has_chroma: sps.chroma_array_type() != 0,
+            has_chroma: matches!(sps.chroma_array_type(), 1 | 2),
+            is_444: sps.chroma_array_type() == 3,
             transform_8x8_mode: pps.transform_8x8_mode_flag,
             allows_lossless: sps.qpprime_y_zero_transform_bypass_flag,
             level_scale: Arc::new(LevelScale::new(
                 sps.scaling_matrix.as_ref(),
                 pps.scaling_matrix.as_ref(),
+                sps.chroma_array_type() == 3,
             )),
             weighting,
         }

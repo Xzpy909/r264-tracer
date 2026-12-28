@@ -25,7 +25,8 @@ const INTER_CBP: [u8; 48] = [
     36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
-/// The same without chroma (ChromaArrayType 0), first for intra macroblocks
+/// The same without chroma or with chroma that is coded like luma
+/// (ChromaArrayType 0 and 3), first for intra macroblocks
 /// and then for inter ones.
 const LUMA_CBP: [[u8; 16]; 2] = [
     [15, 0, 7, 11, 13, 14, 3, 5, 10, 12, 1, 2, 4, 8, 6, 9],
@@ -42,15 +43,17 @@ pub(crate) enum Entropy<'a> {
 /// A block of transform coefficient levels.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ResidualBlock {
+    // Luma blocks start with the plane, because those of Cb and Cr in 4:4:4
+    // are coded in the same way.
     /// Luma DC of an Intra_16x16 macroblock.
-    LumaDc,
+    LumaDc(usize),
     /// Luma AC of an Intra_16x16 macroblock, with the raster position.
-    LumaAc(usize),
+    LumaAc(usize, usize),
     /// All 16 luma levels, with the raster position.
-    Luma(usize),
+    Luma(usize, usize),
     /// The 64 levels of an 8x8 block, with the raster position of its first
     /// 4x4 block. Only for CABAC.
-    Luma8x8(usize),
+    Luma8x8(usize, usize),
     /// Chroma DC of Cb (0) or Cr (1).
     ChromaDc(usize),
     /// Chroma AC: component and raster position.
@@ -392,7 +395,7 @@ impl<'a> SliceDecoder<'a> {
     pub(crate) fn pcm_samples(&mut self, out: &mut [u16]) -> Result<()> {
         let format = self.picture.format;
         let (luma, chroma) = out.split_at_mut(256);
-        let has_chroma = self.context.has_chroma;
+        let has_chroma = self.context.has_chroma || self.context.is_444;
         let parts = [
             (luma, format.luma_depth),
             (
@@ -438,25 +441,28 @@ impl<'a> SliceDecoder<'a> {
         coeffs: &mut [i32],
     ) -> Result<()> {
         let is_422 = self.picture.format.chroma == ChromaFormat::Yuv422;
-        // Where the counts of the component start, the position in it and its
-        // size in blocks. DC blocks use the CAVLC context of block 0.
+        // The plane, the position in it and the size of a macroblock in blocks. DC blocks use the CAVLC context of block 0.
         let chroma_size = (2, if is_422 { 4 } else { 2 });
-        let (first, position, size) = match block {
-            ResidualBlock::LumaDc => (0, 0, (4, 4)),
-            ResidualBlock::LumaAc(position)
-            | ResidualBlock::Luma(position)
-            | ResidualBlock::Luma8x8(position) => (0, position, (4, 4)),
-            ResidualBlock::ChromaDc(component) => (16 + 8 * component, 0, chroma_size),
-            ResidualBlock::ChromaAc(component, position) => {
-                (16 + 8 * component, position, chroma_size)
-            }
+        let (plane, position, size) = match block {
+            ResidualBlock::LumaDc(plane) => (plane, 0, (4, 4)),
+            ResidualBlock::LumaAc(plane, position)
+            | ResidualBlock::Luma(plane, position)
+            | ResidualBlock::Luma8x8(plane, position) => (plane, position, (4, 4)),
+            ResidualBlock::ChromaDc(component) => (1 + component, 0, chroma_size),
+            ResidualBlock::ChromaAc(component, position) => (1 + component, position, chroma_size),
         };
+        let first = 16 * plane;
+        let is_8x8 = matches!(block, ResidualBlock::Luma8x8(..));
         let counts = neighbours.beside(self.picture, current, position, size, |mb, position| {
-            mb.total_coeff[first + position]
+            // The flag of an 8x8 block only depends on others of that size.
+            match is_8x8 && !mb.transform_8x8 && mb.kind != Kind::Pcm {
+                true => 0,
+                false => mb.total_coeff[first + position],
+            }
         });
         // Bit of a DC block in `coded_dc`.
         let dc_bit = match block {
-            ResidualBlock::LumaDc => Some(0),
+            ResidualBlock::LumaDc(plane) => Some(plane),
             ResidualBlock::ChromaDc(component) => Some(1 + component),
             _ => None,
         };
@@ -486,24 +492,27 @@ impl<'a> SliceDecoder<'a> {
                     }
                     None => counts.increment(missing, 2, |count| count > 0),
                 };
-                let category = match block {
-                    ResidualBlock::LumaDc => 0,
-                    ResidualBlock::LumaAc(_) => 1,
-                    ResidualBlock::Luma(_) => 2,
-                    ResidualBlock::ChromaDc(_) => 3,
-                    ResidualBlock::ChromaAc(..) => 4,
-                    ResidualBlock::Luma8x8(_) => 5,
+                let (plane, category) = match block {
+                    ResidualBlock::LumaDc(plane) => (plane, 0),
+                    ResidualBlock::LumaAc(plane, _) => (plane, 1),
+                    ResidualBlock::Luma(plane, _) => (plane, 2),
+                    ResidualBlock::ChromaDc(_) => (0, 3),
+                    ResidualBlock::ChromaAc(..) => (0, 4),
+                    ResidualBlock::Luma8x8(plane, _) => (plane, 5),
                 };
+                // Except in 4:4:4, 8x8 blocks have no flag, because
+                // `coded_block_pattern` says it all.
+                let increment = (!is_8x8 || self.context.is_444).then_some(increment);
                 let is_field = self.context.parity.is_some();
                 self.cabac()
-                    .residual_block(category, increment, is_field, coeffs)?
+                    .residual_block(plane, category, increment, is_field, coeffs)?
             }
         };
         match (dc_bit, block) {
             (Some(bit), _) => current.coded_dc |= u8::from(total > 0) << bit,
-            (None, ResidualBlock::Luma8x8(_)) => {
+            (None, ResidualBlock::Luma8x8(..)) => {
                 for i in [0, 1, 4, 5] {
-                    current.total_coeff[position + i] = total;
+                    current.total_coeff[first + position + i] = total;
                 }
             }
             (None, _) => current.total_coeff[first + position] = total,

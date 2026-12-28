@@ -196,6 +196,7 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
         let (width, height) = picture.format.macroblock_size(plane);
         let (origin, stride) = picture.lines_of(address, plane);
         let depth = picture.format.depth(plane);
+        let is_like_luma = picture.format.is_like_luma(plane);
         let plane_qp = |qp: i8| match plane {
             0 => qp,
             _ => chroma_qp(qp, info.chroma_qp_index_offset[plane - 1], depth),
@@ -210,9 +211,9 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
             };
             with_planes!(&mut picture.planes, planes => {
                 let samples = &mut planes[plane];
-                match (plane, edge.length) {
-                    (0, 16) => edge.filter::<_, 16, 8>(samples, &thresholds, outer.strengths),
-                    (0, _) => edge.filter::<_, 8, 8>(samples, &thresholds, outer.strengths),
+                match (is_like_luma, edge.length) {
+                    (true, 16) => edge.filter::<_, 16, 8>(samples, &thresholds, outer.strengths),
+                    (true, _) => edge.filter::<_, 8, 8>(samples, &thresholds, outer.strengths),
                     (_, 16) => edge.filter::<_, 16, 4>(samples, &thresholds, outer.strengths),
                     (_, 8) => edge.filter::<_, 8, 4>(samples, &thresholds, outer.strengths),
                     _ => edge.filter::<_, 4, 4>(samples, &thresholds, outer.strengths),
@@ -258,7 +259,7 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
                 }
             }
             for offset in (4..size).step_by(4) {
-                if plane == 0 && transform_8x8 && offset % 8 != 0 {
+                if is_like_luma && transform_8x8 && offset % 8 != 0 {
                     continue;
                 }
                 // Chroma has the edges of the luma samples it belongs to.

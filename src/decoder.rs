@@ -342,7 +342,10 @@ impl Decoder {
 /// Whether the decoder has every feature the parameter set asks for.
 fn check_supported(sps: &Sps) -> Result<()> {
     let missing = [
-        (sps.chroma_format_idc > 2, "4:4:4 chroma"),
+        (
+            sps.separate_colour_plane_flag,
+            "separately coded colour planes",
+        ),
         (
             sps.bit_depth_luma.max(sps.bit_depth_chroma) > MAX_BIT_DEPTH,
             "more than 10 bits per sample",
