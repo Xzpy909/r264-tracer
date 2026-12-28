@@ -6,6 +6,7 @@
 //! # Status
 //!
 //! Decodes video of the Baseline, Main, High, High 10 and High 4:2:2 profiles.
+//! Also lossless video with the kinds of pictures that those have.
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!

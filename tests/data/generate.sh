@@ -25,6 +25,8 @@ encode interlaced 8 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 28 
 encode interlaced-cavlc 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 30 bff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=spatial high
 encode high10-422 10 "testsrc2=size=150x88:rate=5,format=yuv422p10le,crop=150:87" 30 keyint=10:bframes=2:b-adapt=0:ref=2:slices=2:partitions=all:direct=spatial:weightp=2 high422 yuv422p10le
 encode interlaced-422 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 32 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high422 yuv422p
+encode lossless 6 "testsrc2=size=70x54:rate=5" 0 keyint=6:bframes=2:b-adapt=0:ref=2:slices=2:partitions=all:direct=spatial:weightp=2 high444
+encode lossless-high10-422 4 "testsrc2=size=64x56:rate=10,tinterlace=interleave_top" 0 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high444 yuv422p10le
 
 for stream in *.h264; do
     # FFmpeg has no slice groups. These checksums are of what OpenH264 makes of

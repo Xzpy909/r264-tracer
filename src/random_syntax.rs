@@ -26,7 +26,7 @@ use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
 use crate::sps::{PicOrderCntType, Sps};
 use crate::syntax::Entropy;
-use crate::transform::LARGEST_MAGNITUDE;
+use crate::transform::{LARGEST_MAGNITUDE, chroma_qp};
 use crate::{BitReader, Decoder};
 
 const WIDTH_IN_MBS: u32 = 6;
@@ -372,7 +372,9 @@ impl<'a> Generator<'a> {
             1 | 2 => 2,
             _ => 1,
         };
+        let is_lossless = is_high && random.below(3) == 0;
         let profile = match (is_main, is_high) {
+            (_, true) if is_lossless => 244,
             (_, true) if chroma_format == 2 => 122,
             (_, true) if bit_depth > 8 => 110,
             (_, true) => 100,
@@ -384,7 +386,8 @@ impl<'a> Generator<'a> {
         bits.u(8, profile).u(8, 0).u(8, 30).ue(0);
         if is_high {
             bits.ue(chroma_format);
-            bits.ue(bit_depth - 8).ue(bit_depth - 8).u(1, 0);
+            bits.ue(bit_depth - 8).ue(bit_depth - 8);
+            bits.u(1, is_lossless.into());
             scaling_matrix(random, &mut bits, 2);
         }
         bits.ue(LOG2_MAX_FRAME_NUM as u32 - 4);
@@ -676,8 +679,13 @@ impl<'a> Generator<'a> {
         let can_be_inter = !idr && !is_wrong && numbers.iter().any(|n| !n.is_empty());
         let mut inter = can_be_inter && !self.chance(6);
         // Above 8 bits, FFmpeg deblocks I_PCM macroblocks with the lowest
-        // quantizer and not with 0. They only occur without deblocking then.
-        let unfiltered = self.sps.bit_depth_luma > 8 && self.chance(3);
+        // quantizer and not with 0. They only occur without deblocking then,
+        // and so do some lossless ones, see `is_usable`.
+        let is_lossless = self.sps.qpprime_y_zero_transform_bypass_flag;
+        let unfiltered = match is_lossless {
+            true => self.chance(2),
+            false => self.sps.bit_depth_luma > 8 && self.chance(3),
+        };
         let mut copies = Vec::new();
         for units in slices {
             if !self.is_main {
@@ -702,7 +710,12 @@ impl<'a> Generator<'a> {
                 bits.ue(self.random.below(3) as u32);
             }
             let lowest = 26 + i32::from(qp_offset(self.sps.bit_depth_luma));
-            bits.se(self.random.below(lowest as u64 + 14) as i32 - lowest);
+            // Only the lowest quantizer is lossless.
+            let above_lowest = match is_lossless && !self.chance(4) {
+                true => 0,
+                false => self.random.below(lowest as u64 + 14) as i32,
+            };
+            bits.se(above_lowest - lowest);
             // With filtering only inside of slices, FFmpeg takes the sample
             // above and to the left from after the filter in some fields.
             let within_slices = 2 * u32::from(parity.is_none());
@@ -710,7 +723,9 @@ impl<'a> Generator<'a> {
                 true => 1,
                 // OpenH264 filters each slice before it decodes the next one.
                 false if self.has_groups => 1 + self.random.below(2) as u32,
-                false if self.sps.bit_depth_luma > 8 => self.random.below(2) as u32 * within_slices,
+                false if self.sps.bit_depth_luma > 8 || is_lossless => {
+                    self.random.below(2) as u32 * within_slices
+                }
                 false => [0, 1, within_slices][self.random.below(3) as usize],
             };
             bits.ue(filter);
@@ -1413,6 +1428,42 @@ fn is_usable(
         usable.left_middle != usable.left[1]
     };
     let is_corner_wrong = addresses.iter().any(is_corner_wrong);
+    // When any macroblock can be lossless, FFmpeg takes the chroma quantizer
+    // for the one that tells whether chroma is.
+    let is_lossless_wrong = any(&|mb| {
+        let lowest = |depth| -qp_offset(depth);
+        let is_lowest = |&offset: &i8| {
+            let depth = format.chroma_depth;
+            chroma_qp(mb.qp, offset, depth) == lowest(depth)
+        };
+        let is_lossless = mb.qp == lowest(format.luma_depth);
+        let mut offsets = context.chroma_qp_index_offset.iter();
+        context.allows_lossless
+            && mb.coded_block_pattern >> 4 != 0
+            && offsets.any(|offset| is_lowest(offset) != is_lossless)
+    });
+    // For vertical prediction of whole lossless macroblocks, it takes the samples
+    // above from after the filter. What Intra_16x16 predicts from is not known
+    // here.
+    let is_vertical_wrong = any(&|mb| {
+        context.allows_lossless
+            && deblocks
+            && mb.qp == -qp_offset(format.luma_depth)
+            && (mb.kind == Kind::Intra16x16 || mb.intra_chroma_mode == 2)
+    });
+    // A slice seldom gets back to the lowest quantizer once it has left it. To
+    // have more lossless macroblocks, half of the slices only leave it with a
+    // large step, which is rare. They need a way out when all around is black or
+    // white and differences do not fit.
+    let header = &picture.first_header;
+    let is_mostly_lossless = context.allows_lossless
+        && header.slice_qp == -qp_offset(format.luma_depth)
+        && header.first_mb_in_slice % 2 == 0;
+    let is_small_step = is_mostly_lossless
+        && any(&|mb| {
+            let step = mb.qp - header.slice_qp;
+            mb.kind != Kind::Pcm && step != 0 && !(4..=20).contains(&step)
+        });
     let is_long = LONGEST_PREFIX.take() > 15 && picture.sps.profile_idc < 100;
     let is_usable = LARGEST_MAGNITUDE.take() < limit
         && !is_long
@@ -1422,7 +1473,10 @@ fn is_usable(
         && !is_pcm_wrong
         && !is_direct_wrong
         && !is_chroma_wrong
-        && !is_corner_wrong;
+        && !is_corner_wrong
+        && !is_lossless_wrong
+        && !is_vertical_wrong
+        && !is_small_step;
     if !is_usable {
         for &address in addresses {
             picture.blank(address);

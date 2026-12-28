@@ -65,7 +65,7 @@ pub(crate) fn chroma_qp(qp_y: i8, offset: i8, depth: u8) -> i8 {
 
 /// Keeps a value to the 18 bits that 10-bit video needs. This changes nothing
 /// in conforming streams and keeps damaged ones from overflowing later on.
-fn limit(value: i32) -> i32 {
+pub(crate) fn limit(value: i32) -> i32 {
     #[cfg(test)]
     note_magnitude(value);
     value.clamp(-1 << 17, (1 << 17) - 1)
@@ -142,6 +142,10 @@ fn hadamard(c: &mut [i32], at: usize, step: usize) {
     c[at + 3 * step] = q + t;
 }
 
+/// Which DC level of a 4:2:2 chroma component goes to each raster position
+/// (8-305).
+pub(crate) const CHROMA_DC_SCAN_422: [usize; 8] = [0, 2, 1, 5, 3, 6, 4, 7];
+
 /// Transforms and scales the DC coefficients of a 4:2:0 chroma component
 /// (clause 8.5.11).
 pub(crate) fn chroma_dc(levels: &[i32; 4], scale: &Scale4x4, qp: u8) -> [i32; 4] {
@@ -156,9 +160,7 @@ pub(crate) fn chroma_dc(levels: &[i32; 4], scale: &Scale4x4, qp: u8) -> [i32; 4]
 /// The same for 4:2:2, where the result is in raster order of two blocks in a
 /// row and four in a column. `qp` is that of the other coefficients.
 pub(crate) fn chroma_dc_422(levels: &[i32; 8], scale: &Scale4x4, qp: u8) -> [i32; 8] {
-    /// Which level goes to each raster position (8-305).
-    const SCAN: [usize; 8] = [0, 2, 1, 5, 3, 6, 4, 7];
-    let mut c = SCAN.map(|at| levels[at]);
+    let mut c = CHROMA_DC_SCAN_422.map(|at| levels[at]);
     for row in c.chunks_exact_mut(2) {
         let [a, b] = [row[0], row[1]];
         (row[0], row[1]) = (a + b, a - b);
@@ -242,6 +244,70 @@ pub(crate) fn add_residual_8x8<S: Sample>(
     add(block, 8, plane, at, stride, depth);
 }
 
+/// Puts levels in raster order without scaling them. This is for lossless
+/// macroblocks, whose levels are differences of samples. `levels` are in
+/// scanning order starting at `first`, and `stride` is that of `block`.
+pub(crate) fn place_levels(
+    levels: &[i32],
+    first: usize,
+    scan: &[usize],
+    width: usize,
+    block: &mut [i32],
+    stride: usize,
+) {
+    for (&level, &at) in levels.iter().zip(&scan[first..]) {
+        block[at / width * stride + at % width] = limit(level);
+    }
+}
+
+/// The direction in which the differences of a lossless block add up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Vertical,
+    Horizontal,
+}
+
+/// Adds the differences of a lossless block of the given width to the
+/// prediction. If it was predicted in a direction, each of them is the
+/// difference from the sample before it (clause 8.5.15).
+pub(crate) fn add_lossless<S: Sample>(
+    block: &mut [i32],
+    width: usize,
+    direction: Option<Direction>,
+    plane: &mut [S],
+    at: usize,
+    stride: usize,
+    depth: u8,
+) {
+    match direction {
+        None => {}
+        Some(Direction::Vertical) => {
+            for i in width..block.len() {
+                block[i] += block[i - width];
+            }
+        }
+        Some(Direction::Horizontal) => {
+            for row in block.chunks_exact_mut(width) {
+                for x in 1..width {
+                    row[x] += row[x - 1];
+                }
+            }
+        }
+    }
+    for (row, differences) in block.chunks_exact(width).enumerate() {
+        let start = at + row * stride;
+        for (sample, &difference) in plane[start..start + width].iter_mut().zip(differences) {
+            let value = Into::<i32>::into(*sample) + difference;
+            *sample = S::clip(value, depth);
+            // Conforming streams do not need the limits.
+            #[cfg(test)]
+            if Into::<i32>::into(*sample) != value {
+                note_magnitude(i32::MAX);
+            }
+        }
+    }
+}
+
 /// Adds a transformed block of the given width to the prediction.
 fn add<S: Sample>(
     block: &[i32],
@@ -301,6 +367,20 @@ mod tests {
                 chroma_dc(&[level; 4], &[[255 * 29; 16]; 6], qp);
                 chroma_dc_422(&[level; 8], &[[255 * 29; 16]; 6], qp);
             }
+        }
+    }
+
+    #[test]
+    fn lossless_differences_add_up() {
+        let expected = [
+            (None, [11, 12, 13, 14]),
+            (Some(Direction::Vertical), [11, 12, 14, 16]),
+            (Some(Direction::Horizontal), [11, 13, 13, 17]),
+        ];
+        for (direction, expected) in expected {
+            let mut plane = [10u8; 4];
+            add_lossless(&mut [1, 2, 3, 4], 2, direction, &mut plane, 0, 2, 8);
+            assert_eq!(plane, expected);
         }
     }
 
