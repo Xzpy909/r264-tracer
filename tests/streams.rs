@@ -77,14 +77,6 @@ const STREAMS: [(&str, &[u8], &str); 43] = [
     stream!("display"),
 ];
 
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0, |crc, &byte| {
-        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
-            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
-        })
-    })
-}
-
 /// Decodes whatever can be decoded. Returns the frames and the error count.
 fn decode_damaged<'a>(units: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Frame>, usize) {
     let mut decoder = Decoder::new();
@@ -113,7 +105,7 @@ fn frames_match_the_reference() {
         let frames = common::decode(stream);
         let actual: Vec<_> = frames
             .iter()
-            .map(|f| format!("{:08x}", crc32(&common::raw(f))))
+            .map(|f| format!("{:08x}", common::crc32(&common::raw(f))))
             .collect();
         let expected: Vec<_> = checksums.lines().collect();
         assert_eq!(actual, expected, "{name}");

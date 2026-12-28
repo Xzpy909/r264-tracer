@@ -28,6 +28,8 @@ pub(crate) struct Reference {
     /// Those of the two fields of a frame. For a field both are its own.
     pub field_pocs: [i32; 2],
     pub is_long_term: bool,
+    /// Whether it is from another view of the same moment.
+    pub is_other_view: bool,
     /// Whether it stands in for a picture that is missing, and since when.
     pub damage: Damage,
 }
@@ -48,6 +50,7 @@ impl Reference {
             poc,
             field_pocs: [poc; 2],
             is_long_term: self.is_long_term,
+            is_other_view: self.is_other_view,
             damage: self.damage,
         }
     }
@@ -111,6 +114,8 @@ struct Entry {
     /// Whether there is nothing to see in it, because it was lost before any
     /// other picture was there.
     is_empty: bool,
+    /// See [`Reference::is_other_view`].
+    is_other_view: bool,
     /// The frame until it has been output.
     waiting: Option<Frame>,
 }
@@ -195,6 +200,7 @@ impl Item<'_> {
             poc,
             field_pocs,
             is_long_term: self.is_long_term(),
+            is_other_view: entry.is_other_view,
             damage: entry.damage,
         };
         // If one field is missing, the other one has to do.
@@ -250,6 +256,42 @@ struct Previous {
     ref_frame_num: u32,
 }
 
+/// A picture of the same moment from another view, which is not in the buffer
+/// yet.
+pub(crate) struct OtherView(Entry);
+
+/// What a picture of an MVC stream can refer to in other views
+/// (clause H.8.2.1).
+#[derive(Default)]
+pub(crate) struct OtherViews {
+    /// The pictures of the views before it. `None` for missing ones.
+    pub pictures: Vec<Option<OtherView>>,
+    /// Which of them come at the end of either list, by their places.
+    pub lists: [Vec<usize>; 2],
+    /// The places of those that are not for prediction after all, as they say
+    /// themselves (`inter_view_flag`).
+    pub excluded: Vec<usize>,
+}
+
+impl OtherViews {
+    fn is_excluded(&self, list: usize, index: usize) -> bool {
+        let place = self.lists[list].get(index);
+        place.is_some_and(|place| self.excluded.contains(place))
+    }
+
+    fn item(&self, list: usize, index: usize, parity: Option<usize>) -> Option<Item<'_>> {
+        let picture = self.pictures.get(*self.lists[list].get(index)?)?;
+        let OtherView(entry) = picture.as_ref()?;
+        Some(Item { entry, parity })
+    }
+
+    /// All of them, to conceal lost macroblocks with.
+    pub fn references(&self, parity: Option<usize>) -> impl Iterator<Item = Reference> {
+        let pictures = self.pictures.iter().flatten();
+        pictures.filter_map(move |OtherView(entry)| Item { entry, parity }.reference())
+    }
+}
+
 /// A frame of which only the first field is there.
 #[derive(Clone, Copy)]
 struct Open {
@@ -270,6 +312,9 @@ pub(crate) struct Decoded {
     pub messages: Vec<SeiMessage>,
     /// The number of the picture.
     pub number: u64,
+    pub view_id: u16,
+    /// The frames of the other views of that moment.
+    pub views: Vec<Frame>,
 }
 
 #[derive(Clone, Default)]
@@ -291,13 +336,31 @@ pub(crate) struct Dpb {
     grey: Option<Entry>,
     next_id: u32,
     ready: VecDeque<Frame>,
+    /// Whether it is for another view than the first one. It does not output
+    /// frames then, because they go with those of the first view.
+    is_other_view: bool,
 }
 
 impl Dpb {
+    /// A buffer for another view than the first one, given its place in decoding
+    /// order.
+    pub fn for_other_view(place: usize) -> Dpb {
+        Dpb {
+            // Pictures of different views must not have the same.
+            next_id: (place as u32) << 26,
+            is_other_view: true,
+            ..Dpb::default()
+        }
+    }
+
     /// The next frame in output order, unless it is still being decoded.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        let is_complete = self.ready.front()?.picture.is_complete();
-        is_complete.then(|| self.ready.pop_front())?
+        let first = self.ready.front()?;
+        let is_complete = |frame: &Frame| frame.picture.is_complete();
+        if !is_complete(first) || !first.views.iter().all(is_complete) {
+            return None;
+        }
+        self.ready.pop_front()
     }
 
     /// Whether a picture is the second field of the frame that was started
@@ -331,14 +394,16 @@ impl Dpb {
     }
 
     /// Prepares for a new picture and derives its picture order count.
-    /// `message` is the recovery point that comes with it.
+    /// `message` is the recovery point that comes with it. `number` is that of
+    /// the picture, if it goes with one of another view.
     pub fn start_picture(
         &mut self,
         sps: &Sps,
         header: &SliceHeader,
         message: Option<RecoveryPoint>,
+        number: Option<u64>,
     ) -> (OrderCount, Trust) {
-        let number = self.recovery.count();
+        let number = self.recovery.count(number);
         let size = (sps.pic_width_in_mbs, sps.frame_height_in_mbs());
         let format = (size, sps.format(), !sps.frame_mbs_only_flag);
         if (self.size_in_mbs, self.format, self.is_interlaced) != format {
@@ -377,6 +442,9 @@ impl Dpb {
             let forgiven = self.recovery.forgiven(entry.poc());
             if let Some(frame) = &mut entry.waiting {
                 frame.forgiven.add(forgiven);
+                for view in &mut frame.views {
+                    view.forgiven.add(forgiven);
+                }
             }
         }
         if self.entries.is_empty() && self.recovery.is_announced() {
@@ -405,8 +473,32 @@ impl Dpb {
             picture: Some(picture),
             fields: [None, None],
             is_empty: false,
+            is_other_view: false,
             waiting: None,
         }
+    }
+
+    /// A picture that was decoded but is not in the buffer yet, as a reference
+    /// for other views.
+    pub fn other_view(&self, order_count: OrderCount, decoded: &Decoded) -> OtherView {
+        let id = match self.open.and(self.entries.last()) {
+            Some(first) => first.id,
+            None => self.next_id,
+        };
+        OtherView(Entry {
+            id,
+            frame_num: 0,
+            marking: [Marking::Unused; 2],
+            poc: [Some(order_count.top), Some(order_count.bottom)],
+            fills_gap: false,
+            damage: Damage::NONE,
+            loss: Damage::within(decoded.number),
+            picture: Some(decoded.frame.clone()),
+            fields: [decoded.field.clone(), decoded.field.clone()],
+            is_empty: false,
+            is_other_view: true,
+            waiting: None,
+        })
     }
 
     /// Adds "non-existing" frames for skipped values of `frame_num`
@@ -447,6 +539,7 @@ impl Dpb {
                 picture: None,
                 fields: [None, None],
                 is_empty: false,
+                is_other_view: false,
                 waiting: None,
             };
             if let Some(stand_in) = stand_in {
@@ -557,12 +650,17 @@ impl Dpb {
         sps: &Sps,
         header: &SliceHeader,
         order_count: OrderCount,
+        other_views: &OtherViews,
     ) -> ReferenceLists {
         let poc = order_count.frame();
         let parity = header.parity();
         // Frames in which something is marked that can be referred to. A frame
-        // needs both fields for that.
+        // needs both fields for that. IDR pictures refer to none, only to other
+        // views.
         let frames = |is_long_term: bool| -> Vec<Item> {
+            if header.idr {
+                return Vec::new();
+            }
             let entries = self
                 .entries
                 .iter()
@@ -588,6 +686,16 @@ impl Dpb {
         long_term.sort_by_key(|item| item.entry.long_term_index());
         // Of missing pictures that leave no trace in the lists.
         let mut damage = Damage::NONE;
+        // Where a field was lost, the next one is in its place now.
+        if parity.is_some() {
+            let open = self.open.and(self.entries.last()).map(|entry| entry.id);
+            for Item { entry, .. } in short_term.iter().chain(&long_term) {
+                let [top, bottom] = &entry.fields;
+                if top.is_some() != bottom.is_some() && open != Some(entry.id) {
+                    damage.add(entry.loss);
+                }
+            }
+        }
 
         let initial = match header.slice_type {
             // Clause 8.2.4.2.1 and 8.2.4.2.2: from the newest picture to the
@@ -628,7 +736,8 @@ impl Dpb {
         let mut lists = [Vec::new(), Vec::new()];
         for (list, initial) in initial.into_iter().enumerate() {
             if list == 0 || header.slice_type == SliceType::B {
-                lists[list] = self.modified_list(sps, header, order_count, list, initial);
+                lists[list] =
+                    self.modified_list(sps, header, order_count, list, initial, other_views);
                 for reference in lists[list].iter_mut().flatten() {
                     reference.damage.add(damage);
                 }
@@ -643,18 +752,26 @@ impl Dpb {
         sps: &Sps,
         header: &SliceHeader,
         order_count: OrderCount,
-        list: usize,
+        list_number: usize,
         initial: Vec<Item>,
+        other_views: &OtherViews,
     ) -> Vec<Option<Reference>> {
-        let active = usize::from(header.num_ref_idx_active[list]);
-        let modifications = &header.ref_pic_list_modification[list];
+        let active = usize::from(header.num_ref_idx_active[list_number]);
+        let modifications = &header.ref_pic_list_modification[list_number];
+        let parity = header.parity();
+        let view_count = other_views.lists[list_number].len();
+        let other_view = |index| other_views.item(list_number, index, parity);
         let mut list: Vec<Option<Item>> = initial.into_iter().map(Some).collect();
+        let is_excluded = |index| other_views.is_excluded(list_number, index);
+        list.extend((0..view_count).filter(|&i| !is_excluded(i)).map(other_view));
         list.resize(active, None);
 
         // Modifications (clause 8.2.4.3).
         let (current, max_pic_num) = picture_number(sps, header);
         let mut predicted = current;
-        for (index, command) in modifications.iter().enumerate() {
+        let mut predicted_view = -1;
+        let mut index = 0;
+        for command in modifications {
             let found = match *command {
                 ListModification::LongTerm { long_term_pic_num } => {
                     self.long_term(header, long_term_pic_num)
@@ -670,6 +787,20 @@ impl Dpb {
                     };
                     self.short_term(sps, header, wanted)
                 }
+                // Clause H.8.2.2.3.
+                ListModification::SubtractView(n) | ListModification::AddView(n) => {
+                    let n = i64::from(n);
+                    let subtract = matches!(command, ListModification::SubtractView(_));
+                    let count = view_count.max(1) as i64;
+                    let sum = predicted_view + if subtract { -n } else { n };
+                    predicted_view = sum.rem_euclid(count);
+                    let index = predicted_view as usize;
+                    // This is an error, which others pass over.
+                    if is_excluded(index) {
+                        continue;
+                    }
+                    other_view(index)
+                }
             };
             if index >= active {
                 break;
@@ -680,12 +811,13 @@ impl Dpb {
                 .position(|item| item.is_some() && *item == found);
             list.remove(later.map_or(active - 1, |at| index + at));
             list.insert(index, found);
+            index += 1;
         }
         // Where a picture is missing, the nearest one stands in for it.
         let stand_in = match list.iter().any(|item| item.is_none()) {
             true => {
                 let nearest = self.nearest(header, order_count).into_iter().next();
-                let parity = header.parity();
+                let nearest = nearest.or_else(|| other_views.references(parity).next());
                 let grey = || {
                     Item {
                         entry: self.grey.as_ref()?,
@@ -766,14 +898,16 @@ impl Dpb {
     }
 
     /// Stores a picture whose slices have all arrived: updates the reference
-    /// marking and outputs the frames whose turn it is.
+    /// marking and outputs the frames whose turn it is. If it is the first one
+    /// of a frame of another view than the first, this returns that frame.
     pub fn finish_picture(
         &mut self,
         sps: &Sps,
         header: &SliceHeader,
         mut order_count: OrderCount,
         decoded: Decoded,
-    ) {
+    ) -> Option<Frame> {
+        let mut frame_of_other_view = None;
         let is_second = self.open.is_some();
         let mut frame_num = header.frame_num;
         let marking = match &header.dec_ref_pic_marking {
@@ -827,6 +961,8 @@ impl Dpb {
             timing,
             messages,
             number,
+            view_id,
+            views,
         } = decoded;
         if show {
             self.grey = None;
@@ -840,6 +976,8 @@ impl Dpb {
                 entry.is_empty &= !show;
                 if let Some(frame) = &mut entry.waiting {
                     frame.messages.extend(messages);
+                    // The first field can have been lost.
+                    frame.views.extend(views);
                 }
             }
             (parity, _) => {
@@ -848,6 +986,19 @@ impl Dpb {
                 let mut fields = [None, None];
                 if let Some(parity) = parity {
                     fields[parity] = field;
+                }
+                let mut waiting = Some(Frame {
+                    picture: frame.clone(),
+                    crop: sps.crop,
+                    timestamp,
+                    display: Display::new(sps, scan),
+                    messages,
+                    forgiven: Damage::NONE,
+                    view_id,
+                    views,
+                });
+                if self.is_other_view {
+                    frame_of_other_view = waiting.take();
                 }
                 self.entries.push(Entry {
                     id: self.next_id,
@@ -860,17 +1011,11 @@ impl Dpb {
                     fills_gap: false,
                     damage: Damage::NONE,
                     loss: Damage::within(number),
-                    picture: Some(frame.clone()),
+                    picture: Some(frame),
                     fields,
                     is_empty: !show,
-                    waiting: Some(Frame {
-                        picture: frame,
-                        crop: sps.crop,
-                        timestamp,
-                        display: Display::new(sps, scan),
-                        messages,
-                        forgiven: Damage::NONE,
-                    }),
+                    is_other_view: false,
+                    waiting,
                 });
                 self.next_id = self.next_id.wrapping_add(1);
             }
@@ -882,6 +1027,7 @@ impl Dpb {
         if self.open.is_none() {
             self.output(sps);
         }
+        frame_of_other_view
     }
 
     /// How to show a frame, given its only or first picture. Which field comes
@@ -1049,8 +1195,13 @@ impl Dpb {
     }
 
     fn remove_unused(&mut self) {
-        self.entries
-            .retain(|e| e.is_reference() || e.waiting.is_some());
+        // The second field needs the entry of the first one.
+        let open = self.open.and(self.entries.len().checked_sub(1));
+        let mut index = 0;
+        self.entries.retain(|e| {
+            index += 1;
+            e.is_reference() || e.waiting.is_some() || open == Some(index - 1)
+        });
     }
 
     /// Outputs the waiting frame that comes first, if there is one.
@@ -1065,6 +1216,10 @@ impl Dpb {
             Some((poc, mut frame)) => {
                 if let [Some(top), Some(bottom)] = poc {
                     frame.display.scan = frame.display.scan.in_order(top, bottom);
+                }
+                for view in &mut frame.views {
+                    view.timestamp = frame.timestamp;
+                    view.display.complete(&frame.display);
                 }
                 self.ready.push_back(frame);
                 true

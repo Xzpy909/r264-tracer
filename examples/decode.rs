@@ -9,52 +9,29 @@
 //! ```sh
 //! cargo run --release --example decode -- clip.h264 clip.yuv
 //! ```
+//!
+//! With `--views` after that, the other views of 3D video go into files of their
+//! own, such as `clip.yuv.1` for view 1.
 
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::process::ExitCode;
 
-use r264_tracer::{Decoder, nal};
+use r264_tracer::{Decoder, Frame, nal};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [input, output] = args.as_slice() else {
-        eprintln!("usage: decode <input.h264> <output.yuv>");
-        return ExitCode::FAILURE;
-    };
-    let run = || -> std::io::Result<(usize, usize)> {
-        let stream = std::fs::read(input)?;
-        let mut out = BufWriter::new(File::create(output)?);
-        let mut decoder = Decoder::new();
-        let (mut frames, mut errors) = (0, 0);
-        let mut drain = |decoder: &mut Decoder| -> std::io::Result<()> {
-            while let Some(frame) = decoder.next_frame() {
-                for plane in 0..3 {
-                    for row in frame.rows(plane).into_iter().flatten() {
-                        out.write_all(row)?;
-                    }
-                    // More than 8 bits: two bytes for each sample.
-                    for row in frame.rows_16(plane).into_iter().flatten() {
-                        let bytes: Vec<_> = row.iter().flat_map(|s| s.to_le_bytes()).collect();
-                        out.write_all(&bytes)?;
-                    }
-                }
-                frames += 1;
-            }
-            out.flush()
-        };
-        for unit in nal::annex_b_units(&stream) {
-            if let Err(error) = decoder.decode_nal(unit) {
-                eprintln!("{error}");
-                errors += 1;
-            }
-            drain(&mut decoder)?;
+    let (input, output, all_views) = match args.as_slice() {
+        [input, output] => (input, output, false),
+        [input, output, option] if option == "--views" => (input, output, true),
+        _ => {
+            eprintln!("usage: decode <input.h264> <output.yuv> [--views]");
+            return ExitCode::FAILURE;
         }
-        decoder.flush();
-        drain(&mut decoder)?;
-        Ok((frames, errors))
     };
-    match run() {
+    match decode(input, output, all_views) {
         Ok((frames, errors)) => {
             eprintln!("{frames} frames, {errors} errors");
             if errors == 0 {
@@ -68,4 +45,61 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Returns the number of frames and of errors.
+fn decode(input: &OsString, output: &OsString, all_views: bool) -> io::Result<(usize, usize)> {
+    let stream = std::fs::read(input)?;
+    let mut out = BufWriter::new(File::create(output)?);
+    let mut other_views = BTreeMap::new();
+    let mut decoder = Decoder::new();
+    decoder.decode_all_views(all_views);
+    let (mut frames, mut errors) = (0, 0);
+    let mut drain = |decoder: &mut Decoder| -> io::Result<()> {
+        while let Some(frame) = decoder.next_frame() {
+            write(&frame, &mut out)?;
+            for view in frame.views() {
+                let id = view.view_id();
+                let out = match other_views.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let mut name = output.clone();
+                        name.push(format!(".{id}"));
+                        entry.insert(BufWriter::new(File::create(name)?))
+                    }
+                };
+                write(view, out)?;
+            }
+            frames += 1;
+        }
+        Ok(())
+    };
+    for unit in nal::annex_b_units(&stream) {
+        if let Err(error) = decoder.decode_nal(unit) {
+            eprintln!("{error}");
+            errors += 1;
+        }
+        drain(&mut decoder)?;
+    }
+    decoder.flush();
+    drain(&mut decoder)?;
+    out.flush()?;
+    for out in other_views.values_mut() {
+        out.flush()?;
+    }
+    Ok((frames, errors))
+}
+
+fn write(frame: &Frame, out: &mut impl Write) -> io::Result<()> {
+    for plane in 0..3 {
+        for row in frame.rows(plane).into_iter().flatten() {
+            out.write_all(row)?;
+        }
+        // More than 8 bits: two bytes for each sample.
+        for row in frame.rows_16(plane).into_iter().flatten() {
+            let bytes: Vec<_> = row.iter().flat_map(|s| s.to_le_bytes()).collect();
+            out.write_all(&bytes)?;
+        }
+    }
+    Ok(())
 }

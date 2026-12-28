@@ -186,7 +186,11 @@ pub struct BitstreamRestriction {
 impl Sps {
     /// Parses the RBSP of a sequence parameter set.
     pub fn parse(rbsp: &[u8]) -> Result<Sps> {
-        let r = &mut BitReader::new(rbsp);
+        Sps::read(&mut BitReader::new(rbsp))
+    }
+
+    /// Reads `seq_parameter_set_data()`.
+    pub(crate) fn read(r: &mut BitReader) -> Result<Sps> {
         let profile_idc = r.bits(8)? as u8;
         let constraint_flags = r.bits(8)? as u8;
         let level_idc = r.bits(8)? as u8;

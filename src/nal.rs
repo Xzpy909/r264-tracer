@@ -27,8 +27,46 @@ pub enum NalType {
     EndOfStream,
     /// Filler data.
     Filler,
-    /// Any other type, including extensions such as SVC and MVC.
+    /// What an MVC stream says about the slice that follows, which is one of the
+    /// first view.
+    Prefix,
+    /// Sequence parameter set for the other views of an MVC stream.
+    SubsetSps,
+    /// Slice of another view than the first one (MVC).
+    ViewSlice,
+    /// Any other type, including extensions such as SVC.
     Other(u8),
+}
+
+/// The longer header that slices have in MVC streams (clause H.7.3.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewHeader {
+    /// Whether the slice belongs to an IDR picture, the opposite of
+    /// `non_idr_flag`.
+    pub idr: bool,
+    /// Which view the slice belongs to. This is a name and says nothing about
+    /// their order.
+    pub view_id: u16,
+    /// `anchor_pic_flag`: whether the views of this moment need no pictures from
+    /// other moments.
+    pub is_anchor: bool,
+    /// `inter_view_flag`: whether other views can be predicted from this one.
+    pub is_inter_view: bool,
+}
+
+impl ViewHeader {
+    /// Reads the three bytes after the first. SVC streams have something else
+    /// there.
+    fn parse(bytes: [u8; 3]) -> Option<ViewHeader> {
+        let [first, second, third] = bytes;
+        let is_svc = first & 0x80 != 0;
+        (!is_svc).then(|| ViewHeader {
+            idr: first & 0x40 == 0,
+            view_id: u16::from(second) << 2 | u16::from(third >> 6),
+            is_anchor: third & 4 != 0,
+            is_inter_view: third & 2 != 0,
+        })
+    }
 }
 
 /// A NAL unit with its header decoded and its payload unpacked.
@@ -38,6 +76,8 @@ pub struct NalUnit {
     pub ref_idc: u8,
     /// What the NAL unit holds.
     pub kind: NalType,
+    /// For [`NalType::Prefix`] and [`NalType::ViewSlice`].
+    pub view: Option<ViewHeader>,
     /// The payload without emulation prevention bytes.
     pub rbsp: Vec<u8>,
 }
@@ -48,6 +88,13 @@ impl NalUnit {
         let (&header, payload) = data.split_first().ok_or(Error::UnexpectedEnd)?;
         if header & 0x80 != 0 {
             return Err(Error::Invalid("forbidden_zero_bit"));
+        }
+        let mut view = None;
+        let mut payload = payload;
+        if let 14 | 20 = header & 0x1f {
+            let (extension, rest) = payload.split_first_chunk().ok_or(Error::UnexpectedEnd)?;
+            view = ViewHeader::parse(*extension);
+            payload = rest;
         }
         let kind = match header & 0x1f {
             1 => NalType::Slice,
@@ -60,11 +107,15 @@ impl NalUnit {
             10 => NalType::EndOfSequence,
             11 => NalType::EndOfStream,
             12 => NalType::Filler,
+            14 if view.is_some() => NalType::Prefix,
+            15 => NalType::SubsetSps,
+            20 if view.is_some() => NalType::ViewSlice,
             other => NalType::Other(other),
         };
         Ok(NalUnit {
             ref_idc: (header >> 5) & 3,
             kind,
+            view,
             rbsp: unescape(payload),
         })
     }
@@ -249,6 +300,19 @@ mod tests {
     fn header() {
         let unit = NalUnit::parse(&[0x65, 0xaa]).unwrap();
         assert_eq!((unit.ref_idc, unit.kind), (3, NalType::IdrSlice));
+        let unit = NalUnit::parse(&[0x74, 0x40, 0x00, 0x87, 0xaa]).unwrap();
+        let view = ViewHeader {
+            idr: false,
+            view_id: 2,
+            is_anchor: true,
+            is_inter_view: true,
+        };
+        assert_eq!((unit.kind, unit.view), (NalType::ViewSlice, Some(view)));
+        assert_eq!(unit.rbsp, [0xaa]);
+        // SVC, and a header that is cut off.
+        let unit = NalUnit::parse(&[0x74, 0xc0, 0x00, 0x87, 0xaa]).unwrap();
+        assert_eq!((unit.kind, unit.view), (NalType::Other(20), None));
+        assert!(NalUnit::parse(&[0x74, 0x40, 0x00]).is_err());
         assert!(NalUnit::parse(&[0x80]).is_err());
         assert!(NalUnit::parse(&[]).is_err());
     }

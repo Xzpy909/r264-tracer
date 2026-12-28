@@ -77,6 +77,7 @@ fn damaged_units(random: &mut Random, streams: &[Vec<u8>]) -> Vec<Vec<u8>> {
 /// took.
 fn decode(units: &[Vec<u8>], threads: usize) -> (Vec<Frame>, Duration) {
     let mut decoder = Decoder::with_threads(threads);
+    decoder.decode_all_views(true);
     let mut frames = Vec::new();
     let mut slowest = Duration::ZERO;
     for unit in units {

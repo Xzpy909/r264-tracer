@@ -65,6 +65,16 @@ impl Display {
             scan,
         }
     }
+
+    /// Takes over what other views do not tell for themselves.
+    pub fn complete(&mut self, first: &Display) {
+        self.scan = first.scan;
+        self.sample_aspect_ratio = self.sample_aspect_ratio.or(first.sample_aspect_ratio);
+        if self.colour_description.is_none() {
+            self.colour_description = first.colour_description;
+            self.is_full_range |= first.is_full_range;
+        }
+    }
 }
 
 /// A decoded frame: planes in the order Y, Cb, Cr, or green, blue, red if
@@ -86,6 +96,8 @@ pub struct Frame {
     pub(crate) messages: Vec<SeiMessage>,
     /// Damage up to this one does not matter.
     pub(crate) forgiven: Damage,
+    pub(crate) view_id: u16,
+    pub(crate) views: Vec<Frame>,
 }
 
 impl PartialEq for Frame {
@@ -95,6 +107,8 @@ impl PartialEq for Frame {
             && self.display == other.display
             && self.picture.format == other.picture.format
             && self.messages == other.messages
+            && self.view_id == other.view_id
+            && self.views == other.views
             && self.missing_macroblocks() == other.missing_macroblocks()
             && self.is_damaged() == other.is_damaged()
             && (0..3).all(|plane| match self.is_eight_bit() {
@@ -116,6 +130,8 @@ impl fmt::Debug for Frame {
             .field("scan", &self.scan())
             .field("missing_macroblocks", &self.missing_macroblocks())
             .field("is_damaged", &self.is_damaged())
+            .field("view_id", &self.view_id)
+            .field("views", &self.views)
             .finish_non_exhaustive()
     }
 }
@@ -235,6 +251,21 @@ impl Frame {
     /// Decoders for captions take them in the order in which frames are shown.
     pub fn captions(&self) -> Vec<[u8; 3]> {
         self.messages.iter().flat_map(sei::captions).collect()
+    }
+
+    /// The same moment as other cameras see it, if this is 3D video and
+    /// [`Decoder::decode_all_views`](crate::Decoder::decode_all_views) is on.
+    /// This frame is that of the first view, which is all that other decoders
+    /// show. Video for two eyes has one more. If a view was lost, it is not
+    /// there.
+    pub fn views(&self) -> &[Frame] {
+        &self.views
+    }
+
+    /// The number that the stream gives to the camera of this frame. It only
+    /// tells views apart, and not which eye they are for. 0 without 3D video.
+    pub fn view_id(&self) -> u16 {
+        self.view_id
     }
 
     /// Number of macroblocks that were lost or damaged. They are filled in
