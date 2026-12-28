@@ -409,6 +409,7 @@ fn decoded(
         number,
         view_id: 0,
         views: Vec::new(),
+        planes: Vec::new(),
         base,
     }
 }

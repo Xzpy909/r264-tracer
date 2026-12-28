@@ -38,8 +38,12 @@ Scalable Baseline, Scalable High and Scalable High Intra profiles, which some vi
 conferences and surveillance cameras use. The Extended profile, which was meant for
 streaming over bad connections and is hardly used, is there as well. Of the
 later kinds of 3D video with depth maps (3D-AVC) or a second frame-compatible picture
-(MFC), only the normal picture is decoded. Mixtures of features that no profile
-allows are reported as `Error::Unsupported`.
+(MFC), only the normal picture is decoded.
+
+No profile allows separately coded colour planes in 3D video, but the format can
+express them, and they are decoded. In scalable video the standard forbids them, so
+that is an error. Other mixtures of features that no profile allows are reported as
+`Error::Unsupported`.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. If the stream has a redundant slice for a lost one, that takes
@@ -208,7 +212,9 @@ have. The streams with two views were made with the reference encoder of the ITU
 (JM 19.0), and their checksums are those of its decoder. Those with several
 layers come from its program for scalable video (JSVM 9.19.15) in the same way. Those
 with SP and SI slices, data partitioning, separate colour planes and alpha are from JM
-again. Its decoder needed repairs for the first two, which `generate.sh` names.
+again. Its decoder needed repairs for the first two, which `generate.sh` names. No
+encoder makes 3D video with separate colour planes, so those streams were put together
+from one for each plane.
 
 Larger tests run on request. Two compare with FFmpeg:
 

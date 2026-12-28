@@ -340,6 +340,8 @@ pub(crate) struct Decoded {
     pub view_id: u16,
     /// The frames of the other views of that moment.
     pub views: Vec<Frame>,
+    /// Those of the other colour planes, if each is coded on its own.
+    pub planes: Vec<Frame>,
     /// What SVC streams have in addition.
     pub base: Base,
 }
@@ -393,8 +395,7 @@ impl Dpb {
     /// The next frame in output order, unless it is still being decoded.
     pub fn next_frame(&mut self) -> Option<Frame> {
         let first = self.ready.front()?;
-        let is_complete = |frame: &Frame| frame.picture.is_complete();
-        if !is_complete(first) || !first.views.iter().all(is_complete) {
+        if !first.is_complete() {
             return None;
         }
         self.ready.pop_front()
@@ -478,10 +479,7 @@ impl Dpb {
         for entry in &mut self.entries {
             let forgiven = self.recovery.forgiven(entry.poc());
             if let Some(frame) = &mut entry.waiting {
-                frame.forgiven.add(forgiven);
-                for view in &mut frame.views {
-                    view.forgiven.add(forgiven);
-                }
+                frame.for_each_part(&mut |part| part.forgiven.add(forgiven));
             }
         }
         if self.entries.is_empty() && self.recovery.is_announced() {
@@ -1044,6 +1042,7 @@ impl Dpb {
             number,
             view_id,
             views,
+            planes,
             base,
         } = decoded;
         if show {
@@ -1078,6 +1077,7 @@ impl Dpb {
                     forgiven: Damage::NONE,
                     view_id,
                     views,
+                    planes,
                 });
                 if self.is_other_view {
                     frame_of_other_view = waiting.take();

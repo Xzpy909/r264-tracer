@@ -99,10 +99,12 @@ pub struct Frame {
     pub(crate) messages: Vec<SeiMessage>,
     /// Damage up to this one does not matter.
     pub(crate) forgiven: Damage,
-    /// `colour_plane_id` if the planes are coded separately.
     pub(crate) view_id: u16,
-    /// The other planes in that case, or the alpha plane alone.
+    /// The other views, or the alpha plane alone.
     pub(crate) views: Vec<Frame>,
+    /// Those of Cb and Cr if the planes are coded separately, with `colour_plane_id` as
+    /// their `view_id`.
+    pub(crate) planes: Vec<Frame>,
 }
 
 impl PartialEq for Frame {
@@ -222,11 +224,21 @@ impl Frame {
 
     /// The frames that Y, Cb and Cr are decoded as, if each is coded on its own.
     fn plane_frames(&self) -> impl Iterator<Item = &Frame> {
-        let others = match self.picture.format.is_single_plane {
-            true => &self.views[..],
-            false => &[],
-        };
-        std::iter::once(self).chain(others)
+        std::iter::once(self).chain(&self.planes)
+    }
+
+    /// Whether all that belongs to the frame has been decoded.
+    pub(crate) fn is_complete(&self) -> bool {
+        let mut others = self.planes.iter().chain(&self.views);
+        self.picture.is_complete() && others.all(Frame::is_complete)
+    }
+
+    /// Changes the frame and all that belong to it.
+    pub(crate) fn for_each_part(&mut self, change: &mut dyn FnMut(&mut Frame)) {
+        change(self);
+        for part in self.planes.iter_mut().chain(&mut self.views) {
+            part.for_each_part(change);
+        }
     }
 
     fn is_eight_bit(&self) -> bool {
@@ -284,7 +296,7 @@ impl Frame {
     /// show. Video for two eyes has one more. If a view was lost, it is not
     /// there.
     pub fn views(&self) -> &[Frame] {
-        match self.picture.format.is_single_plane || self.alpha().is_some() {
+        match self.alpha().is_some() {
             true => &[],
             false => &self.views,
         }

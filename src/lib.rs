@@ -11,7 +11,7 @@
 //! see [`Decoder::decode_all_views`]. So are all layers of scalable video in the
 //! Scalable Baseline and Scalable High profiles, see
 //! [`Decoder::decode_all_layers`], and alpha planes, see
-//! [`Decoder::decode_alpha`]. Mixtures of features that no profile allows are
+//! [`Decoder::decode_alpha`]. Most mixtures of features that no profile allows are
 //! reported as [`Error::Unsupported`].
 //!
 //! # Example

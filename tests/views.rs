@@ -3,7 +3,7 @@
 mod common;
 
 use r264_tracer::nal::{self, NalType, NalUnit};
-use r264_tracer::{Decoder, Frame};
+use r264_tracer::{ChromaFormat, Decoder, Frame};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -16,13 +16,17 @@ macro_rules! stream {
 }
 
 /// Each with two views, and the checksums of both on one line for each frame.
-const STREAMS: [(&str, &[u8], &str); 3] = [
+const STREAMS: [(&str, &[u8], &str); 5] = [
     // B slices that are references too, and commands for reference lists.
     stream!("views"),
     // Pairs of fields, with implicit weights and temporal direct prediction.
     stream!("views-fields"),
     // Pairs of field or frame macroblocks.
     stream!("views-pairs"),
+    // Colour planes that are coded separately, with several slices each.
+    stream!("views-planes"),
+    // The slices of the planes are mixed.
+    stream!("views-planes-fields"),
 ];
 
 /// Decodes whatever can be decoded. Returns the frames and the error count.
@@ -141,9 +145,44 @@ fn lost_pictures() {
     }
 }
 
+/// The stream says that there is a third view between the two, but it never comes.
+#[test]
+fn a_view_that_never_comes() {
+    let (_, stream, _) = STREAMS[0];
+    let units: Vec<_> = nal::annex_b_units(stream).collect();
+    let (expected, _) = decode(&units, 0);
+    let views_0_5_1 = [
+        0x6f, 0x80, 0x00, 0x15, 0xac, 0xe4, 0x18, 0x99, 0x73, 0x2d, 0x57, 0x55, 0x8a, 0xc7, 0x20,
+    ];
+    let replace = |unit: &&'static [u8]| match unit[0] & 0x1f {
+        15 => views_0_5_1.to_vec(),
+        _ => unit.to_vec(),
+    };
+    let units: Vec<_> = units.iter().map(replace).collect();
+    let units: Vec<_> = units.iter().map(|unit| &unit[..]).collect();
+    let (frames, errors) = decode(&units, 0);
+    assert_eq!(errors, 0);
+    assert!(frames == expected);
+}
+
+#[test]
+fn separate_planes_of_views() {
+    let (_, stream, _) = STREAMS[3];
+    let units: Vec<_> = nal::annex_b_units(stream).collect();
+    for frame in decode(&units, 0).0 {
+        assert_eq!(frame.views().len(), 1);
+        assert!(frame.views()[0].views().is_empty());
+        for view in [&frame, &frame.views()[0]] {
+            assert_eq!(view.chroma_format(), ChromaFormat::Yuv444);
+            assert_eq!(view.plane_size(2), (96, 64));
+        }
+    }
+}
+
 #[test]
 fn other_views_can_be_left_out_later() {
-    for (name, stream, _) in STREAMS {
+    // A change between the slices of a picture would split it, so only those with one.
+    for (name, stream, _) in &STREAMS[..3] {
         let expected = common::decode(stream);
         let units: Vec<_> = nal::annex_b_units(stream).collect();
         for change in 0..units.len() {
