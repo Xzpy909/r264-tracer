@@ -417,8 +417,8 @@ pub(crate) fn residual_block(
     for (i, level) in levels[..total].iter_mut().enumerate().skip(trailing_ones) {
         let prefix = r.peek32().leading_zeros();
         // Prefixes above 15 only occur with large levels in High profiles;
-        // 21 is enough for any level that fits in 18 bits.
-        if prefix > 21 {
+        // 25 is enough for any level that fits in 22 bits.
+        if prefix > 25 {
             return Err(Error::Invalid("level_prefix"));
         }
         #[cfg(test)]

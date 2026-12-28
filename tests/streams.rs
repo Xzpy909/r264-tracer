@@ -16,7 +16,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 40] = [
+const STREAMS: [(&str, &[u8], &str); 43] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -67,6 +67,10 @@ const STREAMS: [(&str, &[u8], &str); 40] = [
     stream!("lossless-rgb"),
     stream!("random-high10-444"),
     stream!("random-pairs-lossless-444"),
+    // 12 and 14 bits per sample.
+    stream!("random-fields-high14"),
+    stream!("random-pairs-high12-422"),
+    stream!("random-pairs-high14-444"),
     // Without key frames after the first.
     stream!("refresh"),
     // With a description of its colours.

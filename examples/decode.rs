@@ -4,7 +4,7 @@
 //! Most video is 4:2:0 with 8 bits, which FFmpeg calls `yuv420p`. Above 8 bits,
 //! each sample takes two bytes, low byte first: `yuv420p10le`. With 4:2:2 chroma
 //! it is `yuv422p` or `yuv422p10le`, with 4:4:4 `yuv444p` or `yuv444p10le`, and
-//! RGB is `gbrp` or `gbrp10le`.
+//! RGB is `gbrp` or `gbrp10le`. For 12 or 14 bits, put that in place of the 10.
 //!
 //! ```sh
 //! cargo run --release --example decode -- clip.h264 clip.yuv

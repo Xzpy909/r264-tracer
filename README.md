@@ -15,7 +15,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
-| Pictures | 4:2:0, 4:2:2, 4:4:4, RGB or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
+| Pictures | 4:2:0, 4:2:2, 4:4:4, RGB or black-and-white, 8 to 14 bits per sample, with I, P and B slices |
 | Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -29,10 +29,10 @@ from the public specification (ITU-T H.264). There is no encoder.
 
 That covers all of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
 which is what **most video files** contain, also many from professional cameras.
-Of the High 4:4:4 Predictive profile, which some screen recorders use, everything
-up to 10 bits per sample is there except separately coded colour planes. What is
-missing is reported as `Error::Unsupported`. All parameter sets and slice headers are parsed already,
-also for features that are not decoded.
+Of the High 4:4:4 Predictive profile, which some screen recorders use,
+everything is there except separately coded colour planes. What is missing is
+reported as `Error::Unsupported`. All parameter sets and slice headers are
+parsed already, also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. If the stream has a redundant slice for a lost one, that takes
@@ -63,7 +63,7 @@ frames that refresh the picture bit by bit.
 10. **4:4:4 and RGB** (done): 4:4:4 chroma with 8 to 10 bits, also lossless.
 11. **Captions and clean starts** (done): captions and other SEI messages, and knowing
     when the picture is clean again after a start without a key frame.
-12. **High bit depths**: 11 to 14 bits per sample.
+12. **High bit depths** (done): 11 to 14 bits per sample.
 13. **3D video**: the second view of MVC streams.
 14. **Scalable video**: the enhancement layers of SVC streams.
 15. **Very long term**: what hardly any files use, namely separately coded
@@ -89,7 +89,7 @@ decoder.flush();
 // Take the last frame with `next_frame()`.
 ```
 
-`to_i420` always gives 4:2:0 with 8 bits per sample. Video with 9 or 10 bits is
+`to_i420` always gives 4:2:0 with 8 bits per sample. Video with more bits is
 rounded to that; `Frame::to_i420_16` and `Frame::rows_16` give all of them. Of
 4:2:2 video, both `to_i420` functions average every two rows of chroma, and of
 4:4:4 video every two columns as well.
@@ -178,6 +178,8 @@ downloaded first. All that use only supported features match: 133 of the 135 in
 the main set and 55 of the 69 in the High profile set. The two others in the main
 set use SP slices. The other 14 in the High profile set, and 14 more for the
 High 10 and High 4:2:2 profiles, come without decoded frames, and match FFmpeg.
+So do 11 of the 24 streams with 4:4:4 chroma, which have 14 bits per sample. The
+other 13 have separately coded colour planes.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:

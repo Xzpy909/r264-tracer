@@ -246,7 +246,7 @@ impl<'a> Cabac<'a> {
         while self.bypass() {
             value += 1 << k;
             k += 1;
-            if k > 18 {
+            if k > 22 {
                 return Err(Error::Invalid("Exp-Golomb suffix"));
             }
         }

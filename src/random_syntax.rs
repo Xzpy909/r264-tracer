@@ -363,8 +363,9 @@ impl<'a> Generator<'a> {
             _ => (true, true),
         };
         // FFmpeg wants the same for luma and chroma.
-        let bit_depth = match random.below(4) {
-            n @ (1 | 2) if is_high => 8 + n as u32,
+        // It does not have 11 and 13 bits.
+        let bit_depth = match random.below(8) {
+            n if is_high => [8, 8, 8, 9, 9, 10, 12, 14][n as usize],
             _ => 8,
         };
         let chroma_format = match random.below(7) {
@@ -375,7 +376,7 @@ impl<'a> Generator<'a> {
         };
         let is_lossless = is_high && random.below(3) == 0;
         let profile = match (is_main, is_high) {
-            (_, true) if is_lossless || chroma_format == 3 => 244,
+            (_, true) if is_lossless || chroma_format == 3 || bit_depth > 10 => 244,
             (_, true) if chroma_format == 2 => 122,
             (_, true) if bit_depth > 8 => 110,
             (_, true) => 100,

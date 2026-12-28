@@ -73,7 +73,7 @@ impl Display {
 ///
 /// Most video is 4:2:0 with 8 bits per sample. The High 10 and High 4:2:2
 /// profiles have up to 10 bits, and the latter also has 4:2:2. High 4:4:4
-/// Predictive has 4:4:4 and RGB as well.
+/// Predictive has up to 14 bits, and 4:4:4 and RGB as well.
 /// [`Frame::to_i420`] always gives 4:2:0 with 8 bits. To get all there is, use
 /// [`Frame::rows`] for 8-bit frames and [`Frame::rows_16`] for others.
 #[derive(Clone)]
@@ -190,7 +190,7 @@ impl Frame {
         self.picture.format.chroma
     }
 
-    /// Bits per sample of a plane: 8, 9 or 10. Luma and chroma can differ.
+    /// Bits per sample of a plane: 8 to 14. Luma and chroma can differ.
     pub fn bit_depth(&self, plane: usize) -> u8 {
         self.picture.format.depth(plane)
     }
