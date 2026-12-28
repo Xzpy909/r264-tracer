@@ -8,6 +8,7 @@ use crate::dpb::{OrderCount, Reference};
 use crate::inter::MotionVector;
 use crate::pps::Pps;
 use crate::sample::{Format, Planes, grey, with_planes};
+use crate::sei::PictureTiming;
 use crate::shared::{Outcome, Publisher, SharedPicture};
 use crate::slice::SliceHeader;
 use crate::sps::Sps;
@@ -118,6 +119,7 @@ pub(crate) struct Picture {
     pub order_count: OrderCount,
     /// For the user.
     pub timestamp: Option<i64>,
+    pub timing: Option<PictureTiming>,
     pub width_in_mbs: usize,
     /// Whether macroblocks come in pairs, one above the other, that can be
     /// field or frame macroblocks (`MbaffFrameFlag`).
@@ -150,6 +152,7 @@ impl Picture {
         order_count: OrderCount,
         in_chunks: bool,
         timestamp: Option<i64>,
+        timing: Option<PictureTiming>,
     ) -> Picture {
         let width_in_mbs = sps.pic_width_in_mbs as usize;
         let is_field = first_header.field_pic_flag;
@@ -165,6 +168,7 @@ impl Picture {
             first_header,
             order_count,
             timestamp,
+            timing,
             width_in_mbs,
             has_pairs,
             format,

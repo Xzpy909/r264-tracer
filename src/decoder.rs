@@ -9,6 +9,7 @@ use crate::nal::{self, AvcConfig, NalType, NalUnit};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::sample::MAX_BIT_DEPTH;
+use crate::sei::RawTiming;
 use crate::shared::{Publisher, SharedPicture};
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
@@ -28,6 +29,7 @@ pub struct Decoder {
     pub(crate) dpb: Dpb,
     /// For the next picture.
     timestamp: Option<i64>,
+    timing: Option<RawTiming>,
     /// Bytes of the length before each NAL unit of a sample.
     length_size: usize,
     pool: Option<Pool>,
@@ -52,6 +54,7 @@ impl Decoder {
             half: None,
             dpb: Dpb::default(),
             timestamp: None,
+            timing: None,
             length_size: 4,
             pool: None,
             in_progress: VecDeque::new(),
@@ -103,11 +106,15 @@ impl Decoder {
                 Ok(())
             }
             // These start a new access unit (clause 7.4.1.2.3).
-            NalType::AccessUnitDelimiter
-            | NalType::Sei
-            | NalType::EndOfSequence
-            | NalType::EndOfStream => {
+            NalType::AccessUnitDelimiter | NalType::EndOfSequence | NalType::EndOfStream => {
                 self.finish_picture();
+                self.timing = None;
+                Ok(())
+            }
+            // So does this. Decoding can do without it if it is damaged.
+            NalType::Sei => {
+                self.finish_picture();
+                self.timing = RawTiming::find(&nal.rbsp).or(self.timing.take());
                 Ok(())
             }
             NalType::Filler | NalType::Other(_) => Ok(()),
@@ -134,6 +141,7 @@ impl Decoder {
     /// with the next one. If there are several, this returns the first.
     pub fn decode_sample(&mut self, data: &[u8], timestamp: Option<i64>) -> Result<()> {
         self.finish_picture();
+        self.timing = None;
         self.set_timestamp(timestamp);
         let mut result = Ok(());
         for unit in nal::length_prefixed_units(data, self.length_size) {
@@ -158,6 +166,7 @@ impl Decoder {
         self.half = None;
         self.dpb = Dpb::default();
         self.timestamp = None;
+        self.timing = None;
     }
 
     /// Takes the next frame in output order.
@@ -188,6 +197,7 @@ impl Decoder {
         let header = picture.first_header.clone();
         let order_count = picture.order_count;
         let timestamp = picture.timestamp;
+        let timing = picture.timing;
         let shared = picture.shared();
         let references = self.dpb.nearest(&header, order_count);
         let can_conceal = !references.is_empty();
@@ -227,6 +237,7 @@ impl Decoder {
             frame: frame.unwrap_or(shared),
             show,
             timestamp,
+            timing,
         };
         self.dpb.finish_picture(&sps, &header, order_count, decoded);
         self.half = next_half;
@@ -287,12 +298,14 @@ impl Decoder {
         }
         let picture = self.picture.get_or_insert_with(|| {
             let order_count = self.dpb.start_picture(&sps, &header);
+            let timing = self.timing.take();
             Picture::new(
                 sps.clone(),
                 header.clone(),
                 order_count,
                 self.pool.is_some(),
                 self.timestamp,
+                timing.and_then(|timing| timing.read(sps.vui.as_ref())),
             )
         });
         // Without threads, all that comes before a copy is decoded already.

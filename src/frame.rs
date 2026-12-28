@@ -1,9 +1,10 @@
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::sample::Sample;
 use crate::shared::SharedPicture;
-use crate::sps::Crop;
+use crate::sps::{ColourDescription, Crop, Sps};
 
 /// How many samples Cb and Cr have.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,6 +16,51 @@ pub enum ChromaFormat {
     Yuv420,
     /// 4:2:2: half as many as luma in each row, in as many rows.
     Yuv422,
+}
+
+/// Whether the rows of a frame belong to one moment or to two.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scan {
+    /// All rows belong together.
+    #[default]
+    Progressive,
+    /// Interlaced: every other row is from half a frame later. The first row
+    /// is one of the earlier ones.
+    TopFieldFirst,
+    /// Interlaced, and the first row is one of the later ones.
+    BottomFieldFirst,
+}
+
+impl Scan {
+    /// Corrects which field comes first, given the picture order count of both.
+    pub(crate) fn in_order(self, top: i32, bottom: i32) -> Scan {
+        match (self, top.cmp(&bottom)) {
+            (Scan::Progressive, _) | (_, Ordering::Equal) => self,
+            (_, Ordering::Less) => Scan::TopFieldFirst,
+            (_, Ordering::Greater) => Scan::BottomFieldFirst,
+        }
+    }
+}
+
+/// What a player needs to know to show a frame, besides the samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Display {
+    sample_aspect_ratio: Option<(u16, u16)>,
+    colour_description: Option<ColourDescription>,
+    is_full_range: bool,
+    pub scan: Scan,
+}
+
+impl Display {
+    pub fn new(sps: &Sps, scan: Scan) -> Display {
+        let vui = sps.vui.as_ref();
+        Display {
+            sample_aspect_ratio: vui.and_then(|vui| vui.sample_aspect_ratio),
+            colour_description: vui.and_then(|vui| vui.colour_description),
+            is_full_range: vui.is_some_and(|vui| vui.video_full_range_flag),
+            scan,
+        }
+    }
 }
 
 /// A decoded frame: planes in the order Y, Cb, Cr. Cb and Cr of black-and-white
@@ -30,12 +76,14 @@ pub struct Frame {
     pub(crate) picture: Arc<SharedPicture>,
     pub(crate) crop: Crop,
     pub(crate) timestamp: Option<i64>,
+    pub(crate) display: Display,
 }
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Frame) -> bool {
         (self.width(), self.height()) == (other.width(), other.height())
             && self.timestamp == other.timestamp
+            && self.display == other.display
             && self.picture.format == other.picture.format
             && self.picture.outcome() == other.picture.outcome()
             && (0..3).all(|plane| match self.is_eight_bit() {
@@ -54,6 +102,7 @@ impl fmt::Debug for Frame {
             .field("height", &self.height())
             .field("chroma_format", &self.chroma_format())
             .field("bit_depth", &self.bit_depth(0))
+            .field("scan", &self.scan())
             .field("missing_macroblocks", &self.missing_macroblocks())
             .field("is_damaged", &self.is_damaged())
             .finish_non_exhaustive()
@@ -76,6 +125,37 @@ impl Frame {
     /// frame.
     pub fn timestamp(&self) -> Option<i64> {
         self.timestamp
+    }
+
+    /// Width and height of a sample, such as (4, 3) if the picture is to be
+    /// shown a third wider than it is stored. `None` if the stream does not
+    /// tell, which mostly means that they are the same.
+    ///
+    /// A file can have a ratio of its own, which then counts.
+    pub fn sample_aspect_ratio(&self) -> Option<(u16, u16)> {
+        self.display.sample_aspect_ratio
+    }
+
+    /// Which colours the samples stand for, or `None` if the stream does not
+    /// tell. Players then mostly take BT.709 for HD video and BT.601 for
+    /// smaller pictures.
+    pub fn colour_description(&self) -> Option<ColourDescription> {
+        self.display.colour_description
+    }
+
+    /// Whether samples use all values. With 8 bits that is 0 to 255. If not,
+    /// which is usual, black is 16 and white 235, and Cb and Cr go from 16 to
+    /// 240. With 10 bits all of these limits are four times as high.
+    pub fn is_full_range(&self) -> bool {
+        self.display.is_full_range
+    }
+
+    /// Whether the frame is interlaced, and which of its fields comes first.
+    ///
+    /// Not all streams tell. Frames that were coded with fields count as
+    /// interlaced then, although their content may not be.
+    pub fn scan(&self) -> Scan {
+        self.display.scan
     }
 
     /// Width and height of a plane: 0 for Y, 1 for Cb, 2 for Cr.

@@ -27,6 +27,7 @@ encode high10-422 10 "testsrc2=size=150x88:rate=5,format=yuv422p10le,crop=150:87
 encode interlaced-422 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 32 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high422 yuv422p
 encode lossless 6 "testsrc2=size=70x54:rate=5" 0 keyint=6:bframes=2:b-adapt=0:ref=2:slices=2:partitions=all:direct=spatial:weightp=2 high444
 encode lossless-high10-422 4 "testsrc2=size=64x56:rate=10,tinterlace=interleave_top" 0 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high444 yuv422p10le
+encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:fullrange=on main
 
 for stream in *.h264; do
     # FFmpeg has no slice groups. These checksums are of what OpenH264 makes of
@@ -40,6 +41,8 @@ for stream in *.h264; do
     *high10-422*) format=yuv422p10le ;;
     *422*) format=yuv422p ;;
     *high10*) format=yuv420p10le ;;
+    # Any other would make it convert from full range.
+    display*) format=yuvj420p ;;
     esac
     # The assembly code rounds large scaling factors differently.
     ffmpeg -v error -y -cpuflags 0 -i "$stream" -vf "$filter" -fps_mode passthrough -pix_fmt $format \

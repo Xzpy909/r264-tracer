@@ -11,6 +11,8 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
+use r264_tracer::{Scan, nal};
+
 const SOURCES: [&str; 4] = [
     "testsrc2=size=176x144:rate=5",
     "mandelbrot=size=208x112:rate=5:start_scale=0.5",
@@ -294,4 +296,173 @@ fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path
         panic!("{case}: first difference at byte {at}");
     }
     assert_eq!(ours.len(), output.stdout.len(), "{case}");
+}
+
+/// What a frame says about how to show it.
+#[derive(Debug, PartialEq)]
+struct Shown {
+    scan: Scan,
+    sample_aspect_ratio: (u16, u16),
+    is_full_range: bool,
+    /// Primaries, transfer and matrix.
+    colours: [u8; 3],
+}
+
+#[test]
+#[ignore = "needs ffmpeg with libx264"]
+fn display_information_matches_ffmpeg() {
+    let path = std::env::temp_dir().join(format!("r264-display-{}.h264", std::process::id()));
+    let mut random = 1u32;
+    let mut random = |n: u32| {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (random >> 16) % n
+    };
+    let colours = "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:fullrange=on";
+    let old_colours = "colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m";
+    let limit = "nal-hrd=vbr:vbv-maxrate=500:vbv-bufsize=500";
+    for (ratio, options, changes_timing) in [
+        ("1", "bframes=1", false),
+        ("40/33", colours, false),
+        ("7/5", &format!("tff=1:{old_colours}"), false),
+        ("16/11", &format!("bff=1:{limit}"), false),
+        ("0", "fake-interlaced=1:bframes=2", false),
+        ("1", &format!("pic-struct=1:{limit}"), false),
+        ("1", "pic-struct=1:bframes=2:b-adapt=0", true),
+        ("1", "fake-interlaced=1:pic-struct=1:bframes=0", true),
+        ("1", "tff=1:bframes=2:b-adapt=0", true),
+        ("1", "bff=1:bframes=0", true),
+    ] {
+        // Without this, FFmpeg tells x264 that the bottom field comes first.
+        let field = if options.contains("tff=1") {
+            "tff"
+        } else {
+            "bff"
+        };
+        let source = format!("testsrc2=size=96x64:rate=25,setsar={ratio},setfield={field}");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(source)
+            .args(["-frames:v", "60"])
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-b:v", "300k"])
+            .args(["-x264-params", options, "-f", "h264"])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg should be installed");
+        assert!(status.success(), "{options}");
+        let mut stream = std::fs::read(&path).unwrap();
+        if changes_timing {
+            let is_fields = options.contains("ff=1");
+            let mut changed = Vec::new();
+            for unit in nal::annex_b_units(&stream) {
+                changed.extend([0, 0, 0, 1]);
+                // x264 puts each message into a NAL unit of its own.
+                if unit.starts_with(&[6, 1]) {
+                    changed.extend(picture_timing(options, is_fields, &mut random));
+                } else {
+                    changed.extend(unit);
+                }
+            }
+            std::fs::write(&path, &changed).unwrap();
+            stream = changed;
+        }
+        let expected = ffmpeg_shows(&path);
+        let ours: Vec<_> = common::decode(&stream)
+            .iter()
+            .map(|frame| Shown {
+                scan: frame.scan(),
+                sample_aspect_ratio: frame.sample_aspect_ratio().unwrap_or((1, 1)),
+                is_full_range: frame.is_full_range(),
+                colours: frame.colour_description().map_or([2; 3], |colours| {
+                    [
+                        colours.colour_primaries,
+                        colours.transfer_characteristics,
+                        colours.matrix_coefficients,
+                    ]
+                }),
+            })
+            .collect();
+        assert_eq!(ours.len(), 60, "{options}");
+        // Otherwise the messages were not used at all.
+        let is_mixed = ours.iter().any(|shown| shown.scan != ours[0].scan);
+        assert_eq!(is_mixed, changes_timing, "{options}");
+        for (i, (ours, expected)) in ours.iter().zip(&expected).enumerate() {
+            assert_eq!(ours, expected, "{options}, frame {i}");
+        }
+        assert_eq!(ours.len(), expected.len(), "{options}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A SEI NAL unit with a random picture timing message, for streams without
+/// parameters of the hypothetical reference decoder.
+fn picture_timing(options: &str, is_fields: bool, random: &mut impl FnMut(u32) -> u32) -> Vec<u8> {
+    let in_order = if options.contains("bff=1") { 4 } else { 3 };
+    let pic_struct = match is_fields {
+        true => [0, in_order, in_order, in_order + 2][random(4) as usize],
+        false => [0, 3, 3, 4, 4, 5, 6, 7, 8][random(9) as usize],
+    };
+    let timestamps = [1, 0, 0, 2, 2, 3, 3, 2, 3][pic_struct as usize];
+    let mut bits = format!("{pic_struct:04b}");
+    for _ in 0..timestamps {
+        // FFmpeg does not look at the timestamps of the other kinds. For whole
+        // frames that are interlaced, it takes the bottom field for the first.
+        if pic_struct == 0 || pic_struct > 4 || random(2) == 0 {
+            bits.push('0');
+            continue;
+        }
+        bits += &format!("1{:02b}{:06b}1{:010b}", random(3), 1, random(1024));
+        bits += &format!("{:017b}{:024b}", 1 + random(1000), 1 + random(1000));
+    }
+    if bits.len() % 8 != 0 {
+        bits.push('1');
+    }
+    let byte = |bits: &[u8]| (0..8).fold(0, |b, i| b << 1 | u8::from(bits.get(i) == Some(&b'1')));
+    let payload: Vec<u8> = bits.as_bytes().chunks(8).map(byte).collect();
+    let mut unit = vec![6, 1, payload.len() as u8];
+    for byte in payload.into_iter().chain([0x80]) {
+        if byte <= 3 && unit.ends_with(&[0, 0]) {
+            unit.push(3);
+        }
+        unit.push(byte);
+    }
+    unit
+}
+
+/// The same from FFmpeg.
+fn ffmpeg_shows(path: &Path) -> Vec<Shown> {
+    let output = Command::new("ffprobe")
+        .args(["-v", "error", "-threads", "1", "-show_frames"])
+        .args(["-select_streams", "v", "-of", "compact"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let frames = text.lines().filter(|line| line.starts_with("frame"));
+    frames
+        .map(|line| {
+            let get = |name: &str| {
+                let mut fields = line.split('|').filter_map(|field| field.split_once('='));
+                fields.find(|field| field.0 == name).map_or("", |f| f.1)
+            };
+            let code = |name: &str| match get(name) {
+                "bt2020" | "bt2020nc" => 9,
+                "smpte2084" => 16,
+                "smpte170m" => 6,
+                "unknown" | "" => 2,
+                other => panic!("{other}"),
+            };
+            let ratio = get("sample_aspect_ratio").split_once(':');
+            let ratio = ratio.map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()));
+            Shown {
+                scan: match (get("interlaced_frame"), get("top_field_first")) {
+                    ("0", _) => Scan::Progressive,
+                    (_, "1") => Scan::TopFieldFirst,
+                    _ => Scan::BottomFieldFirst,
+                },
+                sample_aspect_ratio: ratio.unwrap_or((1, 1)),
+                is_full_range: get("color_range") == "pc",
+                colours: ["color_primaries", "color_transfer", "color_space"].map(code),
+            }
+        })
+        .collect()
 }
