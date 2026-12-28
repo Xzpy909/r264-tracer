@@ -27,14 +27,17 @@ pub enum NalType {
     EndOfStream,
     /// Filler data.
     Filler,
-    /// What an MVC stream says about the slice that follows, which is one of the
-    /// first view.
+    /// What an MVC or SVC stream says about the slice that follows, which is one
+    /// of the first view or the lowest layer.
     Prefix,
-    /// Sequence parameter set for the other views of an MVC stream.
+    /// Sequence parameter set for the other views of an MVC stream or the other
+    /// layers of an SVC stream.
     SubsetSps,
     /// Slice of another view than the first one (MVC).
     ViewSlice,
-    /// Any other type, including extensions such as SVC.
+    /// Slice of another layer than the lowest one (SVC).
+    LayerSlice,
+    /// Any other type.
     Other(u8),
 }
 
@@ -69,6 +72,51 @@ impl ViewHeader {
     }
 }
 
+/// The longer header that slices have in SVC streams (clause G.7.3.1.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(missing_docs)] // Fields are named after the syntax elements.
+pub struct LayerHeader {
+    /// Whether the slice belongs to an IDR picture.
+    pub idr: bool,
+    pub priority_id: u8,
+    /// Whether nothing is predicted from lower layers.
+    pub no_inter_layer_pred_flag: bool,
+    /// Pictures with another one have another size, or stand for a larger step
+    /// in quality.
+    pub dependency_id: u8,
+    /// Which refinement of a picture the slice belongs to, from 0.
+    pub quality_id: u8,
+    pub temporal_id: u8,
+    pub use_ref_base_pic_flag: bool,
+    pub discardable_flag: bool,
+    pub output_flag: bool,
+}
+
+impl LayerHeader {
+    /// Reads the three bytes after the first. MVC streams have something else
+    /// there.
+    fn parse(bytes: [u8; 3]) -> Option<LayerHeader> {
+        let [first, second, third] = bytes;
+        let is_svc = first & 0x80 != 0;
+        is_svc.then_some(LayerHeader {
+            idr: first & 0x40 != 0,
+            priority_id: first & 0x3f,
+            no_inter_layer_pred_flag: second & 0x80 != 0,
+            dependency_id: second >> 4 & 7,
+            quality_id: second & 15,
+            temporal_id: third >> 5,
+            use_ref_base_pic_flag: third & 16 != 0,
+            discardable_flag: third & 8 != 0,
+            output_flag: third & 4 != 0,
+        })
+    }
+
+    /// `DQId`, which rises from layer to layer in a picture.
+    pub(crate) fn number(&self) -> u8 {
+        self.dependency_id << 4 | self.quality_id
+    }
+}
+
 /// A NAL unit with its header decoded and its payload unpacked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NalUnit {
@@ -78,6 +126,8 @@ pub struct NalUnit {
     pub kind: NalType,
     /// For [`NalType::Prefix`] and [`NalType::ViewSlice`].
     pub view: Option<ViewHeader>,
+    /// For [`NalType::Prefix`] and [`NalType::LayerSlice`].
+    pub layer: Option<LayerHeader>,
     /// The payload without emulation prevention bytes.
     pub rbsp: Vec<u8>,
 }
@@ -90,10 +140,12 @@ impl NalUnit {
             return Err(Error::Invalid("forbidden_zero_bit"));
         }
         let mut view = None;
+        let mut layer = None;
         let mut payload = payload;
         if let 14 | 20 = header & 0x1f {
             let (extension, rest) = payload.split_first_chunk().ok_or(Error::UnexpectedEnd)?;
             view = ViewHeader::parse(*extension);
+            layer = LayerHeader::parse(*extension);
             payload = rest;
         }
         let kind = match header & 0x1f {
@@ -107,15 +159,17 @@ impl NalUnit {
             10 => NalType::EndOfSequence,
             11 => NalType::EndOfStream,
             12 => NalType::Filler,
-            14 if view.is_some() => NalType::Prefix,
+            14 => NalType::Prefix,
             15 => NalType::SubsetSps,
             20 if view.is_some() => NalType::ViewSlice,
+            20 => NalType::LayerSlice,
             other => NalType::Other(other),
         };
         Ok(NalUnit {
             ref_idc: (header >> 5) & 3,
             kind,
             view,
+            layer,
             rbsp: unescape(payload),
         })
     }
@@ -311,7 +365,7 @@ mod tests {
         assert_eq!(unit.rbsp, [0xaa]);
         // SVC, and a header that is cut off.
         let unit = NalUnit::parse(&[0x74, 0xc0, 0x00, 0x87, 0xaa]).unwrap();
-        assert_eq!((unit.kind, unit.view), (NalType::Other(20), None));
+        assert_eq!((unit.kind, unit.view), (NalType::LayerSlice, None));
         assert!(NalUnit::parse(&[0x74, 0x40, 0x00]).is_err());
         assert!(NalUnit::parse(&[0x80]).is_err());
         assert!(NalUnit::parse(&[]).is_err());

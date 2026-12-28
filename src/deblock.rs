@@ -3,7 +3,7 @@
 use std::ops::{Add, BitAnd, BitOr, Neg, Not, Shl, Shr, Sub};
 
 use crate::frame::ChromaFormat;
-use crate::picture::{Macroblock, Picture, SliceInfo};
+use crate::picture::{Kind, Macroblock, Picture, SliceInfo};
 use crate::sample::{Sample, with_planes};
 use crate::transform::chroma_qp;
 
@@ -66,11 +66,52 @@ const TC0: [[u8; 3]; 36] = [
 /// This changes up to three lines above the row, or in each field above the two
 /// rows, and none below.
 pub(crate) fn deblock_rows(picture: &mut Picture, row: usize) {
+    deblock_rows_with(picture, row, Rules::default());
+}
+
+fn deblock_rows_with(picture: &mut Picture, row: usize, rules: Rules) {
     let width = picture.width_in_mbs;
     for address in row * width..(row + 1) * width {
-        deblock_macroblock(picture, address);
+        deblock_macroblock(picture, address, rules);
         if picture.has_pairs {
-            deblock_macroblock(picture, address + width);
+            deblock_macroblock(picture, address + width, rules);
+        }
+    }
+}
+
+/// What is different in SVC streams (clause G.8.7). `total_coeff` of inter
+/// macroblocks then has to tell where their residual is not zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Rules {
+    /// Whether the picture is only filtered to predict a larger one from it, for
+    /// which nothing but intra macroblocks matters.
+    pub is_for_prediction: bool,
+    /// Whether macroblocks of kind [`Kind::IntraBase`] come from a smaller
+    /// picture, which was filtered before.
+    pub is_enlarged: bool,
+    /// Whether this is the second pass, for the edges between slices that waited
+    /// for all others.
+    is_second_pass: bool,
+}
+
+/// Filters a whole picture of an SVC stream.
+pub(crate) fn deblock_layer(picture: &mut Picture, rules: Rules) {
+    let step = 1 + usize::from(picture.has_pairs);
+    let rows = picture.macroblocks.len() / picture.width_in_mbs;
+    let has_second_pass = picture
+        .slices
+        .iter()
+        .any(|slice| matches!(slice.disable_deblocking_filter_idc, 3 | 6));
+    for is_second_pass in [false, true] {
+        if is_second_pass && !has_second_pass {
+            continue;
+        }
+        let rules = Rules {
+            is_second_pass,
+            ..rules
+        };
+        for row in (0..rows).step_by(step) {
+            deblock_rows_with(picture, row, rules);
         }
     }
 }
@@ -101,23 +142,29 @@ impl Side {
         info: SliceInfo,
         direction: usize,
         is_field: bool,
+        rules: Rules,
     ) -> Side {
         let width = picture.width_in_mbs;
         let current = &picture.macroblocks[address];
         let other = |address: usize| {
             let other = &picture.macroblocks[address];
             let is_same = other.slice? == current.slice?;
-            (is_same || info.disable_deblocking_filter_idc == 0).then_some(other)
+            let is_filtered = match info.disable_deblocking_filter_idc {
+                0 | 4 => true,
+                3 | 6 => is_same != rules.is_second_pass,
+                _ => is_same,
+            };
+            is_filtered.then_some(other)
         };
         let alike = |address: usize| {
             other(address).map(|other| Outer {
-                strengths: edge_strengths(other, current, direction, 0, is_field),
+                strengths: edge_strengths(other, current, direction, 0, is_field, rules),
                 qp: other.qp,
             })
         };
         let mixed = |address: usize, blocks: &dyn Fn(usize) -> (usize, usize)| {
             other(address).map(|other| Outer {
-                strengths: mixed_edge_strengths(other, current, direction, blocks),
+                strengths: mixed_edge_strengths(other, current, direction, blocks, rules),
                 qp: other.qp,
             })
         };
@@ -168,11 +215,15 @@ impl Side {
     }
 }
 
-fn deblock_macroblock(picture: &mut Picture, address: usize) {
+fn deblock_macroblock(picture: &mut Picture, address: usize, rules: Rules) {
     let current = &picture.macroblocks[address];
     let Some(slice) = current.slice else { return };
     let info = picture.slices[slice as usize];
-    if info.disable_deblocking_filter_idc == 1 {
+    let has_second_pass = matches!(info.disable_deblocking_filter_idc, 3 | 6);
+    if info.disable_deblocking_filter_idc == 1
+        || (rules.is_second_pass && !has_second_pass)
+        || (rules.is_for_prediction && !current.is_intra())
+    {
         return;
     }
     let in_field = current.is_field;
@@ -180,21 +231,30 @@ fn deblock_macroblock(picture: &mut Picture, address: usize) {
     let qp = current.qp;
     let transform_8x8 = current.transform_8x8;
     let is_422 = picture.format.chroma == ChromaFormat::Yuv422;
-    let sides = [0, 1].map(|direction| Side::new(picture, address, info, direction, is_field));
+    let sides =
+        [0, 1].map(|direction| Side::new(picture, address, info, direction, is_field, rules));
     // bS of each quarter of the inner edges in each direction.
     let mut inner = [[[0; 4]; 4]; 2];
     for (direction, strengths) in inner.iter_mut().enumerate() {
+        if rules.is_second_pass {
+            break;
+        }
         for (edge, strengths) in strengths.iter_mut().enumerate().skip(1) {
             // With the 8x8 transform, the others are not between transform
             // blocks of luma, but rows of chroma blocks in 4:2:2 meet there.
             let is_chroma_edge = direction == 1 && is_422;
             if !current.transform_8x8 || edge % 2 == 0 || is_chroma_edge {
-                *strengths = edge_strengths(current, current, direction, edge, is_field);
+                *strengths = edge_strengths(current, current, direction, edge, is_field, rules);
             }
         }
     }
 
-    for plane in 0..3 {
+    // The other values leave chroma alone.
+    let planes = match info.disable_deblocking_filter_idc {
+        0..4 => 3,
+        _ => 1,
+    };
+    for plane in 0..planes {
         let (width, height) = picture.format.macroblock_size(plane);
         let (origin, stride) = picture.lines_of(address, plane);
         let depth = picture.format.depth(plane);
@@ -278,7 +338,11 @@ fn mixed_edge_strengths(
     q: &Macroblock,
     direction: usize,
     blocks: &dyn Fn(usize) -> (usize, usize),
+    rules: Rules,
 ) -> [u8; 4] {
+    if let Some(special) = Special::new(p, q, rules) {
+        return special.strengths(p, q, direction == 0, blocks);
+    }
     if p.is_intra() || q.is_intra() {
         return [if direction == 0 { 4 } else { 3 }; 4];
     }
@@ -297,7 +361,15 @@ fn edge_strengths(
     direction: usize,
     edge: usize,
     is_field: bool,
+    rules: Rules,
 ) -> [u8; 4] {
+    if let Some(special) = Special::new(p, q, rules) {
+        let blocks = |i: usize| match direction {
+            0 => (i * 4 + (edge + 3) % 4, i * 4 + edge),
+            _ => ((edge + 3) % 4 * 4 + i, edge * 4 + i),
+        };
+        return special.strengths(p, q, direction == 0 || !is_field, &blocks);
+    }
     if p.is_intra() || q.is_intra() {
         let is_strong = edge == 0 && !(is_field && direction == 1);
         return [if is_strong { 4 } else { 3 }; 4];
@@ -330,6 +402,58 @@ fn edge_strengths(
         };
         differs.into()
     })
+}
+
+/// Edges for which SVC streams have rules of their own (clause G.8.7.4.3).
+enum Special {
+    /// Beside an inter macroblock, which has no samples yet.
+    WithoutSamples,
+    /// Between a macroblock from a smaller picture and another intra macroblock.
+    WithIntra,
+    WithInter,
+    BothEnlarged,
+}
+
+impl Special {
+    #[inline]
+    fn new(p: &Macroblock, q: &Macroblock, rules: Rules) -> Option<Special> {
+        if rules == Rules::default() {
+            return None;
+        }
+        if rules.is_for_prediction && !p.is_intra() {
+            return Some(Special::WithoutSamples);
+        }
+        let [is_p_enlarged, is_q_enlarged] =
+            [p, q].map(|mb| rules.is_enlarged && mb.kind == Kind::IntraBase);
+        match (is_p_enlarged, is_q_enlarged) {
+            (false, false) => None,
+            (true, true) => Some(Special::BothEnlarged),
+            _ if p.is_intra() && q.is_intra() => Some(Special::WithIntra),
+            _ => Some(Special::WithInter),
+        }
+    }
+
+    fn strengths(
+        self,
+        p: &Macroblock,
+        q: &Macroblock,
+        can_be_strong: bool,
+        blocks: &dyn Fn(usize) -> (usize, usize),
+    ) -> [u8; 4] {
+        let is_coded = |mb: &Macroblock, block: usize, is_inter: bool| {
+            mb.is_intra() != is_inter && has_levels(mb, block)
+        };
+        let any_coded = |i: usize, is_inter: bool| {
+            let (p_block, q_block) = blocks(i);
+            is_coded(p, p_block, is_inter) || is_coded(q, q_block, is_inter)
+        };
+        match self {
+            Special::WithoutSamples => [0; 4],
+            Special::WithIntra => [if can_be_strong { 4 } else { 3 }; 4],
+            Special::WithInter => std::array::from_fn(|i| 1 + u8::from(any_coded(i, true))),
+            Special::BothEnlarged => std::array::from_fn(|i| any_coded(i, false).into()),
+        }
+    }
 }
 
 /// Whether the transform block that a 4x4 block belongs to has levels.

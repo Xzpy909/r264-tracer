@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::cabac::{Cabac, Contexts, next_context, range_lps};
 use crate::cavlc::LONGEST_PREFIX;
-use crate::dpb::{Dpb, OtherViews, picture_number};
+use crate::dpb::{Dpb, OtherViews, Quality, picture_number};
 use crate::frame::ChromaFormat;
 use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalType, NalUnit};
@@ -746,8 +746,13 @@ impl<'a> Generator<'a> {
                 bits.se(self.random.below(13) as i32 - 6);
             }
             let (header, _) = self.parse(&kind, &bits, &pps);
-            let references =
-                dpb.reference_lists(&self.sps, &header, order_count, &OtherViews::default());
+            let references = dpb.reference_lists(
+                &self.sps,
+                &header,
+                order_count,
+                &OtherViews::default(),
+                Quality::Full,
+            );
             let context = SliceContext::new(&self.sps, &pps, &header, references, order_count);
             let fields = has_pairs.then(|| context.for_fields(order_count));
             let numbers: Vec<_> = units.iter().map(|unit| unit * step).collect();

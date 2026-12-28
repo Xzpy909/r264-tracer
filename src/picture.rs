@@ -27,6 +27,8 @@ pub(crate) enum Kind {
     Direct,
     /// P_Skip and B_Skip.
     Skipped,
+    /// I_BL: predicted from the intra macroblocks of a lower layer (SVC).
+    IntraBase,
 }
 
 /// What later macroblocks and the deblocking filter need to know about a
@@ -69,6 +71,12 @@ pub(crate) struct Macroblock {
     pub vector_differences: [[[u8; 2]; 16]; 2],
     /// Mask of the 8x8 blocks that use direct prediction.
     pub direct_blocks: u8,
+    /// Masks of those whose reference index is taken from a lower layer, for
+    /// each list.
+    pub inherited_blocks: [u8; 2],
+    /// `base_mode_flag`. Until a layer is complete, these are of kind
+    /// [`Kind::Inter`].
+    pub base_mode: bool,
 }
 
 impl Macroblock {
@@ -91,13 +99,15 @@ impl Macroblock {
             is_uniform: false,
             vector_differences: [[[0; 2]; 16]; 2],
             direct_blocks: 0,
+            inherited_blocks: [0; 2],
+            base_mode: false,
         }
     }
 
     pub fn is_intra(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Intra4x4 | Kind::Intra8x8 | Kind::Intra16x16 | Kind::Pcm
+            Kind::Intra4x4 | Kind::Intra8x8 | Kind::Intra16x16 | Kind::Pcm | Kind::IntraBase
         )
     }
 }
@@ -133,8 +143,13 @@ pub(crate) struct Picture {
     /// field macroblocks, the top field first, or frame macroblocks.
     pub macroblocks: Vec<Macroblock>,
     pub slices: Vec<SliceInfo>,
+    /// The macroblocks that later pictures get to see, if they are not the same.
+    /// Those of SVC streams have the motion of the lowest layer.
+    pub motion: Option<Vec<Macroblock>>,
     /// Of the missing pictures that others stood in for in prediction.
     pub damage: Damage,
+    /// See [`Picture::take_layer`].
+    incomplete_macroblocks: usize,
     /// The pictures it was predicted from.
     used: Vec<Arc<SharedPicture>>,
     publisher: Publisher,
@@ -178,6 +193,8 @@ impl Picture {
             planes: Planes::grey(count * 256, format),
             macroblocks: vec![Macroblock::new(None); count],
             slices: Vec::new(),
+            motion: None,
+            incomplete_macroblocks: 0,
             damage: Damage::NONE,
             used: Vec::new(),
             publisher: Publisher::new(Arc::new(shared), Damage::within(trust.number)),
@@ -232,6 +249,15 @@ impl Picture {
         }
         let (pair, width) = (number / 2, self.width_in_mbs);
         (pair / width * 2 + number % 2) * width + pair % width
+    }
+
+    /// The reverse of [`Picture::address`].
+    pub fn number(&self, address: usize) -> usize {
+        if !self.has_pairs {
+            return address;
+        }
+        let (x, y) = (address % self.width_in_mbs, address / self.width_in_mbs);
+        (y / 2 * self.width_in_mbs + x) * 2 + y % 2
     }
 
     /// Takes back macroblocks of an earlier slice from the one with a certain
@@ -322,6 +348,38 @@ impl Picture {
         self.complete_to = self.complete_to.filter(|&end| first <= end).map(|_| first);
     }
 
+    /// Takes over the contents of a picture that went through the deblocking filter
+    /// already. `incomplete_macroblocks` have only been decoded in part.
+    pub fn take_layer(&mut self, layer: Picture, incomplete_macroblocks: usize) {
+        self.inherit_damage(&layer);
+        self.planes = layer.planes;
+        self.macroblocks = layer.macroblocks;
+        self.slices = layer.slices;
+        self.incomplete_macroblocks = incomplete_macroblocks;
+        self.deblocked_rows = self.macroblocks.len() / self.width_in_mbs;
+    }
+
+    /// Counts the damage of another picture, and of those it was predicted from, for
+    /// this one as well.
+    pub fn inherit_damage(&mut self, other: &Picture) {
+        self.damage.add(other.damage);
+        self.used.extend(other.used.iter().cloned());
+    }
+
+    /// Takes note that something in the picture is lost.
+    pub fn mark_damaged(&mut self) {
+        self.damage.add(Damage::within(self.trust.number));
+    }
+
+    /// The damage of the picture and of those it was predicted from.
+    pub fn whole_damage(&self) -> Damage {
+        let mut damage = self.damage;
+        for picture in &self.used {
+            damage.add(picture.outcome().damage);
+        }
+        self.trust.judge(damage, !self.used.is_empty())
+    }
+
     /// Takes note that the current slice is decoded up to the macroblock with a
     /// certain number, and publishes rows that are finished.
     pub fn advance(&mut self, number: usize) {
@@ -350,27 +408,24 @@ impl Picture {
     /// Does what is left when all slices are decoded. `references` are the
     /// pictures that can be used for concealment.
     pub fn finish(mut self, references: &[Reference]) {
-        let missing_macroblocks = self
-            .macroblocks
-            .iter()
-            .filter(|mb| mb.slice.is_none())
-            .count();
+        let missing = self.macroblocks.iter().filter(|mb| mb.slice.is_none());
+        let missing_macroblocks = missing.count() + self.incomplete_macroblocks;
+        if missing_macroblocks > 0 {
+            self.mark_damaged();
+        }
         let rows = self.macroblocks.len() / self.width_in_mbs;
         for row in (self.deblocked_rows..rows).step_by(1 + usize::from(self.has_pairs)) {
             deblock::deblock_rows(&mut self, row);
         }
         conceal::conceal(&mut self, references);
-        self.publisher.publish_rest(self.planes, self.macroblocks);
-        let mut damage = self.damage;
-        if missing_macroblocks > 0 {
-            damage.add(Damage::within(self.trust.number));
-        }
-        for picture in &self.used {
-            damage.add(picture.outcome().damage);
-        }
+        let planes = std::mem::replace(&mut self.planes, Planes::Eight(Default::default()));
+        let motion = self.motion.take();
+        let macroblocks = motion.unwrap_or_else(|| std::mem::take(&mut self.macroblocks));
+        self.publisher.publish_rest(planes, macroblocks);
+        let damage = self.whole_damage();
         self.publisher.finish(Outcome {
             missing_macroblocks,
-            damage: self.trust.judge(damage, !self.used.is_empty()),
+            damage,
         });
     }
 }

@@ -73,7 +73,7 @@ pub(crate) fn limit(value: i32) -> i32 {
 
 /// Multiplies a level with a factor, which is in units of 2^-`fraction_bits`,
 /// and with 2^`shift`.
-fn scale_level(level: i32, scale: i32, shift: u8, fraction_bits: u8) -> i32 {
+pub(crate) fn scale_level(level: i32, scale: i32, shift: u8, fraction_bits: u8) -> i32 {
     #[cfg(test)]
     note_magnitude(level);
     // Even damaged levels have far less than 32 bits, so this has enough.
@@ -140,6 +140,11 @@ pub(crate) fn luma_dc(levels: &[i32; 16], scan: &Scan, scale: &Scale4x4, qp: u8)
     for (&level, &at) in levels.iter().zip(&scan.blocks_4x4) {
         c[at] = level;
     }
+    raster_luma_dc(c, scale, qp)
+}
+
+/// The same for levels that are in raster order already.
+pub(crate) fn raster_luma_dc(mut c: [i32; 16], scale: &Scale4x4, qp: u8) -> [i32; 16] {
     (0..4).for_each(|row| hadamard(&mut c, row * 4, 1));
     (0..4).for_each(|column| hadamard(&mut c, column, 4));
 
@@ -196,11 +201,17 @@ pub(crate) fn add_residual_4x4<S: Sample>(
 ) {
     #[cfg(test)]
     note_magnitude(block.iter().map(|c| c.abs()).sum::<i32>() + 32);
+    transform_4x4(block);
+    add(block, 4, plane, at, stride, depth);
+}
+
+/// Inverse 4x4 transform in place. The result is in units of 1/64.
+pub(crate) fn transform_4x4(block: &mut [i32; 16]) {
     if block[1..] == [0; 15] {
         // Common, and the transform would spread it evenly.
         let [dc, ..] = *block;
         block.fill(dc);
-        return add(block, 4, plane, at, stride, depth);
+        return;
     }
     let mut transform = |at: usize, step: usize| {
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| block[at + i * step]);
@@ -215,7 +226,6 @@ pub(crate) fn add_residual_4x4<S: Sample>(
     };
     (0..4).for_each(|row| transform(row * 4, 1));
     (0..4).for_each(|column| transform(column, 4));
-    add(block, 4, plane, at, stride, depth);
 }
 
 /// Inverse 8x8 transform (clause 8.5.13.2), added to the prediction.
@@ -228,6 +238,12 @@ pub(crate) fn add_residual_8x8<S: Sample>(
 ) {
     #[cfg(test)]
     note_magnitude(block.iter().map(|c| c.abs()).sum::<i32>() * 3 + 32);
+    transform_8x8(block);
+    add(block, 8, plane, at, stride, depth);
+}
+
+/// Inverse 8x8 transform in place. The result is in units of 1/64.
+pub(crate) fn transform_8x8(block: &mut [i32; 64]) {
     let mut transform = |at: usize, step: usize| {
         let d: [i32; 8] = std::array::from_fn(|i| block[at + i * step]);
         let e = [
@@ -254,7 +270,6 @@ pub(crate) fn add_residual_8x8<S: Sample>(
     };
     (0..8).for_each(|row| transform(row * 8, 1));
     (0..8).for_each(|column| transform(column, 8));
-    add(block, 8, plane, at, stride, depth);
 }
 
 /// Puts levels in raster order without scaling them. This is for lossless

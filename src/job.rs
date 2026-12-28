@@ -8,6 +8,7 @@ use std::thread::{self, JoinHandle};
 use crate::bits::BitReader;
 use crate::dpb::Reference;
 use crate::error::Result;
+use crate::layers::LayerJob;
 use crate::macroblock;
 use crate::picture::Picture;
 use crate::pps::Pps;
@@ -57,6 +58,8 @@ pub(crate) struct Job {
     /// If the picture is the second field of a frame: the frame and the first
     /// field.
     pub frame: Option<HalfFrame>,
+    /// Instead of slices, for SVC streams.
+    pub layers: Option<LayerJob>,
 }
 
 /// A frame of which only one field has arrived.
@@ -101,7 +104,11 @@ impl Job {
             slices,
             references,
             frame,
+            layers,
         } = self;
+        if let Some(layers) = layers {
+            layers.run(&mut picture);
+        }
         let starts: Vec<_> = slices
             .iter()
             .map(|slice| picture.start_of(&slice.header))

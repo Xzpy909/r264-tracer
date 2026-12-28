@@ -2,7 +2,7 @@
 //! 7.3.5.2) and deriving motion vectors (clause 8.4.1).
 
 use crate::dpb::{Reference, distance_scale, frame_of, reference_id};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::inter::{self, Area, Lines, MotionVector};
 use crate::macroblock::SliceDecoder;
 use crate::neighbours::Neighbours;
@@ -135,6 +135,12 @@ impl SliceDecoder<'_> {
         // Shape and lists of the partitions, unless there are four of 8x8.
         let large = match (self.context.is_b(), mb_type) {
             (false, 0..3) => Some((usize::from(mb_type), [L0; 2])),
+            (true, 0) if self.is_higher_layer() => {
+                current.kind = Kind::Direct;
+                current.direct_blocks = 0b1111;
+                self.layer_direct_motion(neighbours, current)?;
+                return Ok(self.context.direct_8x8_inference);
+            }
             (true, 0) => {
                 current.kind = Kind::Direct;
                 self.direct_motion(address, neighbours, current, 0b1111)?;
@@ -151,9 +157,16 @@ impl SliceDecoder<'_> {
         let mut allows_8x8 = true;
         if let Some((shape, lists)) = large {
             let partitions = LARGE_PARTITIONS[shape];
-            for list in 0..2 {
-                for (part, lists) in partitions.iter().zip(lists) {
-                    if lists >> list & 1 == 1 {
+            let inherited =
+                self.motion_flags(address, current.is_field, &lists[..partitions.len()])?;
+            for (list, inherited) in inherited.into_iter().enumerate() {
+                for (i, (part, lists)) in partitions.iter().zip(lists).enumerate() {
+                    if lists >> list & 1 == 0 {
+                        continue;
+                    }
+                    if inherited >> i & 1 == 1 {
+                        self.inherit_reference(current, list, *part)?;
+                    } else {
                         let index = self.ref_idx(neighbours, current, list, part.block_8x8())?;
                         self.set_reference(current, list, *part, index)?;
                     }
@@ -200,14 +213,19 @@ impl SliceDecoder<'_> {
                 (0, 0)
             };
         }
-        if current.direct_blocks != 0 {
+        let lists = types.map(|(_, lists)| lists);
+        let inherited = self.motion_flags(address, current.is_field, &lists)?;
+        let is_layer_direct = self.is_higher_layer() && current.direct_blocks != 0;
+        if current.direct_blocks != 0 && !is_layer_direct {
             // This only depends on other macroblocks, so it can come first.
             self.direct_motion(address, neighbours, current, current.direct_blocks)?;
         }
         let block = |i: usize| partition(i % 2 * 2, i / 2 * 2, 2, 2);
-        for list in 0..2 {
+        for (list, inherited) in inherited.into_iter().enumerate() {
             for (i, (_, lists)) in types.into_iter().enumerate() {
-                if lists >> list & 1 == 1 {
+                if inherited >> i & 1 == 1 {
+                    self.inherit_reference(current, list, block(i))?;
+                } else if lists >> list & 1 == 1 {
                     let index = if only_ref_0 {
                         0
                     } else {
@@ -217,9 +235,19 @@ impl SliceDecoder<'_> {
                 }
             }
         }
+        if is_layer_direct {
+            // These depend on the blocks before them.
+            let direct = current.direct_blocks;
+            for i in (0..4).filter(|i| direct >> i & 1 == 1) {
+                self.layer_direct_references(neighbours, current, block(i));
+            }
+        }
         for list in 0..2 {
             let mut done = 0;
             for (i, (shape, lists)) in types.into_iter().enumerate() {
+                if is_layer_direct && current.direct_blocks >> i & 1 == 1 {
+                    self.layer_direct_vector(neighbours, current, list, done, block(i));
+                }
                 if lists >> list & 1 == 0 {
                     mark_done(&mut done, block(i));
                     continue;
@@ -245,6 +273,10 @@ impl SliceDecoder<'_> {
         neighbours: &Neighbours,
         current: &mut Macroblock,
     ) -> Result<()> {
+        if self.context.is_b() && self.is_higher_layer() {
+            current.direct_blocks = 0b1111;
+            return self.layer_direct_motion(neighbours, current);
+        }
         if self.context.is_b() {
             self.direct_motion(address, neighbours, current, 0b1111)?;
             return self.predict_samples(address, current);
@@ -268,10 +300,85 @@ impl SliceDecoder<'_> {
         part: Partition,
         index: u8,
     ) -> Result<()> {
-        let id = self.context.reference(list, usize::from(index))?.id;
+        // In SVC streams, only the last layer needs the picture itself.
+        let id = match self.context.reference(list, usize::from(index)) {
+            Ok(reference) => reference.id,
+            Err(_) if self.layer.is_some() => 0,
+            Err(error) => return Err(error),
+        };
         part.fill_8x8(&mut current.ref_idx[list], index as i8);
         part.fill_8x8(&mut current.ref_ids[list], id);
         Ok(())
+    }
+
+    /// Takes the reference index of a partition from the lower layer.
+    fn inherit_reference(
+        &self,
+        current: &mut Macroblock,
+        list: usize,
+        part: Partition,
+    ) -> Result<()> {
+        let layer = self.layer.as_ref();
+        let index = layer.map_or(-1, |layer| layer.inherited.ref_idx[list][part.block_8x8()]);
+        let index = u8::try_from(index).map_err(|_| Error::Invalid("motion of the lower layer"))?;
+        self.set_reference(current, list, part, index)?;
+        let mut blocks = [0, 1, 2, 3].map(|i| current.inherited_blocks[list] >> i & 1);
+        part.fill_8x8(&mut blocks, 1);
+        current.inherited_blocks[list] = (0..4).map(|i| blocks[i] << i).sum();
+        Ok(())
+    }
+
+    /// Direct prediction in the higher layers of SVC streams, which only depends
+    /// on the neighbours (clause G.8.4.1.2).
+    fn layer_direct_motion(
+        &mut self,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+    ) -> Result<()> {
+        self.layer_direct_references(neighbours, current, WHOLE);
+        for list in 0..2 {
+            self.layer_direct_vector(neighbours, current, list, 0, WHOLE);
+        }
+        Ok(())
+    }
+
+    fn layer_direct_references(
+        &self,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+        part: Partition,
+    ) {
+        let mut done = 0;
+        for block in 0..part.block_8x8() {
+            mark_done(&mut done, partition(block % 2 * 2, block / 2 * 2, 2, 2));
+        }
+        let indices = [0, 1].map(|list| {
+            let motions = self.neighbour_motions(neighbours, current, list, done, part);
+            let indices = motions.iter().flatten().map(|(index, _)| *index);
+            indices.filter(|&index| index >= 0).min().unwrap_or(-1)
+        });
+        for list in 0..2 {
+            let index = if indices == [-1; 2] { 0 } else { indices[list] };
+            part.fill_8x8(&mut current.ref_idx[list], index);
+        }
+    }
+
+    fn layer_direct_vector(
+        &self,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+        list: usize,
+        done: u16,
+        part: Partition,
+    ) {
+        let index = current.ref_idx[list][part.block_8x8()];
+        if index >= 0 {
+            let motions = self.neighbour_motions(neighbours, current, list, done, part);
+            part.fill(
+                &mut current.vectors[list],
+                median_prediction(motions, index),
+            );
+        }
     }
 
     /// Reads the motion vector of a partition. `is_half` is set for 16x8 and
@@ -286,6 +393,7 @@ impl SliceDecoder<'_> {
         is_half: bool,
     ) -> Result<()> {
         let wanted = current.ref_idx[list][part.block_8x8()];
+        let is_inherited = current.inherited_blocks[list] >> part.block_8x8() & 1 == 1;
         let motions = self.neighbour_motions(neighbours, current, list, *done, part);
         let preferred = match (part.width, part.x, part.y) {
             _ if !is_half => None,
@@ -293,8 +401,9 @@ impl SliceDecoder<'_> {
             (4, _, _) | (_, 0, _) => motions[0],
             _ => motions[2],
         };
-        let predicted = match preferred {
-            Some((index, vector)) if index == wanted => vector,
+        let predicted = match (preferred, &self.layer) {
+            (_, Some(layer)) if is_inherited => layer.inherited.vectors[list][part.block()],
+            (Some((index, vector)), _) if index == wanted => vector,
             _ => median_prediction(motions, wanted),
         };
         let [x, y] = self.motion_vector_difference(neighbours, current, list, part.block())?;
@@ -473,8 +582,32 @@ impl SliceDecoder<'_> {
         Ok(())
     }
 
+    /// Finds the pictures that the reference indices of a macroblock stand for,
+    /// and predicts its samples from them.
+    pub(crate) fn predict_from_motion(
+        &mut self,
+        address: usize,
+        current: &mut Macroblock,
+    ) -> Result<()> {
+        for list in 0..2 {
+            for block in 0..4 {
+                if let Ok(index) = usize::try_from(current.ref_idx[list][block]) {
+                    current.ref_ids[list][block] = self.context.reference(list, index)?.id;
+                }
+            }
+        }
+        self.predict_samples(address, current)
+    }
+
     /// Predicts the samples of the macroblock from its motion data.
-    fn predict_samples(&mut self, address: usize, current: &mut Macroblock) -> Result<()> {
+    pub(crate) fn predict_samples(
+        &mut self,
+        address: usize,
+        current: &mut Macroblock,
+    ) -> Result<()> {
+        if self.layer.is_some() {
+            return Ok(());
+        }
         // Blocks with the same motion are predicted together.
         const BLOCKS_8X8: [[usize; 4]; 4] =
             [[0, 1, 4, 5], [2, 3, 6, 7], [8, 9, 12, 13], [10, 11, 14, 15]];

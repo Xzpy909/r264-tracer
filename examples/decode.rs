@@ -11,7 +11,8 @@
 //! ```
 //!
 //! With `--views` after that, the other views of 3D video go into files of their
-//! own, such as `clip.yuv.1` for view 1.
+//! own, such as `clip.yuv.1` for view 1. With `--layers`, all layers of scalable
+//! video are decoded and not only the basic one.
 
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::ffi::OsString;
@@ -23,15 +24,23 @@ use r264_tracer::{Decoder, Frame, nal};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (input, output, all_views) = match args.as_slice() {
-        [input, output] => (input, output, false),
-        [input, output, option] if option == "--views" => (input, output, true),
+    let mut decoder = Decoder::new();
+    let (input, output) = match args.as_slice() {
+        [input, output] => (input, output),
+        [input, output, option] if option == "--views" => {
+            decoder.decode_all_views(true);
+            (input, output)
+        }
+        [input, output, option] if option == "--layers" => {
+            decoder.decode_all_layers(true);
+            (input, output)
+        }
         _ => {
-            eprintln!("usage: decode <input.h264> <output.yuv> [--views]");
+            eprintln!("usage: decode <input.h264> <output.yuv> [--views | --layers]");
             return ExitCode::FAILURE;
         }
     };
-    match decode(input, output, all_views) {
+    match decode(decoder, input, output) {
         Ok((frames, errors)) => {
             eprintln!("{frames} frames, {errors} errors");
             if errors == 0 {
@@ -48,12 +57,10 @@ fn main() -> ExitCode {
 }
 
 /// Returns the number of frames and of errors.
-fn decode(input: &OsString, output: &OsString, all_views: bool) -> io::Result<(usize, usize)> {
+fn decode(mut decoder: Decoder, input: &OsString, output: &OsString) -> io::Result<(usize, usize)> {
     let stream = std::fs::read(input)?;
     let mut out = BufWriter::new(File::create(output)?);
     let mut other_views = BTreeMap::new();
-    let mut decoder = Decoder::new();
-    decoder.decode_all_views(all_views);
     let (mut frames, mut errors) = (0, 0);
     let mut drain = |decoder: &mut Decoder| -> io::Result<()> {
         while let Some(frame) = decoder.next_frame() {

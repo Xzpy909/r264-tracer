@@ -9,7 +9,9 @@
 //! and of the High 4:4:4 Predictive profile: 4:4:4 chroma, RGB, lossless video
 //! and up to 14 bits per sample, but no separately coded colour planes. Of 3D
 //! video in the Stereo High and Multiview High profiles, all views are decoded
-//! on request, see [`Decoder::decode_all_views`].
+//! on request, see [`Decoder::decode_all_views`]. So are all layers of scalable
+//! video in the Scalable Baseline and Scalable High profiles, see
+//! [`Decoder::decode_all_layers`].
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!
@@ -48,6 +50,7 @@ mod frame;
 mod inter;
 mod intra;
 mod job;
+mod layers;
 mod macroblock;
 mod motion;
 pub mod nal;

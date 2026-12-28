@@ -17,6 +17,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
 | Pictures | 4:2:0, 4:2:2, 4:4:4, RGB or black-and-white, 8 to 14 bits per sample, with I, P and B slices |
 | 3D video | All views of the Stereo High and Multiview High profiles (MVC), as on 3D Blu-ray, or only the first one |
+| Scalable video | All layers of the Scalable Baseline and Scalable High profiles (SVC), for the largest and best picture, or only the basic one |
 | Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -32,9 +33,11 @@ That covers all of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
 which is what **most video files** contain, also many from professional cameras.
 Of the High 4:4:4 Predictive profile, which some screen recorders use,
 everything is there except separately coded colour planes. The Stereo High and
-Multiview High profiles, for 3D video, are complete. What is missing is
-reported as `Error::Unsupported`. All parameter sets and slice headers are
-parsed already, also for features that are not decoded.
+Multiview High profiles, for 3D video, are complete, and so are the Scalable
+Baseline, Scalable High and Scalable High Intra profiles, which some video
+conferences and surveillance cameras use. What is missing is reported as
+`Error::Unsupported`. All parameter sets and slice headers are parsed already,
+also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. If the stream has a redundant slice for a lost one, that takes
@@ -67,7 +70,7 @@ frames that refresh the picture bit by bit.
     when the picture is clean again after a start without a key frame.
 12. **High bit depths** (done): 11 to 14 bits per sample.
 13. **3D video** (done): all views of MVC streams.
-14. **Scalable video**: the enhancement layers of SVC streams.
+14. **Scalable video** (done): the enhancement layers of SVC streams.
 15. **Very long term**: what hardly any files use, namely separately coded
     colour planes, alpha pictures, SP and SI slices, and data partitioning.
 
@@ -131,6 +134,16 @@ The first view is often the left one, but the stream does not have to say so. In
 an MP4 file the parameter sets of the other views are in an `mvcC` box, which goes
 to `Decoder::configure` after the first one.
 
+Scalable video has a small or coarse picture, and layers that make it larger,
+sharper or smoother. Without being asked, the decoder shows only the basic
+picture, which takes much less time. For the best one there is:
+
+```rust
+decoder.decode_all_layers(true);
+```
+
+Parts of a higher layer that are missing are filled in from the one below.
+
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:
 
@@ -156,7 +169,7 @@ cargo run --release --example decode -- clip.h264 clip.yuv
 ```
 
 With `--views` at the end, each other view goes into a file of its own, such as
-`clip.yuv.1`.
+`clip.yuv.1`. With `--layers`, all layers of scalable video are decoded.
 
 `Decoder::with_threads` decodes several pictures at once, with the same result.
 Four threads are two to three times as fast as none.
@@ -173,7 +186,8 @@ cargo run --release --example bench -- --threads 4 clip.h264
 `tests/data/generate.sh` from synthetic pictures, and the checksums are those
 of FFmpeg's decoder, or of OpenH264 for slice groups, which FFmpeg does not
 have. The streams with two views were made with the reference encoder of the ITU
-(JM 19.0), and their checksums are those of its decoder.
+(JM 19.0), and their checksums are those of its decoder. Those with several
+layers come from its program for scalable video (JSVM 9.19.15) in the same way.
 
 Larger tests run on request. Two compare with FFmpeg:
 
@@ -208,6 +222,10 @@ decoders of the ITU, JM and JMVC, because FFmpeg only decodes the first view. Al
 views match in the 24 streams that one of them can decode, which have 2 to 8
 views. The other three are outdated versions of streams in that set. There only
 the first view could be compared, and it matches.
+
+The 64 official streams with scalable video come with decoded frames for each of
+their layers, 159 in all, and every one matches. None of them is interlaced, so
+that was checked with streams made with JSVM.
 
 `tests/fuzz.rs` decodes damaged streams with overflow checks on, and fails if
 any of them causes a panic:
