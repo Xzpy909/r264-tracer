@@ -2,7 +2,7 @@
 # Makes the test streams in this directory from FFmpeg's synthetic sources,
 # and the CRC-32 of every frame as decoded by FFmpeg.
 # The random streams come from the test in src/random_syntax.rs
-# instead, and those with several views from another encoder, see below.
+# instead, and those with several views or layers from other encoders, see below.
 set -eu
 cd "$(dirname "$0")"
 
@@ -56,8 +56,28 @@ encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:t
 #                 NumberReferenceFrames=2 MbInterlace=1 DirectModeType=0
 # and always SearchRange=16 LevelIDC=21.
 
+# The scalable streams come from the ITU's JSVM 9.19.15 (`H264AVCEncoderLibTestStatic`),
+# and the checksums of their highest layer from its decoder. For fields that
+# program needs some repairs: it leaves out the field flags of the slices of
+# higher layers, scans their coefficients like those of frames, and writes both
+# fields of the lowest layer before those of the others. The units were put in the
+# right order afterwards. The pictures are, scaled to the size of each layer,
+#   testsrc2=size=768x640:rate=50,noise=alls=6:allf=t,rotate=0.01*n:c=gray
+#   mandelbrot=size=768x640:rate=50:start_scale=0.4:end_scale=0.1:end_pts=60,rotate=0.01*n:c=gray
+# with `tinterlace=interleave_top` for the interlaced layers. The main settings:
+#   layers-quality  96x64, GOPSize=4 CgsSnrRefinement=1 MGSVector0=4 MGSVector1=12
+#                   QP=36 and 34, IntraPeriod=8, SymbolMode=0 and 1
+#   layers-windows  64x96, 96x128 and 160x192, GOPSize=2 WeightedBiprediction=2
+#                   QP=37, 35 and 33, SliceMode=1 SliceArgument=16 in the lowest,
+#                   UseESS=2 with a window of 64x96 that moves, then UseESS=1
+#                   with one of 120x160 at 14,24
+#   layers-fields   80x96 and 160x192, GOPSize=2 QP=32 PAff=1, MbAff=1 in the
+#                   lowest, WeightedPrediction=1 WeightedBiprediction=1 SliceSkip=1
+#   layers-pairs    64x64 and 96x128, GOPSize=4 QP=38 MGSControl=2 SliceSkip=1,
+#                   MbAff=1 in the higher layer
+
 for stream in *.h264; do
-    case $stream in views*) continue ;; esac
+    case $stream in views* | layers*) continue ;; esac
     # FFmpeg has no slice groups. These checksums are of what OpenH264 makes of
     # the stream without its redundant slices.
     [ "$stream" = random-groups.h264 ] && continue

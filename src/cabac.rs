@@ -2,7 +2,7 @@
 //! residual blocks with it.
 
 use crate::bits::BitReader;
-use crate::cabac_tables::{CONTEXT_COUNT, CONTEXT_INIT, COPIES};
+use crate::cabac_tables::{CONTEXT_COUNT, CONTEXT_INIT, COPIES, LAYER_CONTEXTS};
 use crate::error::{Error, Result};
 
 /// Table 9-44: `rangeTabLPS`.
@@ -82,14 +82,21 @@ pub(crate) fn range_lps(context: u8, range: u32) -> u32 {
 /// `cabac_init_idc + 1` for others.
 pub(crate) fn initial_contexts(table: usize, slice_qp: i8) -> Contexts {
     let mut contexts = [0; CONTEXT_COUNT];
-    for (context, &(m, n)) in contexts.iter_mut().zip(&CONTEXT_INIT[table]) {
-        let state = ((i32::from(m) * i32::from(slice_qp.max(0))) >> 4) + i32::from(n);
+    let initial = |m: i8, n: i32| {
+        let state = ((i32::from(m) * i32::from(slice_qp.max(0))) >> 4) + n;
         let state = state.clamp(1, 126) as u8;
-        *context = if state <= 63 {
+        if state <= 63 {
             (63 - state) << 1
         } else {
             (state - 64) << 1 | 1
-        };
+        }
+    };
+    for (context, &(m, n)) in contexts.iter_mut().zip(&CONTEXT_INIT[table]) {
+        *context = initial(m, n.into());
+    }
+    let layer_contexts = &LAYER_CONTEXTS[table.min(1)];
+    for (context, &(m, n)) in contexts[1024..].iter_mut().zip(layer_contexts) {
+        *context = initial(m, n.into());
     }
     for (from, copies, count) in COPIES {
         for &to in copies {
@@ -278,12 +285,14 @@ impl<'a> Cabac<'a> {
     /// Cr in 4:4:4 it is that of the same kind of luma block, and `plane` is 1
     /// or 2. `increment` belongs to `coded_block_flag`, and is `None` if there
     /// is no such flag. `is_field` tells whether it is in a field macroblock.
+    /// Only the levels in `range` are coded.
     pub fn residual_block(
         &mut self,
         plane: usize,
         category: usize,
         increment: Option<usize>,
         is_field: bool,
+        range: (usize, usize),
         coeffs: &mut [i32],
     ) -> Result<u8> {
         // The first context for each plane and category (Tables 9-34 and 9-40).
@@ -341,8 +350,7 @@ impl<'a> Cabac<'a> {
         let chroma_dc_shift = usize::from(coeffs.len() > 4);
         let mut positions = [0u8; 64];
         let mut count = 0;
-        let end = coeffs.len() - 1;
-        let mut i = 0;
+        let (mut i, end) = range;
         while i < end {
             let (significant, last) = match category {
                 CHROMA_DC => {

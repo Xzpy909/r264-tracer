@@ -367,6 +367,30 @@ static RUN_BEFORE: [Vlc; 7] = [
     ]),
 ];
 
+/// Table G-10 for the same ranges of nC: the values in [`COEFF_TOKEN`] from the
+/// most to the least probable one.
+#[rustfmt::skip]
+static TOKENS_BY_RANK: [[u8; 62]; 3] = [
+    [
+        0, 5, 10, 15, 4, 9, 19, 14, 23, 8, 13, 18, 27, 12, 17, 22,
+        31, 16, 21, 26, 35, 20, 25, 30, 39, 24, 29, 34, 43, 28, 33, 38,
+        32, 36, 37, 42, 47, 40, 41, 46, 51, 44, 45, 50, 55, 48, 49, 54,
+        59, 53, 52, 57, 58, 63, 56, 61, 62, 67, 60, 65, 66, 64,
+    ],
+    [
+        0, 5, 10, 15, 19, 9, 23, 4, 13, 14, 27, 8, 17, 18, 31, 12,
+        21, 22, 35, 16, 25, 26, 20, 24, 29, 30, 39, 28, 33, 34, 43, 32,
+        37, 38, 47, 36, 41, 42, 51, 40, 45, 46, 44, 48, 49, 50, 55, 52,
+        53, 54, 59, 56, 58, 63, 57, 60, 61, 62, 67, 64, 65, 66,
+    ],
+    [
+        0, 5, 10, 15, 19, 23, 27, 31, 9, 14, 35, 13, 18, 17, 22, 21,
+        4, 25, 26, 39, 8, 29, 30, 12, 16, 33, 34, 43, 20, 38, 24, 28,
+        32, 37, 42, 47, 36, 41, 46, 51, 40, 45, 50, 55, 44, 49, 54, 48,
+        53, 52, 57, 58, 59, 56, 61, 62, 63, 60, 65, 66, 67, 64,
+    ],
+];
+
 /// Which `coeff_token` table a block uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Context {
@@ -378,19 +402,50 @@ pub(crate) enum Context {
     ChromaDc422,
 }
 
+/// Which levels of a block there are in the slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Whole,
+    /// Those from the first to the last of `range`. Codes are different then:
+    /// they depend on `size`, how many levels there can be in blocks of 16.
+    Range {
+        range: (usize, usize),
+        size: usize,
+    },
+}
+
+/// Finds out which token a code stands for in a slice whose blocks have up to
+/// `size` levels: the codes go to those that are possible (clause G.9.2.1).
+fn token_of_part(table: usize, token: u8, size: usize) -> Result<u8> {
+    let tokens = &TOKENS_BY_RANK[table];
+    let rank = tokens.iter().position(|&other| other == token);
+    let mut possible = tokens
+        .iter()
+        .filter(|&&token| usize::from(token >> 2) <= size && usize::from(token & 3) <= size);
+    rank.and_then(|rank| possible.nth(rank))
+        .copied()
+        .ok_or(Error::Invalid("coeff_token"))
+}
+
 /// `residual_block_cavlc()`: reads one block into `coeffs`, which holds zeros
 /// and is as long as the block (`maxNumCoeff`). The levels are stored in
 /// scanning order. Returns `TotalCoeff`.
 pub(crate) fn residual_block(
     r: &mut BitReader,
     context: Context,
+    part: Part,
     coeffs: &mut [i32],
 ) -> Result<u8> {
+    let coeffs = match part {
+        Part::Whole => coeffs,
+        Part::Range {
+            range: (start, end),
+            ..
+        } => &mut coeffs[start..=end],
+    };
+    let table = |n: u8| [0, 0, 1, 1, 2, 2, 2, 2][usize::from(n.min(7))];
     let token = match context {
-        Context::Neighbours(n @ 0..8) => {
-            let table = [0, 0, 1, 1, 2, 2, 2, 2][usize::from(n)];
-            COEFF_TOKEN[table].read(r, "coeff_token")?
-        }
+        Context::Neighbours(n @ 0..8) => COEFF_TOKEN[table(n)].read(r, "coeff_token")?,
         Context::Neighbours(_) => match r.bits(6)? as u8 {
             0b000011 => 0,
             // xxxxyy: TotalCoeff - 1 and TrailingOnes.
@@ -398,6 +453,10 @@ pub(crate) fn residual_block(
         },
         Context::ChromaDc => COEFF_TOKEN_CHROMA_DC.read(r, "coeff_token")?,
         Context::ChromaDc422 => COEFF_TOKEN_CHROMA_DC_422.read(r, "coeff_token")?,
+    };
+    let token = match (context, part) {
+        (Context::Neighbours(n), Part::Range { size, .. }) => token_of_part(table(n), token, size)?,
+        _ => token,
     };
     let total = usize::from(token >> 2);
     let trailing_ones = usize::from(token & 3);
@@ -452,10 +511,13 @@ pub(crate) fn residual_block(
     let mut zeros_left = if total == coeffs.len() {
         0
     } else {
-        let table = match context {
-            Context::Neighbours(_) => &TOTAL_ZEROS[total - 1],
-            Context::ChromaDc => &TOTAL_ZEROS_CHROMA_DC[total - 1],
-            Context::ChromaDc422 => &TOTAL_ZEROS_CHROMA_DC_422[total - 1],
+        // Short blocks have the tables of longer ones that end with as many
+        // levels (clause G.9.2.2).
+        let table = match coeffs.len() {
+            max @ ..=4 => &TOTAL_ZEROS_CHROMA_DC[total - 1 + 4 - max],
+            max @ ..=8 => &TOTAL_ZEROS_CHROMA_DC_422[total - 1 + 8 - max],
+            max @ ..=14 => &TOTAL_ZEROS[total - 1 + 16 - max],
+            _ => &TOTAL_ZEROS[total - 1],
         };
         table.read(r, "total_zeros")?
     };
@@ -540,7 +602,7 @@ mod tests {
         let data = rbsp("0000100 0 1 1 1 0010 111 10 1 1 01");
         let mut r = BitReader::new(&data);
         let mut coeffs = [0; 16];
-        let total = residual_block(&mut r, Context::Neighbours(0), &mut coeffs);
+        let total = residual_block(&mut r, Context::Neighbours(0), Part::Whole, &mut coeffs);
         assert_eq!(total, Ok(5));
         assert_eq!(coeffs[..9], [0, 3, 0, 1, -1, -1, 0, 1, 0]);
         assert!(!r.more_rbsp_data());
@@ -553,7 +615,7 @@ mod tests {
         let mut coeffs = [0; 16];
         let mut r = BitReader::new(&data);
         assert_eq!(
-            residual_block(&mut r, Context::Neighbours(0), &mut coeffs),
+            residual_block(&mut r, Context::Neighbours(0), Part::Whole, &mut coeffs),
             Ok(1)
         );
         assert_eq!(coeffs[0], 17);
@@ -563,7 +625,7 @@ mod tests {
         let mut coeffs = [0; 16];
         let mut r = BitReader::new(&data);
         assert_eq!(
-            residual_block(&mut r, Context::Neighbours(0), &mut coeffs),
+            residual_block(&mut r, Context::Neighbours(0), Part::Whole, &mut coeffs),
             Ok(1)
         );
         assert_eq!(coeffs[0], -(4096 / 2 + 17));
@@ -576,8 +638,27 @@ mod tests {
         let mut coeffs = [0; 15];
         let mut r = BitReader::new(&data);
         assert_eq!(
-            residual_block(&mut r, Context::Neighbours(0), &mut coeffs),
+            residual_block(&mut r, Context::Neighbours(0), Part::Whole, &mut coeffs),
             Err(Error::Invalid("coeff_token"))
         );
+    }
+
+    #[test]
+    fn codes_of_a_part() {
+        // Of blocks with at most three levels. The code is that of five levels and
+        // three trailing ones, the sixth in table G-10 for many levels nearby. The
+        // sixth that is possible has three levels and two trailing ones.
+        let data = rbsp("010011 01 1");
+        let mut coeffs = [0; 16];
+        let mut r = BitReader::new(&data);
+        let part = Part::Range {
+            range: (4, 6),
+            size: 3,
+        };
+        assert_eq!(
+            residual_block(&mut r, Context::Neighbours(9), part, &mut coeffs),
+            Ok(3)
+        );
+        assert_eq!(coeffs[3..8], [0, 2, -1, 1, 0]);
     }
 }

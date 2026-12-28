@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
+use crate::layers::Area;
 use crate::picture::Macroblock;
 use crate::recovery::Damage;
 use crate::sample::{Format, Planes, Sample};
@@ -41,6 +42,8 @@ pub(crate) struct SharedPicture {
     overlap: usize,
     chunks: Vec<OnceLock<Chunk>>,
     outcome: OnceLock<Outcome>,
+    /// What the lower layer covers of a picture in an SVC stream.
+    pub area: OnceLock<Area>,
     /// For waiting until one of these is there.
     lock: Mutex<()>,
     changed: Condvar,
@@ -66,6 +69,7 @@ impl SharedPicture {
                 .map(|_| OnceLock::new())
                 .collect(),
             outcome: OnceLock::new(),
+            area: OnceLock::new(),
             lock: Mutex::new(()),
             changed: Condvar::new(),
         }
@@ -102,6 +106,12 @@ impl SharedPicture {
         &self
             .wait_for(&self.chunks[address / chunk_size])
             .macroblocks[address % chunk_size]
+    }
+
+    /// See [`Publisher::publish_motion`].
+    fn has_only_motion(&self) -> bool {
+        let planes = &self.wait_for(&self.chunks[0]).planes;
+        matches!(planes, Planes::Eight([luma, ..]) if luma.is_empty())
     }
 
     /// Waits for the end of decoding.
@@ -223,7 +233,9 @@ pub(crate) fn join_fields(mut frame: Publisher, fields: [Option<Arc<SharedPictur
         top.as_ref().or(bottom.as_ref()),
         bottom.as_ref().or(top.as_ref()),
     ) {
-        let planes = if frame.picture.format.is_eight() {
+        let planes = if top.has_only_motion() || bottom.has_only_motion() {
+            Planes::Eight(Default::default())
+        } else if frame.picture.format.is_eight() {
             Planes::Eight(join_planes(top, bottom))
         } else {
             Planes::Sixteen(join_planes(top, bottom))
@@ -316,6 +328,15 @@ impl Publisher {
         } else {
             self.publish(&planes, &macroblocks, self.picture.height);
         }
+    }
+
+    /// Finishes a picture that has no samples, because only its motion is needed.
+    pub fn publish_motion(mut self, macroblocks: Vec<Macroblock>, damage: Damage) {
+        self.publish_rest(Planes::Eight(Default::default()), macroblocks);
+        self.finish(Outcome {
+            missing_macroblocks: 0,
+            damage,
+        });
     }
 
     pub fn finish(self, outcome: Outcome) {

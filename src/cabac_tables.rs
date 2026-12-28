@@ -1,7 +1,30 @@
 //! Initial values of the CABAC context variables (Tables 9-12 to 9-24).
 
-/// Number of contexts.
-pub(crate) const CONTEXT_COUNT: usize = 1024;
+/// Number of contexts, including those for SVC.
+pub(crate) const CONTEXT_COUNT: usize = 1031;
+
+/// The contexts from 1024 on, for SVC (Tables G-12 and G-13): first for I slices
+/// and then for all others, whatever their `cabac_init_idc`.
+pub(crate) const LAYER_CONTEXTS: [[(i8, i16); 7]; 2] = [
+    [
+        (-14, 138),
+        (-22, 140),
+        (-11, 99),
+        (-6, 67),
+        (-6, 67),
+        (-23, 104),
+        (-35, 106),
+    ],
+    [
+        (0, 75),
+        (2, 65),
+        (2, 59),
+        (-6, 67),
+        (-6, 67),
+        (-23, 104),
+        (-35, 106),
+    ],
+];
 
 /// Number of contexts for everything but the residual of Cb and Cr in 4:4:4 and
 /// `coded_block_flag` of 8x8 blocks.

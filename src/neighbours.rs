@@ -48,11 +48,24 @@ impl Neighbours {
     /// Those of the macroblock at `address`, which is going to be a field
     /// macroblock in a frame if `is_field` is set.
     pub fn new(picture: &Picture, slice: u32, address: usize, is_field: bool) -> Neighbours {
+        Neighbours::with(picture, address, is_field, |other| {
+            picture.macroblocks[other].slice == Some(slice)
+        })
+    }
+
+    /// The same with another test for whether a macroblock belongs to the slice.
+    #[inline]
+    pub fn with(
+        picture: &Picture,
+        address: usize,
+        is_field: bool,
+        belongs: impl Fn(usize) -> bool,
+    ) -> Neighbours {
         let width = picture.width_in_mbs;
         let x = address % width;
         let find = |inside: bool, address: usize, distance: usize| {
             let other = address.checked_sub(distance).filter(|_| inside)?;
-            (picture.macroblocks[other].slice == Some(slice)).then_some(other)
+            belongs(other).then_some(other)
         };
         if !picture.has_pairs {
             return Neighbours {

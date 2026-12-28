@@ -2,6 +2,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
+use crate::layers::{LayerSlice, LayerSps};
 use crate::nal::{NalType, NalUnit, ViewHeader};
 use crate::pps::{Pps, SliceGroupMap};
 use crate::sps::{PicOrderCntType, Sps};
@@ -135,13 +136,32 @@ impl SliceHeader {
     /// Parses the header of a slice NAL unit and returns it with a reader at
     /// the start of the slice data.
     pub fn parse<'a>(nal: &'a NalUnit, sps: &Sps, pps: &Pps) -> Result<(Self, BitReader<'a>)> {
+        let (header, _, reader) = SliceHeader::parse_layer(nal, sps, pps, None)?;
+        Ok((header, reader))
+    }
+
+    /// The same for a slice of a certain layer, whose header has more in it
+    /// (clause G.7.3.3.4). If its `quality_id` is not 0, a part is missing that
+    /// has to be taken from the layer with a `quality_id` of 0.
+    pub(crate) fn parse_layer<'a>(
+        nal: &'a NalUnit,
+        sps: &Sps,
+        pps: &Pps,
+        layer: Option<&LayerSps>,
+    ) -> Result<(Self, Option<LayerSlice>, BitReader<'a>)> {
+        let mut layer = match (layer, nal.layer) {
+            (Some(sps), Some(header)) => Some(LayerSlice::new(header, sps)),
+            _ => None,
+        };
+        let is_refinement = layer.as_ref().is_some_and(|l| l.header.quality_id > 0);
         let mut reader = BitReader::new(&nal.rbsp);
         let r = &mut reader;
         // Pictures of other views can be predicted from the first one also when
         // they are IDR pictures.
         let is_other_view = nal.kind == NalType::ViewSlice;
-        let idr = match nal.view {
-            Some(view) if is_other_view => view.idr,
+        let idr = match (nal.view, &layer) {
+            (_, Some(layer)) => layer.header.idr,
+            (Some(view), _) if is_other_view => view.idr,
             _ => nal.kind == NalType::IdrSlice,
         };
         let nal_ref_idc = nal.ref_idc;
@@ -207,9 +227,10 @@ impl SliceHeader {
 
         let is_b = slice_type == SliceType::B;
         let is_p = matches!(slice_type, SliceType::P | SliceType::Sp);
-        let direct_spatial_mv_pred_flag = is_b && r.flag()?;
+        let has_lists = (is_p || is_b) && !is_refinement;
+        let direct_spatial_mv_pred_flag = is_b && has_lists && r.flag()?;
         let mut num_ref_idx_active = [0; 2];
-        if is_p || is_b {
+        if has_lists {
             let overridden = r.flag()?;
             let max = if field_pic_flag { 31 } else { 15 };
             for (list, active) in num_ref_idx_active[..=usize::from(is_b)]
@@ -228,24 +249,33 @@ impl SliceHeader {
         }
 
         let mut ref_pic_list_modification = [Vec::new(), Vec::new()];
-        for list in 0..usize::from(is_p || is_b) + usize::from(is_b) {
+        for list in 0..usize::from(has_lists) + usize::from(has_lists && is_b) {
             if r.flag()? {
                 ref_pic_list_modification[list] =
                     parse_list_modification(r, num_ref_idx_active[list], is_other_view)?;
             }
         }
-        let pred_weight_table =
-            if (pps.weighted_pred_flag && is_p) || (pps.weighted_bipred_idc == 1 && is_b) {
-                let lists = 1 + usize::from(is_b);
-                let has_chroma = sps.chroma_array_type() != 0;
-                Some(parse_weights(r, &num_ref_idx_active[..lists], has_chroma)?)
-            } else {
-                None
-            };
-        let dec_ref_pic_marking = if nal_ref_idc == 0 {
+        let mut has_weights = has_lists
+            && ((pps.weighted_pred_flag && is_p) || (pps.weighted_bipred_idc == 1 && is_b));
+        if let (true, Some(layer)) = (has_weights, &mut layer) {
+            layer.read_weight_flag(r)?;
+            has_weights = !layer.base_pred_weight_table_flag;
+        }
+        let pred_weight_table = if has_weights {
+            let lists = 1 + usize::from(is_b);
+            let has_chroma = sps.chroma_array_type() != 0;
+            Some(parse_weights(r, &num_ref_idx_active[..lists], has_chroma)?)
+        } else {
+            None
+        };
+        let dec_ref_pic_marking = if nal_ref_idc == 0 || is_refinement {
             RefPicMarking::NotReference
         } else {
-            parse_marking(r, idr)?
+            let marking = parse_marking(r, idr)?;
+            if let Some(layer) = &mut layer {
+                layer.read_base_marking(r)?;
+            }
+            marking
         };
 
         let cabac_init_idc = if pps.entropy_coding_mode_flag && (is_p || is_b) {
@@ -271,7 +301,10 @@ impl SliceHeader {
         let mut disable_deblocking_filter_idc = 0;
         let mut filter_offsets = [0; 2];
         if pps.deblocking_filter_control_present_flag {
-            disable_deblocking_filter_idc = r.ue_max(2, "disable_deblocking_filter_idc")? as u8;
+            disable_deblocking_filter_idc = r.ue_max(
+                if layer.is_some() { 6 } else { 2 },
+                "disable_deblocking_filter_idc",
+            )? as u8;
             if disable_deblocking_filter_idc != 1 {
                 filter_offsets = [
                     2 * r.se_range(-6, 6, "slice_alpha_c0_offset_div2")? as i8,
@@ -292,6 +325,10 @@ impl SliceHeader {
             },
             None => 0,
         };
+
+        if let Some(layer) = &mut layer {
+            layer.read(r)?;
+        }
 
         let header = SliceHeader {
             nal_ref_idc,
@@ -322,7 +359,7 @@ impl SliceHeader {
             filter_offsets,
             slice_group_change_cycle,
         };
-        Ok((header, reader))
+        Ok((header, layer, reader))
     }
 
     /// Which field of the frame it is: 0 for the top field, 1 for the bottom

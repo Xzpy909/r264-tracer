@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
+use crate::layers::LayerSps;
 use crate::nal::ViewHeader;
 use crate::sps::Sps;
 
@@ -12,11 +13,13 @@ use crate::sps::Sps;
 /// time as the first one.
 pub(crate) const MAX_VIEWS: usize = 16;
 
-/// A sequence parameter set for the other views (clause 7.3.2.1.3).
+/// A sequence parameter set for the other views or layers (clause 7.3.2.1.3).
 pub(crate) struct SubsetSps {
     pub sps: Arc<Sps>,
     /// `None` if it is not for MVC, or for a kind of it that is not supported.
     pub views: Option<Arc<Views>>,
+    /// `None` if it is not for SVC.
+    pub layers: Option<LayerSps>,
 }
 
 /// Which views there are and what they are predicted from
@@ -34,6 +37,11 @@ impl SubsetSps {
     pub fn parse(rbsp: &[u8]) -> Result<SubsetSps> {
         let r = &mut BitReader::new(rbsp);
         let sps = Sps::read(r)?;
+        // Scalable Baseline and Scalable High, which only have 4:2:0.
+        let layers = match (sps.profile_idc, sps.chroma_array_type()) {
+            (83 | 86, 1) => Some(LayerSps::read(r)?),
+            _ => None,
+        };
         // Multiview High and Stereo High. MFC High has a prediction from
         // converted pictures.
         let views = match sps.profile_idc {
@@ -46,6 +54,7 @@ impl SubsetSps {
         Ok(SubsetSps {
             sps: Arc::new(sps),
             views,
+            layers,
         })
     }
 }

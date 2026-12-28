@@ -1,16 +1,16 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::dpb::{Decoded, Dpb, OrderCount, OtherViews};
+use crate::dpb::{Base, Decoded, Dpb, OrderCount, OtherViews, Quality};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::job::{HalfFrame, Job, Pool, Slice, Task};
+use crate::layers::{LayerSlice, Layers, Pending, pair_fields};
 use crate::nal::{self, AvcConfig, NalType, NalUnit, ViewHeader};
 use crate::picture::Picture;
 use crate::pps::Pps;
-use crate::recovery::Damage;
 use crate::sei::{self, PictureTiming, RecoveryPoint, SeiMessage};
-use crate::shared::{Publisher, SharedPicture};
+use crate::shared::SharedPicture;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
@@ -33,8 +33,11 @@ pub struct Decoder {
     /// The one that the last slice was for.
     current: usize,
     decodes_all_views: bool,
+    decodes_all_layers: bool,
+    /// Used from the first parameter set for higher layers on.
+    layers: Option<Layers>,
     /// From the unit before a slice of the first view.
-    prefix: Option<ViewHeader>,
+    prefix: Option<NalUnit>,
     /// The recovery point of the current pictures.
     recovery: Option<RecoveryPoint>,
     /// For the next picture.
@@ -85,6 +88,8 @@ impl Decoder {
             views: vec![ViewDecoder::default()],
             current: 0,
             decodes_all_views: false,
+            decodes_all_layers: false,
+            layers: None,
             prefix: None,
             recovery: None,
             timestamp: None,
@@ -127,6 +132,25 @@ impl Decoder {
         self.decodes_all_views = all;
     }
 
+    /// Whether to decode all layers of scalable video (SVC), for the largest
+    /// picture in the best quality. That is off at the start, so that only the
+    /// basic layer is decoded, which takes much less time.
+    ///
+    /// Frames come a little later with this, when the next one starts. Because
+    /// the layers are decoded together then, [`Decoder::decode_nal`] does not
+    /// report errors in the macroblocks of a slice. [`Frame::is_damaged`] tells
+    /// about them.
+    ///
+    /// Streams can be thinned out by leaving out whole layers of single pictures.
+    /// So a frame does not count as damaged if all that is missing is the layer
+    /// with its best quality.
+    pub fn decode_all_layers(&mut self, all: bool) {
+        self.flush_pictures();
+        self.layers = None;
+        self.subset_sps = [const { None }; 32];
+        self.decodes_all_layers = all;
+    }
+
     /// Decodes one NAL unit, given without its start code.
     ///
     /// An error concerns this NAL unit only: the decoder can go on with the
@@ -137,17 +161,29 @@ impl Decoder {
         let prefix = self.prefix.take();
         match nal.kind {
             NalType::Slice | NalType::IdrSlice => {
-                nal.view = prefix;
+                if self.layers.is_some() {
+                    return self.layer_slice(nal, prefix);
+                }
+                nal.view = prefix.and_then(|prefix| prefix.view);
                 self.slice(nal)
             }
-            NalType::ViewSlice if self.decodes_all_views => self.slice(nal),
-            NalType::Prefix if self.decodes_all_views => {
-                self.prefix = nal.view;
+            NalType::ViewSlice if self.decodes_all_views && self.layers.is_none() => {
+                self.slice(nal)
+            }
+            NalType::LayerSlice if self.layers.is_some() => self.layer_slice(nal, None),
+            NalType::Prefix if self.decodes_all_views || self.decodes_all_layers => {
+                self.prefix = Some(nal);
                 Ok(())
             }
-            NalType::SubsetSps if self.decodes_all_views => {
-                self.decode_picture();
+            NalType::SubsetSps if self.decodes_all_views || self.decodes_all_layers => {
+                self.finish_before_parameters();
                 let sps = SubsetSps::parse(&nal.rbsp)?;
+                // A stream has more layers or more views, but not both.
+                let has_layers = self.decodes_all_layers && sps.layers.is_some();
+                if has_layers != self.layers.is_some() {
+                    self.flush_pictures();
+                    self.layers = has_layers.then(Layers::default);
+                }
                 let id = usize::from(sps.sps.seq_parameter_set_id);
                 self.subset_sps[id] = Some(sps);
                 Ok(())
@@ -190,6 +226,7 @@ impl Decoder {
             | NalType::Prefix
             | NalType::SubsetSps
             | NalType::ViewSlice
+            | NalType::LayerSlice
             | NalType::Other(_) => Ok(()),
         }
     }
@@ -240,6 +277,7 @@ impl Decoder {
         self.views.push(ViewDecoder::default());
         self.current = 0;
         self.prefix = None;
+        self.layers = self.layers.take().map(|_| Layers::default());
         self.timestamp = None;
         self.messages.clear();
     }
@@ -256,13 +294,17 @@ impl Decoder {
     /// Finishes the last picture and outputs all frames, at the end of the
     /// stream.
     pub fn flush(&mut self) {
-        self.finish_picture();
-        for view in 0..self.views.len() {
-            self.close_frame(view);
-        }
+        self.flush_pictures();
         self.views[0].dpb.output_all();
         for picture in self.in_progress.drain(..) {
             picture.outcome();
+        }
+    }
+
+    fn flush_pictures(&mut self) {
+        self.finish_picture();
+        for view in 0..self.views.len() {
+            self.close_frame(view);
         }
     }
 
@@ -277,6 +319,7 @@ impl Decoder {
 
     /// Finishes the pictures of all views of the current moment.
     fn finish_picture(&mut self) {
+        self.start_layers();
         self.decode_picture();
         let mut frames = Vec::new();
         // The first view takes the frames of the others.
@@ -314,6 +357,13 @@ impl Decoder {
         let messages = std::mem::take(&mut picture.messages);
         let number = picture.trust.number;
         let shared = picture.shared();
+        let (layers, base) = match self.layers.as_mut().filter(|layers| !layers.is_empty()) {
+            Some(layers) => {
+                let (layers, base) = layers.prepare(&mut picture, &view.dpb);
+                (Some(layers), base)
+            }
+            None => (None, Base::default()),
+        };
         let mut references = view.dpb.nearest(&header, order_count);
         let other_views = other_views.references(header.parity());
         references.extend(other_views.filter(|other| {
@@ -322,31 +372,17 @@ impl Decoder {
         }));
         let can_conceal = !references.is_empty();
         // The first field starts a frame, and the second one completes it.
-        let half = view.half.take().map(|(half, _)| half);
-        let is_first_field = header.field_pic_flag && half.is_none();
-        let mut frame = half.as_ref().map(|half| half.frame.picture().clone());
-        let mut next_half = None;
-        if let (Some(parity), true) = (header.parity(), is_first_field) {
-            let size = (shared.width, shared.height * 2);
-            let joined = SharedPicture::new(size, shared.format, false, true);
-            let half = HalfFrame {
-                frame: Publisher::new(Arc::new(joined), Damage::within(number)),
-                field: shared.clone(),
-                parity,
-            };
-            frame = Some(half.frame.picture().clone());
-            next_half = Some((half, sps.clone()));
-        }
-        let latest = match is_first_field {
-            true => shared.clone(),
-            false => frame.clone().unwrap_or_else(|| shared.clone()),
+        let (frame, half) = pair_fields(&mut view.half, &shared, &header, &sps, number);
+        let latest = match (&frame, &half) {
+            (Some(frame), Some(_)) => frame.clone(),
+            _ => shared.clone(),
         };
-        view.half = next_half;
         let job = Job {
             picture,
             slices: std::mem::take(&mut view.slices),
             references,
             frame: half,
+            layers,
         };
         self.run(Task::Decode(Box::new(job)), latest);
         // If nothing was decoded and there is nothing to conceal that with,
@@ -363,6 +399,7 @@ impl Decoder {
             number,
             view_id: header.view.map_or(0, |view| view.view_id),
             views: Vec::new(),
+            base,
         };
         self.views[self.current].finished = Some(Finished {
             sps,
@@ -370,6 +407,77 @@ impl Decoder {
             order_count,
             decoded,
         });
+    }
+
+    /// Starts the picture that the layers of the current moment make up.
+    fn start_layers(&mut self) {
+        let Some(mut layers) = self.layers.take() else {
+            return;
+        };
+        match layers.choose() {
+            Some((sps, header)) => {
+                self.layers = Some(layers);
+                self.start_picture(0, &sps, &header);
+            }
+            None => {
+                layers.clear();
+                self.layers = Some(layers);
+            }
+        }
+    }
+
+    /// Adds a slice to those of the current moment. `prefix` is the unit before a
+    /// slice of the lowest layer.
+    fn layer_slice(&mut self, nal: NalUnit, prefix: Option<NalUnit>) -> Result<()> {
+        let pps_id = SliceHeader::peek_pps_id(&nal.rbsp)?;
+        let pps = self.pps[usize::from(pps_id)].clone();
+        let pps = pps.ok_or(Error::MissingParameterSet)?;
+        let sps_id = usize::from(pps.seq_parameter_set_id);
+        let subset = self.subset_sps[sps_id].as_ref();
+        let (sps, layer_sps) = match nal.kind {
+            NalType::LayerSlice => {
+                let subset = subset.ok_or(Error::MissingParameterSet)?;
+                let layers = subset.layers.as_ref();
+                let layers = layers.ok_or(Error::Unsupported("this kind of scalable video"))?;
+                (subset.sps.clone(), Some(layers))
+            }
+            _ => {
+                let sps = self.sps[sps_id].clone();
+                (sps.ok_or(Error::MissingParameterSet)?, None)
+            }
+        };
+        check_supported(&sps)?;
+        if !Layers::supports(&sps) {
+            return Err(Error::Unsupported("this format in scalable video"));
+        }
+        let (header, layer, reader) = SliceHeader::parse_layer(&nal, &sps, &pps, layer_sps)?;
+        if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
+            return Err(Error::Unsupported("SP and SI slices"));
+        }
+        let start = reader.position();
+        let layer = match layer {
+            Some(layer) => layer,
+            None => LayerSlice::of_lowest(&nal, prefix.as_ref())?,
+        };
+        let slice = Pending {
+            header,
+            layer,
+            sps,
+            pps,
+            rbsp: nal.rbsp,
+            start,
+        };
+        if self
+            .layers
+            .as_ref()
+            .is_some_and(|layers| layers.starts_with(&slice))
+        {
+            self.finish_picture();
+        }
+        if let Some(layers) = &mut self.layers {
+            layers.add(slice);
+        }
+        Ok(())
     }
 
     /// The pictures of the current moment that the one of the view at `place`
@@ -408,6 +516,11 @@ impl Decoder {
 
     /// Completes a frame whose second field did not come.
     fn close_frame(&mut self, view: usize) {
+        if let Some(layers) = self.layers.as_mut().filter(|_| view == 0) {
+            for half in layers.close_frames() {
+                half.complete(None);
+            }
+        }
         if let Some((half, sps)) = self.views[view].half.take() {
             let frame = half.frame.picture().clone();
             self.run(Task::Complete(half), frame);
@@ -506,9 +619,9 @@ impl Decoder {
             None => None,
         };
         let order_count = picture.order_count;
-        let references = view
-            .dpb
-            .reference_lists(&sps, &header, order_count, &other_views);
+        let references =
+            view.dpb
+                .reference_lists(&sps, &header, order_count, &other_views, Quality::Full);
         let context = SliceContext::new(&sps, &pps, &header, references, order_count);
         let field_contexts = picture
             .has_pairs

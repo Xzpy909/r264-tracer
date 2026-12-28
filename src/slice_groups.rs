@@ -32,6 +32,20 @@ impl GroupMap {
         Ok(GroupMap { groups, has_pairs })
     }
 
+    /// The group of a macroblock, given by its number in decoding order.
+    pub fn group(&self, number: usize) -> usize {
+        let step = 1 + usize::from(self.has_pairs);
+        self.groups
+            .get(number / step)
+            .map_or(0, |&group| group.into())
+    }
+
+    /// Whether two macroblocks, given by their numbers in decoding order, are in
+    /// the same group.
+    pub fn is_same_group(&self, a: usize, b: usize) -> bool {
+        self.group(a) == self.group(b)
+    }
+
     /// The number, in decoding order, of the macroblock that follows another
     /// one in its slice (`NextMbAddress`). After the last one of the group this
     /// is the number of macroblocks in the picture.
