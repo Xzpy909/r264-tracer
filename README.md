@@ -50,6 +50,18 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 6. **Speed** (done): benchmarks and tuning, threads.
 7. **Later** (done): 10-bit video, pictures from MP4 and MKV files, interlaced
    video, slice groups and redundant slices, 4:2:2 chroma.
+8. **Lossless**: transform bypass for 4:2:0 and 4:2:2 video.
+9. **Display information**: colour description, sample aspect ratio, and
+   whether a frame is interlaced and which field comes first.
+10. **4:4:4 and RGB**: 4:4:4 chroma with 8 to 10 bits, also lossless.
+11. **Captions and clean starts**: captions and other SEI messages, and knowing
+    when the picture is clean again after a start without a key frame.
+12. **High bit depths**: 11 to 14 bits per sample.
+13. **3D video**: the second view of MVC streams.
+14. **Scalable video**: the enhancement layers of SVC streams.
+
+Not planned, because hardly any files use them: separately coded colour planes,
+alpha pictures, SP and SI slices, data partitioning.
 
 ## Use
 
