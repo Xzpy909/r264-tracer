@@ -99,22 +99,28 @@ fn predict_planes<S: Sample>(
         let sources = sources.map(|s| {
             s.map(|(picture, vector, chroma_offset)| {
                 let (x, y) = (i32::from(vector.x), i32::from(vector.y));
-                // In quarters of a luma sample and in eighths of a chroma sample.
+                // In quarters of a luma sample and in eighths of a chroma sample,
+                // unless there are as many of them.
                 let y = match (plane, format.chroma) {
                     (0, _) => y,
                     (_, ChromaFormat::Yuv420) => y + i32::from(chroma_offset),
                     (_, ChromaFormat::Yuv422) => 2 * y,
+                    (_, ChromaFormat::Yuv444) => y,
                 };
                 (plane_of(picture), (x, y))
             })
         });
         let target = &mut samples[(lines.start >> shift_x) + area.y * stride + area.x..];
-        match (area.width, plane) {
-            (16, 0) => {
+        match (area.width, format.is_like_luma(plane)) {
+            (16, true) => {
                 predict_plane::<S, 16>(target, stride, area, sources, weights, luma::<S, 16>)
             }
-            (8, 0) => predict_plane::<S, 8>(target, stride, area, sources, weights, luma::<S, 8>),
-            (_, 0) => predict_plane::<S, 4>(target, stride, area, sources, weights, luma::<S, 4>),
+            (8, true) => {
+                predict_plane::<S, 8>(target, stride, area, sources, weights, luma::<S, 8>)
+            }
+            (_, true) => {
+                predict_plane::<S, 4>(target, stride, area, sources, weights, luma::<S, 4>)
+            }
             (8, _) => predict_plane::<S, 8>(target, stride, area, sources, weights, chroma::<S, 8>),
             (4, _) => predict_plane::<S, 4>(target, stride, area, sources, weights, chroma::<S, 4>),
             _ => predict_plane::<S, 2>(target, stride, area, sources, weights, chroma::<S, 2>),

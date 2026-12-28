@@ -107,6 +107,17 @@ struct Levels {
     chroma_ac: [[[i32; 16]; 8]; 2],
 }
 
+impl Levels {
+    fn new() -> Levels {
+        Levels {
+            luma_dc: [0; 16],
+            luma: [0; 256],
+            chroma_dc: [[0; 8]; 2],
+            chroma_ac: [[[0; 16]; 8]; 2],
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LumaMode {
     Intra4x4,
@@ -364,15 +375,19 @@ impl<'a> SliceDecoder<'a> {
                 current.transform_8x8 = self.transform_8x8_flag(&neighbours)?;
             }
             let levels = self.levels(&neighbours, &mut current, LumaMode::Inter)?;
-            self.reconstruct_luma(address, None, &current, &levels, LumaMode::Inter)?;
-            self.reconstruct_chroma(address, &current, &levels);
+            self.reconstruct_luma(address, 0, None, &current, &levels, LumaMode::Inter)?;
+            if self.context.is_444 {
+                self.chroma_like_luma(address, &neighbours, None, &mut current, LumaMode::Inter)?;
+            } else {
+                self.reconstruct_chroma(address, &current, &levels);
+            }
             return Ok(current);
         };
         if mb_type == 25 {
             current.kind = Kind::Pcm;
             self.pcm(address)?;
             self.previous_qp_changed = false;
-            current.total_coeff = [16; 32];
+            current.total_coeff = [16; 48];
             current.coded_block_pattern = 0x2f;
             current.coded_dc = 0b111;
             return Ok(current);
@@ -402,10 +417,14 @@ impl<'a> SliceDecoder<'a> {
             n => (n - 1) / 4 % 3 * 16 + if n >= 13 { 15 } else { 0 },
         };
         if !self.context.has_chroma && current.coded_block_pattern >> 4 != 0 {
-            return Err(Error::Invalid("chroma in a stream without it"));
+            return Err(Error::Invalid("chroma pattern"));
         }
         let levels = self.levels(&neighbours, &mut current, mode)?;
-        self.reconstruct_luma(address, Some(&usable), &current, &levels, mode)?;
+        self.reconstruct_luma(address, 0, Some(&usable), &current, &levels, mode)?;
+        if self.context.is_444 {
+            self.chroma_like_luma(address, &neighbours, Some(&usable), &mut current, mode)?;
+            return Ok(current);
+        }
         if self.context.has_chroma {
             self.predict_chroma(address, &usable, current.intra_chroma_mode)?;
         }
@@ -420,14 +439,8 @@ impl<'a> SliceDecoder<'a> {
         current: &mut Macroblock,
         mode: LumaMode,
     ) -> Result<Levels> {
-        let mut levels = Levels {
-            luma_dc: [0; 16],
-            luma: [0; 256],
-            chroma_dc: [[0; 8]; 2],
-            chroma_ac: [[[0; 16]; 8]; 2],
-        };
-        let has_levels =
-            current.coded_block_pattern != 0 || matches!(mode, LumaMode::Intra16x16(_));
+        let mut levels = Levels::new();
+        let has_levels = has_levels(current, mode);
         let delta = if has_levels { self.qp_delta()? } else { 0 };
         self.previous_qp_changed = delta != 0;
         if has_levels {
@@ -435,10 +448,31 @@ impl<'a> SliceDecoder<'a> {
             let offset = i32::from(qp_offset(self.picture.format.luma_depth));
             let from_0 = i32::from(self.qp) + offset + delta;
             self.qp = (from_0.rem_euclid(52 + offset) - offset) as i8;
-            self.residual(neighbours, current, &mut levels, mode)?;
+            self.luma_residual(neighbours, current, 0, &mut levels, mode)?;
+            self.chroma_residual(neighbours, current, &mut levels)?;
         }
         current.qp = self.qp;
         Ok(levels)
+    }
+
+    /// Reads the residual of Cb and Cr in 4:4:4 and reconstructs them, which
+    /// works in the same way as for luma.
+    fn chroma_like_luma(
+        &mut self,
+        address: usize,
+        neighbours: &Neighbours,
+        usable: Option<&Usable>,
+        current: &mut Macroblock,
+        mode: LumaMode,
+    ) -> Result<()> {
+        for plane in 1..3 {
+            let mut levels = Levels::new();
+            if has_levels(current, mode) {
+                self.luma_residual(neighbours, current, plane, &mut levels, mode)?;
+            }
+            self.reconstruct_luma(address, plane, usable, current, &levels, mode)?;
+        }
+        Ok(())
     }
 
     /// Copies the samples of an I_PCM macroblock.
@@ -446,7 +480,7 @@ impl<'a> SliceDecoder<'a> {
         // Without chroma it stays grey.
         let format = self.picture.format;
         let (width, height) = format.macroblock_size(1);
-        let mut samples = [grey(format.chroma_depth); 512];
+        let mut samples = [grey(format.chroma_depth); 768];
         let samples = &mut samples[..256 + 2 * width * height];
         self.pcm_samples(samples)?;
         let (luma, chroma) = samples.split_at(256);
@@ -492,19 +526,19 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
-    /// `residual()` for all but 4:4:4.
-    fn residual(
+    /// `residual_luma()`, also for Cb and Cr in 4:4:4.
+    fn luma_residual(
         &mut self,
         neighbours: &Neighbours,
         current: &mut Macroblock,
+        plane: usize,
         levels: &mut Levels,
         mode: LumaMode,
     ) -> Result<()> {
-        let cbp = current.coded_block_pattern;
-        let (cbp_luma, cbp_chroma) = (cbp & 15, cbp >> 4);
+        let cbp_luma = current.coded_block_pattern & 15;
         let has_dc = matches!(mode, LumaMode::Intra16x16(_));
         if has_dc {
-            let kind = ResidualBlock::LumaDc;
+            let kind = ResidualBlock::LumaDc(plane);
             self.residual_block(neighbours, current, kind, &mut levels.luma_dc)?;
         }
         let is_cabac = matches!(self.entropy, Entropy::Cabac(_));
@@ -512,28 +546,39 @@ impl<'a> SliceDecoder<'a> {
             let block = BLOCK_ORDER[i];
             let start = i * 16;
             if has_dc {
-                let kind = ResidualBlock::LumaAc(block);
+                let kind = ResidualBlock::LumaAc(plane, block);
                 let levels = &mut levels.luma[start..start + 15];
                 self.residual_block(neighbours, current, kind, levels)?;
             } else if !current.transform_8x8 {
-                let kind = ResidualBlock::Luma(block);
+                let kind = ResidualBlock::Luma(plane, block);
                 let levels = &mut levels.luma[start..start + 16];
                 self.residual_block(neighbours, current, kind, levels)?;
             } else if !is_cabac {
                 // Four blocks take turns with the levels of an 8x8 block.
                 let mut part = [0; 16];
-                let kind = ResidualBlock::Luma(block);
+                let kind = ResidualBlock::Luma(plane, block);
                 self.residual_block(neighbours, current, kind, &mut part)?;
                 let levels = &mut levels.luma[i / 4 * 64..][..64];
                 for (to, level) in levels[i % 4..].iter_mut().step_by(4).zip(part) {
                     *to = level;
                 }
             } else if i % 4 == 0 {
-                let kind = ResidualBlock::Luma8x8(block);
+                let kind = ResidualBlock::Luma8x8(plane, block);
                 let levels = &mut levels.luma[start..start + 64];
                 self.residual_block(neighbours, current, kind, levels)?;
             }
         }
+        Ok(())
+    }
+
+    /// The rest of `residual()` in 4:2:0 and 4:2:2.
+    fn chroma_residual(
+        &mut self,
+        neighbours: &Neighbours,
+        current: &mut Macroblock,
+        levels: &mut Levels,
+    ) -> Result<()> {
+        let cbp_chroma = current.coded_block_pattern >> 4;
         // 4 or 8 for each component.
         let (_, height) = self.picture.format.macroblock_size(1);
         let chroma_blocks = height / 2;
@@ -554,23 +599,26 @@ impl<'a> SliceDecoder<'a> {
         Ok(())
     }
 
+    /// Predicts intra macroblocks and adds the residual, in the luma plane or in
+    /// one that is coded like it.
     fn reconstruct_luma(
         &mut self,
         address: usize,
+        plane: usize,
         usable: Option<&Usable>,
         current: &Macroblock,
         levels: &Levels,
         mode: LumaMode,
     ) -> Result<()> {
-        let place = self.place(address, 0);
+        let place = self.place(address, plane);
         let context = self.context;
         let is_lossless = self.is_lossless(current);
         with_planes!(&mut self.picture.planes, planes => {
-            let plane = &mut planes[0];
+            let samples = &mut planes[plane];
             if is_lossless {
-                lossless_luma(plane, place, usable, current, context, levels, mode)
+                lossless_luma(samples, place, usable, current, context, levels, mode)
             } else {
-                reconstruct_luma(plane, place, usable, current, context, levels, mode)
+                reconstruct_luma(samples, plane, place, usable, current, context, levels, mode)
             }
         })
     }
@@ -627,10 +675,17 @@ impl<'a> SliceDecoder<'a> {
     }
 }
 
-/// Predicts the luma samples of intra macroblocks and adds the residual.
-/// Only inter macroblocks can do without `usable`.
+/// Whether the residual of a macroblock is in the stream.
+fn has_levels(current: &Macroblock, mode: LumaMode) -> bool {
+    current.coded_block_pattern != 0 || matches!(mode, LumaMode::Intra16x16(_))
+}
+
+/// Predicts the samples of intra macroblocks in plane number `component` and
+/// adds the residual. Only inter macroblocks can do without `usable`.
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_luma<S: Sample>(
     plane: &mut [S],
+    component: usize,
     place: Place,
     usable: Option<&Usable>,
     current: &Macroblock,
@@ -643,10 +698,18 @@ fn reconstruct_luma<S: Sample>(
         stride,
         depth,
     } = place;
-    let qp = (current.qp + qp_offset(depth)) as u8;
+    let qp = match component {
+        0 => current.qp,
+        _ => {
+            let offset = context.chroma_qp_index_offset[component - 1];
+            chroma_qp(current.qp, offset, depth)
+        }
+    };
+    let qp = (qp + qp_offset(depth)) as u8;
     let kind = usize::from(mode == LumaMode::Inter);
+    let total_coeff = &current.total_coeff[16 * component..][..16];
     if current.transform_8x8 {
-        let scale = &context.level_scale.scale_8x8[kind];
+        let scale = &context.level_scale.scale_8x8[2 * component + kind];
         for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
             let block = BLOCK_ORDER[i * 4];
             let at = origin + block / 4 * 4 * stride + block % 4 * 4;
@@ -669,7 +732,7 @@ fn reconstruct_luma<S: Sample>(
         }
         return Ok(());
     }
-    let scale = &context.level_scale.scale_4x4[3 * kind];
+    let scale = &context.level_scale.scale_4x4[3 * kind + component];
     let mut dc = None;
     if let (LumaMode::Intra16x16(mode), Some(usable)) = (mode, usable) {
         let mut target = Target {
@@ -687,17 +750,17 @@ fn reconstruct_luma<S: Sample>(
         let mut coeffs = [0; 16];
         let has_residual = match (dc, usable) {
             (Some(dc), _) => {
-                if current.total_coeff[block] > 0 {
+                if total_coeff[block] > 0 {
                     scale_4x4(&levels[..15], 1, context.scan, scale, qp, &mut coeffs);
                 }
                 coeffs[0] = dc[block];
-                dc[block] != 0 || current.total_coeff[block] > 0
+                dc[block] != 0 || total_coeff[block] > 0
             }
             (None, None) => {
-                if current.total_coeff[block] > 0 {
+                if total_coeff[block] > 0 {
                     scale_4x4(levels, 0, context.scan, scale, qp, &mut coeffs);
                 }
-                current.total_coeff[block] > 0
+                total_coeff[block] > 0
             }
             (None, Some(usable)) => {
                 let (available, top_right) = usable.of_block(x, y, 1);
@@ -710,7 +773,7 @@ fn reconstruct_luma<S: Sample>(
                 let mode = current.intra_modes[block];
                 intra::predict_4x4(&mut target, mode, available, top_right)?;
                 scale_4x4(levels, 0, context.scan, scale, qp, &mut coeffs);
-                current.total_coeff[block] > 0
+                total_coeff[block] > 0
             }
         };
         if has_residual {
@@ -814,6 +877,7 @@ fn add_lossless_chroma<S: Sample>(
     let dc_scan = match format {
         ChromaFormat::Yuv420 => &[0, 1, 2, 3][..],
         ChromaFormat::Yuv422 => &CHROMA_DC_SCAN_422,
+        ChromaFormat::Yuv444 => unreachable!("chroma is coded like luma"),
     };
     let mut all = [0; 128];
     let all = &mut all[..dc_scan.len() * 16];
@@ -862,9 +926,10 @@ fn add_chroma<S: Sample>(
             dc_422 = chroma_dc_422(levels_dc, scale, qp);
             &dc_422
         }
+        ChromaFormat::Yuv444 => unreachable!("chroma is coded like luma"),
     };
     for (block, &dc) in dc.iter().enumerate() {
-        if dc == 0 && current.total_coeff[16 + 8 * component + block] == 0 {
+        if dc == 0 && current.total_coeff[16 * (1 + component) + block] == 0 {
             continue;
         }
         let mut coeffs = [0; 16];

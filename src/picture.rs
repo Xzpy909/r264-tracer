@@ -40,10 +40,10 @@ pub(crate) struct Macroblock {
     pub kind: Kind,
     /// `QPY` as the deblocking filter sees it, which is 0 for I_PCM.
     pub qp: i8,
-    /// `TotalCoeff` of each 4x4 block: 16 luma in raster order, then 8
-    /// each for Cb and Cr, of which 4:2:0 uses the first 4.
+    /// `TotalCoeff` of each 4x4 block in raster order: 16 of Y, then 16 each
+    /// for Cb and Cr, of which 4:2:0 uses the first 4 and 4:2:2 the first 8.
     /// With CABAC, the parts of an 8x8 block all have the count of the whole.
-    pub total_coeff: [u8; 32],
+    pub total_coeff: [u8; 48],
     /// `transform_size_8x8_flag`.
     pub transform_8x8: bool,
     /// `Intra4x4PredMode` or `Intra8x8PredMode` for each 4x4 block in raster
@@ -53,7 +53,7 @@ pub(crate) struct Macroblock {
     /// `CodedBlockPatternLuma`, and `CodedBlockPatternChroma` from bit 4.
     pub coded_block_pattern: u8,
     /// Whether the DC blocks of Intra_16x16 luma, Cb and Cr have levels, from
-    /// bit 0.
+    /// bit 0. In 4:4:4, all of them are of Intra_16x16.
     pub coded_dc: u8,
     /// For each list the reference index of each 8x8 block, or -1 if it does
     /// not use the list.
@@ -78,7 +78,7 @@ impl Macroblock {
             is_field: false,
             kind: Kind::Inter,
             qp: 0,
-            total_coeff: [0; 32],
+            total_coeff: [0; 48],
             transform_8x8: false,
             intra_modes: [2; 16],
             intra_chroma_mode: 0,

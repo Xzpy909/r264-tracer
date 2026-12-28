@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 encode() { # name, frames, source, qp, x264 options, profile, pixel format
     ffmpeg -v error -y -f lavfi -i "$3" -frames:v "$2" -pix_fmt "${7:-yuv420p}" \
-        -c:v libx264 -profile:v "${6:-baseline}" -qp "$4" -x264-params "$5" \
+        -c:v "${encoder:-libx264}" -profile:v "${6:-baseline}" -qp "$4" -x264-params "$5" \
         -bsf:v filter_units=remove_types=6 -f h264 "$1.h264"
 }
 
@@ -27,6 +27,12 @@ encode high10-422 10 "testsrc2=size=150x88:rate=5,format=yuv422p10le,crop=150:87
 encode interlaced-422 6 "testsrc2=size=150x88:rate=10,tinterlace=interleave_top" 32 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high422 yuv422p
 encode lossless 6 "testsrc2=size=70x54:rate=5" 0 keyint=6:bframes=2:b-adapt=0:ref=2:slices=2:partitions=all:direct=spatial:weightp=2 high444
 encode lossless-high10-422 4 "testsrc2=size=64x56:rate=10,tinterlace=interleave_top" 0 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high444 yuv422p10le
+encode high10-444 6 "testsrc2=size=150x88:rate=5,format=yuv444p10le,crop=149:87" 32 keyint=6:bframes=2:b-adapt=0:ref=2:slices=2:partitions=all:direct=spatial:weightp=2 high444 yuv444p10le
+encode interlaced-444 6 "testsrc2=size=96x64:rate=10,tinterlace=interleave_top" 32 tff=1:bframes=1:b-adapt=0:cabac=0:8x8dct=1:direct=temporal high444 yuv444p
+encoder=libx264rgb
+encode rgb 4 "testsrc2=size=70x54:rate=5" 28 keyint=4:bframes=1:b-adapt=0:partitions=all high444 rgb24
+encode lossless-rgb 3 "testsrc2=size=70x54:rate=5" 0 keyint=3:bframes=1:b-adapt=0:partitions=all high444 rgb24
+encoder=libx264
 encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:fullrange=on main
 
 for stream in *.h264; do
@@ -38,6 +44,9 @@ for stream in *.h264; do
     [ "$stream" = random-grey.h264 ] && filter=hue=s=0
     format=yuv420p
     case $stream in
+    *high10-444*) format=yuv444p10le ;;
+    *444*) format=yuv444p ;;
+    *rgb*) format=gbrp ;;
     *high10-422*) format=yuv422p10le ;;
     *422*) format=yuv422p ;;
     *high10*) format=yuv420p10le ;;

@@ -133,8 +133,9 @@ const HIGH_10: [(u32, &str); 9] = [
     ),
 ];
 
-/// The same for the High 4:2:2 profile, with 8 and with 10 bits per sample.
-const HIGH_422: [(u32, &str); 12] = [
+/// The same for 4:2:2 and 4:4:4 chroma, with 8 and with 10 bits per sample, and
+/// for RGB.
+const MORE_CHROMA: [(u32, &str); 12] = [
     (3, "keyint=1:partitions=all"),
     (3, "keyint=1:cabac=0:slices=3:chroma-qp-offset=-12"),
     (3, "keyint=1:constrained-intra=1:chroma-qp-offset=12"),
@@ -211,8 +212,9 @@ fn matches_ffmpeg() {
             let path = dir.join(format!("{i}.h264"));
             scope.spawn(move || {
                 for (frames, options) in LOSSLESS {
-                    for profile in ["lossless", "lossless-10", "lossless-422", "lossless-422-10"] {
-                        compare(source, frames, 0, profile, options, &path);
+                    for format in ["", "-10", "-422", "-422-10", "-444", "-444-10", "-rgb"] {
+                        let profile = format!("lossless{format}");
+                        compare(source, frames, 0, &profile, options, &path);
                     }
                 }
                 for qp in QPS {
@@ -232,10 +234,14 @@ fn matches_ffmpeg() {
                         }
                         compare(source, frames, qp, "high10", options, &path);
                     }
-                    for (frames, options) in HIGH_422 {
-                        compare(source, frames, qp, "high422", options, &path);
+                    for (frames, options) in MORE_CHROMA {
+                        for profile in ["high422", "high444", "rgb"] {
+                            compare(source, frames, qp, profile, options, &path);
+                        }
                         if qp >= 9 || !options.contains("cqm") {
-                            compare(source, frames, qp, "high422-10", options, &path);
+                            for profile in ["high422-10", "high444-10"] {
+                                compare(source, frames, qp, profile, options, &path);
+                            }
                         }
                     }
                     let source = format!("{source},tinterlace=interleave_top");
@@ -259,11 +265,21 @@ fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path
         "high10" => (profile, "yuv420p10le"),
         "high422" => (profile, "yuv422p"),
         "high422-10" => ("high422", "yuv422p10le"),
+        "high444" => (profile, "yuv444p"),
+        "high444-10" => ("high444", "yuv444p10le"),
+        "rgb" | "lossless-rgb" => ("high444", "gbrp"),
         "lossless" => ("high444", "yuv420p"),
         "lossless-10" => ("high444", "yuv420p10le"),
         "lossless-422" => ("high444", "yuv422p"),
         "lossless-422-10" => ("high444", "yuv422p10le"),
+        "lossless-444" => ("high444", "yuv444p"),
+        "lossless-444-10" => ("high444", "yuv444p10le"),
         _ => (profile, "yuv420p"),
+    };
+    // The encoder for RGB takes the samples in another order.
+    let (encoder, input) = match format {
+        "gbrp" => ("libx264rgb", "rgb24"),
+        _ => ("libx264", format),
     };
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
@@ -271,9 +287,9 @@ fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path
             "-frames:v",
             &frames.to_string(),
             "-pix_fmt",
-            format,
+            input,
             "-c:v",
-            "libx264",
+            encoder,
         ])
         .args(["-profile:v", profile, "-qp", &qp.to_string()])
         .args(["-x264-params", options, "-f", "h264"])
@@ -292,6 +308,7 @@ fn compare(source: &str, frames: u32, qp: u8, profile: &str, options: &str, path
     let decoded = common::decode(&std::fs::read(path).unwrap());
     let ours: Vec<u8> = decoded.iter().flat_map(common::raw).collect();
     assert_eq!(decoded.len(), frames as usize, "{case}");
+    assert_eq!(decoded[0].is_rgb(), format == "gbrp", "{case}");
     if let Some(at) = ours.iter().zip(&output.stdout).position(|(a, b)| a != b) {
         panic!("{case}: first difference at byte {at}");
     }

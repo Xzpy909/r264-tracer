@@ -15,7 +15,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
-| Pictures | 4:2:0, 4:2:2 or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
+| Pictures | 4:2:0, 4:2:2, 4:4:4, RGB or black-and-white, 8 to 10 bits per sample, with I, P and B slices |
 | Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -28,9 +28,9 @@ from the public specification (ITU-T H.264). There is no encoder.
 
 That covers all of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
 which is what **most video files** contain, also many from professional cameras.
-Of the High 4:4:4 Predictive profile, lossless video is there with the same kinds
-of pictures, but not 4:4:4 itself. Everything else is reported as
-`Error::Unsupported`. All parameter sets and slice headers are parsed already,
+Of the High 4:4:4 Predictive profile, which some screen recorders use, everything
+up to 10 bits per sample is there except separately coded colour planes. What is
+missing is reported as `Error::Unsupported`. All parameter sets and slice headers are parsed already,
 also for features that are not decoded.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
@@ -55,7 +55,7 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 8. **Lossless** (done): transform bypass for 4:2:0 and 4:2:2 video.
 9. **Display information** (done): colour description, sample aspect ratio, and
    whether a frame is interlaced and which field comes first.
-10. **4:4:4 and RGB**: 4:4:4 chroma with 8 to 10 bits, also lossless.
+10. **4:4:4 and RGB** (done): 4:4:4 chroma with 8 to 10 bits, also lossless.
 11. **Captions and clean starts**: captions and other SEI messages, and knowing
     when the picture is clean again after a start without a key frame.
 12. **High bit depths**: 11 to 14 bits per sample.
@@ -86,7 +86,8 @@ decoder.flush();
 
 `to_i420` always gives 4:2:0 with 8 bits per sample. Video with 9 or 10 bits is
 rounded to that; `Frame::to_i420_16` and `Frame::rows_16` give all of them. Of
-4:2:2 video, both `to_i420` functions average every two rows of chroma.
+4:2:2 video, both `to_i420` functions average every two rows of chroma, and of
+4:4:4 video every two columns as well.
 `Frame::rows` and `Frame::rows_16` give the rows as they are, and
 `Frame::chroma_format` and `Frame::plane_size` tell how many there are.
 
@@ -95,6 +96,10 @@ To show a frame correctly, a player also needs to know a few things about it.
 `Frame::colour_description` and `Frame::is_full_range` tell which colours they
 stand for, and `Frame::scan` tells whether it is interlaced and which field comes
 first. Many streams say nothing about colours.
+
+RGB video has the planes green, blue and red, in this order. `Frame::is_rgb` tells
+them apart from Y, Cb and Cr. They are not converted, so take them with
+`Frame::rows` and not with `to_i420`.
 
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:

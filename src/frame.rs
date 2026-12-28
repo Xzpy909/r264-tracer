@@ -16,6 +16,8 @@ pub enum ChromaFormat {
     Yuv420,
     /// 4:2:2: half as many as luma in each row, in as many rows.
     Yuv422,
+    /// 4:4:4: as many as luma.
+    Yuv444,
 }
 
 /// Whether the rows of a frame belong to one moment or to two.
@@ -63,11 +65,13 @@ impl Display {
     }
 }
 
-/// A decoded frame: planes in the order Y, Cb, Cr. Cb and Cr of black-and-white
-/// video are 4:2:0 and medium grey everywhere, which is 128 for 8 bits.
+/// A decoded frame: planes in the order Y, Cb, Cr, or green, blue, red if
+/// [`Frame::is_rgb`]. Cb and Cr of black-and-white video are 4:2:0 and medium
+/// grey everywhere, which is 128 for 8 bits.
 ///
 /// Most video is 4:2:0 with 8 bits per sample. The High 10 and High 4:2:2
-/// profiles have up to 10 bits, and the latter also has 4:2:2.
+/// profiles have up to 10 bits, and the latter also has 4:2:2. High 4:4:4
+/// Predictive has 4:4:4 and RGB as well.
 /// [`Frame::to_i420`] always gives 4:2:0 with 8 bits. To get all there is, use
 /// [`Frame::rows`] for 8-bit frames and [`Frame::rows_16`] for others.
 #[derive(Clone)]
@@ -143,6 +147,15 @@ impl Frame {
         self.display.colour_description
     }
 
+    /// Whether the planes are green, blue and red, in this order, and not Y, Cb
+    /// and Cr. That is only possible in 4:4:4.
+    pub fn is_rgb(&self) -> bool {
+        self.chroma_format() == ChromaFormat::Yuv444
+            && self
+                .colour_description()
+                .is_some_and(|colours| colours.matrix_coefficients == 0)
+    }
+
     /// Whether samples use all values. With 8 bits that is 0 to 255. If not,
     /// which is usual, black is 16 and white 235, and Cb and Cr go from 16 to
     /// 240. With 10 bits all of these limits are four times as high.
@@ -165,7 +178,7 @@ impl Frame {
         (self.width() >> x, self.height() >> y)
     }
 
-    /// Whether Cb and Cr are 4:2:0 or 4:2:2.
+    /// Whether Cb and Cr are 4:2:0, 4:2:2 or 4:4:4.
     pub fn chroma_format(&self) -> ChromaFormat {
         self.picture.format.chroma
     }
@@ -216,7 +229,8 @@ impl Frame {
 
     /// The visible picture as planar I420 bytes without padding. Samples with
     /// more than 8 bits are rounded. Of 4:2:2 chroma, every two rows are
-    /// averaged into one.
+    /// averaged into one, and of 4:4:4 also every two columns. RGB is not
+    /// converted, so this makes no sense for it, see [`Frame::is_rgb`].
     pub fn to_i420(&self) -> Vec<u8> {
         let mut out = self.i420_buffer();
         for plane in 0..3 {
@@ -249,7 +263,7 @@ impl Frame {
 
     /// An empty vector with room for the picture as I420.
     fn i420_buffer<T>(&self) -> Vec<T> {
-        let chroma_size = self.width() / 2 * self.height().div_ceil(2);
+        let chroma_size = self.width().div_ceil(2) * self.height().div_ceil(2);
         Vec::with_capacity(self.width() * self.height() + 2 * chroma_size)
     }
 
@@ -259,12 +273,22 @@ impl Frame {
         if plane == 0 || self.chroma_format() == ChromaFormat::Yuv420 {
             return rows.for_each(use_row);
         }
-        let mut mean = Vec::with_capacity(self.width() / 2);
+        let columns = match self.chroma_format() {
+            ChromaFormat::Yuv444 => 2,
+            _ => 1,
+        };
+        let mut mean = Vec::with_capacity(self.width().div_ceil(2));
         while let Some(upper) = rows.next() {
-            // An odd number of rows is possible.
+            // An odd number of rows or columns is possible.
             let lower = rows.next().unwrap_or(upper);
             mean.clear();
-            mean.extend(upper.iter().zip(lower).map(|(&a, &b)| S::average(a, b)));
+            let pairs = upper.chunks(columns).zip(lower.chunks(columns));
+            mean.extend(pairs.map(|(upper, lower)| {
+                let samples = upper.iter().chain(lower);
+                let sum: i32 = samples.map(|&sample| Into::<i32>::into(sample)).sum();
+                let count = 2 * upper.len() as i32;
+                S::truncate((sum + count / 2) / count)
+            }));
             use_row(&mean);
         }
     }

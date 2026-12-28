@@ -308,6 +308,7 @@ impl Sps {
             },
             chroma: match self.chroma_array_type() {
                 2 => ChromaFormat::Yuv422,
+                3 => ChromaFormat::Yuv444,
                 _ => ChromaFormat::Yuv420,
             },
         }

@@ -367,14 +367,15 @@ impl<'a> Generator<'a> {
             n @ (1 | 2) if is_high => 8 + n as u32,
             _ => 8,
         };
-        let chroma_format = match random.below(5) {
+        let chroma_format = match random.below(7) {
             0 => 0,
             1 | 2 => 2,
+            3 | 4 => 3,
             _ => 1,
         };
         let is_lossless = is_high && random.below(3) == 0;
         let profile = match (is_main, is_high) {
-            (_, true) if is_lossless => 244,
+            (_, true) if is_lossless || chroma_format == 3 => 244,
             (_, true) if chroma_format == 2 => 122,
             (_, true) if bit_depth > 8 => 110,
             (_, true) => 100,
@@ -386,9 +387,12 @@ impl<'a> Generator<'a> {
         bits.u(8, profile).u(8, 0).u(8, 30).ue(0);
         if is_high {
             bits.ue(chroma_format);
+            if chroma_format == 3 {
+                bits.u(1, 0); // separate_colour_plane_flag
+            }
             bits.ue(bit_depth - 8).ue(bit_depth - 8);
             bits.u(1, is_lossless.into());
-            scaling_matrix(random, &mut bits, 2);
+            scaling_matrix(random, &mut bits, if chroma_format == 3 { 6 } else { 2 });
         }
         bits.ue(LOG2_MAX_FRAME_NUM as u32 - 4);
         let order_type = random.below(3) as u32;
@@ -517,18 +521,25 @@ impl<'a> Generator<'a> {
         bits.ue(0).ue(0);
         bits.u(1, weighted).u(2, weighted_b);
         // OpenH264 overlooks this offset when it deblocks I_PCM macroblocks,
-        // which makes no difference below 0.
-        let offsets = if self.has_groups { 13 } else { 25 };
+        // which makes no difference below 0. In lossless 4:4:4 streams, few
+        // macroblocks are usable with most of the offsets, see `is_usable`.
+        let is_444 = self.sps.chroma_format_idc == 3;
+        let (lowest, offsets) = match self.sps.qpprime_y_zero_transform_bypass_flag {
+            true if is_444 => (-3, 4),
+            _ if self.has_groups => (-12, 13),
+            _ => (-12, 25),
+        };
         bits.se(0).se(0);
-        bits.se(self.random.below(offsets) as i32 - 12);
+        bits.se(self.random.below(offsets) as i32 + lowest);
         bits.u(1, 1).u(1, self.random.below(2) as u32);
         let has_copies = self.has_groups && self.chance(2);
         bits.u(1, has_copies.into());
         if self.is_high && !self.chance(6) {
             let transform_8x8 = self.random.below(4).min(1) as u32;
             bits.u(1, transform_8x8);
-            scaling_matrix(self.random, &mut bits, 2 * transform_8x8);
-            bits.se(self.random.below(25) as i32 - 12);
+            let count_8x8 = if is_444 { 6 } else { 2 };
+            scaling_matrix(self.random, &mut bits, count_8x8 * transform_8x8);
+            bits.se(self.random.below(offsets) as i32 + lowest);
         }
         // This also makes the decoder finish the previous picture.
         self.nal(0x68, &bits);
@@ -1436,7 +1447,8 @@ fn is_usable(
     };
     let is_corner_wrong = addresses.iter().any(is_corner_wrong);
     // When any macroblock can be lossless, FFmpeg takes the chroma quantizer
-    // for the one that tells whether chroma is.
+    // for the one that tells whether chroma is. In 4:4:4 it takes the right one,
+    // but scales the levels as if it did not.
     let is_lossless_wrong = any(&|mb| {
         let lowest = |depth| -qp_offset(depth);
         let is_lowest = |&offset: &i8| {
@@ -1444,9 +1456,13 @@ fn is_usable(
             chroma_qp(mb.qp, offset, depth) == lowest(depth)
         };
         let is_lossless = mb.qp == lowest(format.luma_depth);
+        let has_chroma_levels = match context.is_444 {
+            true => mb.coded_block_pattern != 0 || mb.kind == Kind::Intra16x16,
+            false => mb.coded_block_pattern >> 4 != 0,
+        };
         let mut offsets = context.chroma_qp_index_offset.iter();
         context.allows_lossless
-            && mb.coded_block_pattern >> 4 != 0
+            && has_chroma_levels
             && offsets.any(|offset| is_lowest(offset) != is_lossless)
     });
     // For vertical prediction of whole lossless macroblocks, it takes the samples
@@ -1652,7 +1668,8 @@ fn compare(seed: u64, path: &Path) {
     let (mb_size, compared) = match sps.chroma_format_idc {
         0 => (384, 256),
         1 => (384, 384),
-        _ => (512, 512),
+        2 => (512, 512),
+        _ => (768, 768),
     };
     let mb_count = (WIDTH_IN_MBS * sps.frame_height_in_mbs()) as usize;
     let is_eight_bit = sps.bit_depth_luma == 8;

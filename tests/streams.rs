@@ -16,7 +16,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 33] = [
+const STREAMS: [(&str, &[u8], &str); 39] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -60,6 +60,13 @@ const STREAMS: [(&str, &[u8], &str); 33] = [
     stream!("lossless-high10-422"),
     stream!("random-lossless"),
     stream!("random-pairs-lossless-high10-422"),
+    // 4:4:4 chroma, and RGB.
+    stream!("high10-444"),
+    stream!("interlaced-444"),
+    stream!("rgb"),
+    stream!("lossless-rgb"),
+    stream!("random-high10-444"),
+    stream!("random-pairs-lossless-444"),
     // With a description of its colours.
     stream!("display"),
 ];
@@ -152,6 +159,39 @@ fn frames_with_more_chroma() {
     assert_eq!(frame.to_i420_16(), expected);
     let rounded = expected.iter().map(|&s| ((s + 2) / 4).min(255) as u8);
     assert!(rounded.eq(frame.to_i420()));
+
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "high10-444").unwrap();
+    let frame = &common::decode(stream)[0];
+    assert_eq!(frame.chroma_format(), ChromaFormat::Yuv444);
+    assert!(!frame.is_rgb());
+    // Here an odd number of columns is possible too.
+    let sizes = [0, 1, 2].map(|plane| frame.plane_size(plane));
+    assert_eq!(sizes, [(149, 87); 3]);
+
+    // Every four samples of chroma become one.
+    let mut expected: Vec<u16> = frame.rows_16(0).unwrap().flatten().copied().collect();
+    for plane in 1..3 {
+        let rows: Vec<_> = frame.rows_16(plane).unwrap().collect();
+        for y in (0..87).step_by(2) {
+            for x in (0..149).step_by(2) {
+                let (right, below) = ((x + 1).min(148), (y + 1).min(86));
+                let sum = rows[y][x] + rows[y][right] + rows[below][x] + rows[below][right];
+                expected.push((sum + 2) / 4);
+            }
+        }
+    }
+    assert_eq!(frame.to_i420_16(), expected);
+    assert_eq!(frame.to_i420().len(), expected.len());
+}
+
+#[test]
+fn frames_with_rgb() {
+    for name in ["rgb", "lossless-rgb"] {
+        let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == name).unwrap();
+        let frame = &common::decode(stream)[0];
+        assert_eq!(frame.chroma_format(), ChromaFormat::Yuv444);
+        assert!(frame.is_rgb());
+    }
 }
 
 #[test]
@@ -583,6 +623,20 @@ fn missing_parameter_sets_and_unsupported_features_are_errors() {
         decoder.decode_nal(&[2, 0x80]),
         Err(Error::Unsupported(_))
     ));
+    decoder.flush();
+    assert!(decoder.next_frame().is_none());
+
+    // The same 4:4:4 stream, but with `separate_colour_plane_flag`.
+    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "high10-444").unwrap();
+    for unit in nal::annex_b_units(stream) {
+        let mut unit = unit.to_vec();
+        if unit[0] & 31 == 7 {
+            unit[4] |= 2;
+        }
+        let result = decoder.decode_nal(&unit);
+        let expected = Error::Unsupported("separately coded colour planes");
+        assert_eq!(result.err(), is_slice(&unit).then_some(expected));
+    }
     decoder.flush();
     assert!(decoder.next_frame().is_none());
 }
