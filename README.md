@@ -289,3 +289,7 @@ cargo test --profile fuzz --test fuzz -- --ignored --nocapture
 
 Either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT), at your option.
+
+Copyright 2026 xzpy, see [NOTICE](NOTICE). The library has no code from other projects.
+The programs that made the test streams or were compared with are named under
+[Tests](#tests).
