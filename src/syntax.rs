@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crate::frame::ChromaFormat;
 use crate::macroblock::SliceDecoder;
 use crate::neighbours::{Beside, Neighbours};
+use crate::partitions;
 use crate::picture::{Kind, Macroblock};
 use crate::sample::qp_offset;
 use crate::slice::SliceType;
@@ -134,7 +135,7 @@ impl<'a> SliceDecoder<'a> {
         let cabac = match &mut self.entropy {
             Entropy::Cavlc(reader) => {
                 let max = match slice_type {
-                    SliceType::I => 25,
+                    SliceType::I => 25 + u32::from(self.context.has_switching_type()),
                     SliceType::B => 23 + 25,
                     _ => 5 + 25,
                 };
@@ -498,13 +499,35 @@ impl<'a> SliceDecoder<'a> {
         };
         let first = 16 * plane;
         let is_8x8 = matches!(block, ResidualBlock::Luma8x8(..));
-        let counts = neighbours.beside(self.picture, current, position, size, |mb, position| {
-            // The flag of an 8x8 block only depends on others of that size.
-            match is_8x8 && !mb.transform_8x8 && mb.kind != Kind::Pcm {
-                true => 0,
-                false => mb.total_coeff[first + position],
+        let mut counts =
+            neighbours.beside(self.picture, current, position, size, |mb, position| {
+                // The flag of an 8x8 block only depends on others of that size.
+                match is_8x8 && !mb.transform_8x8 && mb.kind != Kind::Pcm {
+                    true => 0,
+                    false => mb.total_coeff[first + position],
+                }
+            });
+        if self.partitions.is_some() && !matches!(block, ResidualBlock::ChromaDc(_)) {
+            // Partition B must not depend on partition C with constrained intra prediction.
+            // From 2010 on, the specification counts these blocks as not available. This
+            // follows the editions before and the reference software, because any stream
+            // with data partitioning is likely to do so.
+            let hides_inter = self.context.constrained_intra_pred && current.is_intra();
+            let states = neighbours.beside(self.picture, current, position, size, |mb, _| {
+                let is_hidden = hides_inter && !mb.is_intra();
+                (is_hidden, mb.has_lost_levels && mb.kind != Kind::Pcm)
+            });
+            for (count, state) in [
+                (&mut counts.left, states.left),
+                (&mut counts.above, states.above),
+            ] {
+                match state {
+                    Some((true, _)) => *count = Some(0),
+                    Some((_, true)) => return Err(partitions::LOST),
+                    _ => {}
+                }
             }
-        });
+        }
         // Bit of a DC block in `coded_dc`.
         let dc_bit = match block {
             ResidualBlock::LumaDc(plane) => Some(plane),

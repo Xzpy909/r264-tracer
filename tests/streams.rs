@@ -659,31 +659,13 @@ fn headers_of_random_bytes_do_not_panic() {
 }
 
 #[test]
-fn missing_parameter_sets_and_unsupported_features_are_errors() {
+fn missing_parameter_sets_are_errors() {
     use r264_tracer::Error;
 
     let mut decoder = Decoder::new();
     let (_, stream, _) = STREAMS[0];
     let slice = nal::annex_b_units(stream).find(|u| is_slice(u)).unwrap();
     assert_eq!(decoder.decode_nal(slice), Err(Error::MissingParameterSet));
-    assert!(matches!(
-        decoder.decode_nal(&[2, 0x80]),
-        Err(Error::Unsupported(_))
-    ));
-    decoder.flush();
-    assert!(decoder.next_frame().is_none());
-
-    // The same 4:4:4 stream, but with `separate_colour_plane_flag`.
-    let (_, stream, _) = STREAMS.into_iter().find(|s| s.0 == "high10-444").unwrap();
-    for unit in nal::annex_b_units(stream) {
-        let mut unit = unit.to_vec();
-        if unit[0] & 31 == 7 {
-            unit[4] |= 2;
-        }
-        let result = decoder.decode_nal(&unit);
-        let expected = Error::Unsupported("separately coded colour planes");
-        assert_eq!(result.err(), is_slice(&unit).then_some(expected));
-    }
     decoder.flush();
     assert!(decoder.next_frame().is_none());
 }

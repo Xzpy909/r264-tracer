@@ -10,6 +10,7 @@ use crate::dpb::Reference;
 use crate::error::Result;
 use crate::layers::LayerJob;
 use crate::macroblock;
+use crate::partitions::Partitions;
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::shared::{Publisher, SharedPicture, join_fields};
@@ -29,6 +30,8 @@ pub(crate) struct Slice {
     pub rbsp: Vec<u8>,
     /// Position of the slice data in bits.
     pub start: usize,
+    /// If the slice is in data partitions: those besides the first.
+    pub partitions: Option<Partitions>,
 }
 
 impl Slice {
@@ -42,9 +45,9 @@ impl Slice {
         result
     }
 
-    /// Whether its macroblocks are where the previous slice ends.
+    /// Whether its macroblocks are where the previous slice ends, and there to stay.
     fn is_in_order(&self) -> bool {
-        self.groups.is_none() && self.header.redundant_pic_cnt == 0
+        self.groups.is_none() && self.header.redundant_pic_cnt == 0 && self.partitions.is_none()
     }
 }
 

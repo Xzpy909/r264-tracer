@@ -343,7 +343,7 @@ fn mixed_edge_strengths(
     if let Some(special) = Special::new(p, q, rules) {
         return special.strengths(p, q, direction == 0, blocks);
     }
-    if p.is_intra() || q.is_intra() {
+    if [p, q].iter().any(|mb| mb.is_intra() || mb.is_switching) {
         return [if direction == 0 { 4 } else { 3 }; 4];
     }
     std::array::from_fn(|i| {
@@ -370,7 +370,7 @@ fn edge_strengths(
         };
         return special.strengths(p, q, direction == 0 || !is_field, &blocks);
     }
-    if p.is_intra() || q.is_intra() {
+    if [p, q].iter().any(|mb| mb.is_intra() || mb.is_switching) {
         let is_strong = edge == 0 && !(is_field && direction == 1);
         return [if is_strong { 4 } else { 3 }; 4];
     }

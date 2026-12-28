@@ -15,9 +15,10 @@ from the public specification (ITU-T H.264). There is no encoder.
 | | |
 |---|---|
 | Input | Raw H.264 streams (Annex B), single NAL units, or pictures as MP4 and MKV files store them |
-| Pictures | 4:2:0, 4:2:2, 4:4:4, RGB or black-and-white, 8 to 14 bits per sample, with I, P and B slices |
+| Pictures | 4:2:0, 4:2:2, 4:4:4, RGB or black-and-white, 8 to 14 bits per sample, with I, P, B, SP and SI slices |
 | 3D video | All views of the Stereo High and Multiview High profiles (MVC), as on 3D Blu-ray, or only the first one |
 | Scalable video | All layers of the Scalable Baseline and Scalable High profiles (SVC), for the largest and best picture, or only the basic one |
+| Transparency | The alpha plane, on request |
 | Interlaced video | Frames coded as a whole, as two fields, or with a choice for each pair of macroblocks (MBAFF) |
 | Entropy coding | CAVLC and CABAC |
 | Macroblocks | Intra 4x4, 8x8 and 16x16, I_PCM, all inter partitions, direct prediction |
@@ -26,22 +27,24 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
 | Output | In display order, with aspect ratio, colour description, and field order of interlaced video |
 | Messages | Captions (CEA-608 and CEA-708), and all others (SEI) as they are |
-| Slices | Several per picture, in any order, slice groups (FMO), redundant slices |
+| Slices | Several per picture, in any order, slice groups (FMO), redundant slices, data partitioning |
 | Deblocking | Complete for the above |
 
 That covers all of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
-which is what **most video files** contain, also many from professional cameras.
-Of the High 4:4:4 Predictive profile, which some screen recorders use,
-everything is there except separately coded colour planes. The Stereo High and
-Multiview High profiles, for 3D video, are complete, and so are the Scalable
-Baseline, Scalable High and Scalable High Intra profiles, which some video
-conferences and surveillance cameras use. What is missing is reported as
-`Error::Unsupported`. All parameter sets and slice headers are parsed already,
-also for features that are not decoded.
+which is what **most video files** contain, also many from professional cameras,
+and the High 4:4:4 Predictive profile, which some screen recorders use. The
+Stereo High and Multiview High profiles, for 3D video, are complete, and so are the
+Scalable Baseline, Scalable High and Scalable High Intra profiles, which some video
+conferences and surveillance cameras use. The Extended profile, which was meant for
+streaming over bad connections and is hardly used, is there as well. Of the
+later kinds of 3D video with depth maps (3D-AVC) or a second frame-compatible picture
+(MFC), only the normal picture is decoded. Mixtures of features that no profile
+allows are reported as `Error::Unsupported`.
 
 Damaged data gives an error for the NAL unit concerned, and decoding goes on
 with the next one. If the stream has a redundant slice for a lost one, that takes
-its place. Other lost macroblocks are filled in from other frames, with motion
+its place. With data partitioning, a slice of which only the first part arrives still
+has its motion. Other lost macroblocks are filled in from other frames, with motion
 like that around them, or from what surrounds them. The frame counts them, and
 frames that were predicted from damaged ones say so too. When one field of a
 frame is not in the stream, the frame shows the other one with its lines doubled.
@@ -71,7 +74,7 @@ frames that refresh the picture bit by bit.
 12. **High bit depths** (done): 11 to 14 bits per sample.
 13. **3D video** (done): all views of MVC streams.
 14. **Scalable video** (done): the enhancement layers of SVC streams.
-15. **Very long term**: what hardly any files use, namely separately coded
+15. **Very long term** (done): what hardly any files use, namely separately coded
     colour planes, alpha pictures, SP and SI slices, and data partitioning.
 
 ## Use
@@ -144,6 +147,21 @@ decoder.decode_all_layers(true);
 
 Parts of a higher layer that are missing are filled in from the one below.
 
+Some video has an alpha plane, which tells how transparent each place is. To get it:
+
+```rust
+decoder.decode_alpha(true);
+// Then for each frame:
+if let Some(alpha) = frame.alpha() {
+    // From 0 for places that cannot be seen to 255.
+    let opacity = alpha.to_bytes();
+}
+```
+
+`Alpha::is_premultiplied` tells whether the picture is multiplied by it already.
+This is the alpha plane that the H.264 standard has. Many programs store the
+opacity as a second video in the same file, which is then for the program to combine.
+
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:
 
@@ -169,7 +187,8 @@ cargo run --release --example decode -- clip.h264 clip.yuv
 ```
 
 With `--views` at the end, each other view goes into a file of its own, such as
-`clip.yuv.1`. With `--layers`, all layers of scalable video are decoded.
+`clip.yuv.1`. With `--layers`, all layers of scalable video are decoded. With
+`--alpha`, the opacity goes into `clip.yuv.alpha`.
 
 `Decoder::with_threads` decodes several pictures at once, with the same result.
 Four threads are two to three times as fast as none.
@@ -187,7 +206,9 @@ cargo run --release --example bench -- --threads 4 clip.h264
 of FFmpeg's decoder, or of OpenH264 for slice groups, which FFmpeg does not
 have. The streams with two views were made with the reference encoder of the ITU
 (JM 19.0), and their checksums are those of its decoder. Those with several
-layers come from its program for scalable video (JSVM 9.19.15) in the same way.
+layers come from its program for scalable video (JSVM 9.19.15) in the same way. Those
+with SP and SI slices, data partitioning, separate colour planes and alpha are from JM
+again. Its decoder needed repairs for the first two, which `generate.sh` names.
 
 Larger tests run on request. Two compare with FFmpeg:
 
@@ -210,12 +231,16 @@ R264_OPENH264=path/to/h264dec cargo test --release openh264 -- --ignored
 ```
 
 `tests/conformance.rs` checks the official conformance streams, which have to be
-downloaded first. All that use only supported features match: 133 of the 135 in
-the main set and 55 of the 69 in the High profile set. The two others in the main
-set use SP slices. The other 14 in the High profile set, and 14 more for the
-High 10 and High 4:2:2 profiles, come without decoded frames, and match FFmpeg.
-So do 11 of the 24 streams with 4:4:4 chroma, which have 14 bits per sample. The
-other 13 have separately coded colour planes.
+downloaded first. All of them match: the 135 in the main set and 55 of the 69 in the
+High profile set, of which one has an alpha plane. The other 14 in the High profile
+set, and 14 more for the High 10 and High 4:2:2 profiles, come without decoded
+frames, and match FFmpeg. So do 11 of the 24 streams with 4:4:4 chroma, which have 14
+bits per sample. The other 13 have separately coded colour planes, which FFmpeg does
+not decode. They match JM.
+
+No official stream has SI slices or data partitioning. That was checked with streams
+made with JM, for the macroblocks that only SI slices have after replacing some of
+the others in them.
 
 The 27 official streams with 3D video were compared with the two reference
 decoders of the ITU, JM and JMVC, because FFmpeg only decodes the first view. All

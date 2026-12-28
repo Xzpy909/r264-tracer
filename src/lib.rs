@@ -5,15 +5,14 @@
 //!
 //! # Status
 //!
-//! Decodes video of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
-//! and of the High 4:4:4 Predictive profile: 4:4:4 chroma, RGB, lossless video
-//! and up to 14 bits per sample, but no separately coded colour planes. Of 3D
-//! video in the Stereo High and Multiview High profiles, all views are decoded
-//! on request, see [`Decoder::decode_all_views`]. So are all layers of scalable
-//! video in the Scalable Baseline and Scalable High profiles, see
-//! [`Decoder::decode_all_layers`].
-//! Everything else is reported as [`Error::Unsupported`]; see the README for
-//! the plan.
+//! Decodes video of the Baseline, Extended, Main, High, High 10, High 4:2:2 and
+//! High 4:4:4 Predictive profiles, with up to 14 bits per sample. Of 3D video in
+//! the Stereo High and Multiview High profiles, all views are decoded on request,
+//! see [`Decoder::decode_all_views`]. So are all layers of scalable video in the
+//! Scalable Baseline and Scalable High profiles, see
+//! [`Decoder::decode_all_layers`], and alpha planes, see
+//! [`Decoder::decode_alpha`]. Mixtures of features that no profile allows are
+//! reported as [`Error::Unsupported`].
 //!
 //! # Example
 //!
@@ -55,6 +54,7 @@ mod macroblock;
 mod motion;
 pub mod nal;
 mod neighbours;
+mod partitions;
 mod picture;
 pub mod pps;
 #[cfg(test)]
@@ -68,6 +68,7 @@ pub mod slice;
 mod slice_context;
 mod slice_groups;
 pub mod sps;
+mod switching;
 mod syntax;
 mod transform;
 mod views;
@@ -75,6 +76,6 @@ mod views;
 pub use bits::BitReader;
 pub use decoder::Decoder;
 pub use error::{Error, Result};
-pub use frame::{ChromaFormat, Frame, Scan};
+pub use frame::{Alpha, ChromaFormat, Frame, Scan};
 pub use sei::SeiMessage;
 pub use sps::ColourDescription;

@@ -9,6 +9,7 @@ use crate::pps::Pps;
 use crate::scaling::LevelScale;
 use crate::slice::{PredWeightTable, SliceHeader, SliceType};
 use crate::sps::Sps;
+use crate::switching::Switching;
 use crate::transform::Scan;
 
 /// Reference lists 0 and 1. Entries without a picture are `None`.
@@ -16,7 +17,10 @@ pub(crate) type ReferenceLists = [Vec<Option<Reference>>; 2];
 
 #[derive(Clone)]
 pub(crate) struct SliceContext {
+    /// SP slices count as P and SI slices as I.
     pub slice_type: SliceType,
+    /// For those two.
+    pub switching: Option<Switching>,
     /// Empty for lists that the slice type does not have.
     pub references: ReferenceLists,
     /// Picture order count of the current picture, or of the field that a field
@@ -64,8 +68,26 @@ impl SliceContext {
             }
             None => Weighting::Default,
         };
+        let (slice_type, is_switch) = match header.slice_type {
+            SliceType::Sp => (SliceType::P, Some(header.sp_for_switch_flag)),
+            SliceType::Si => (SliceType::I, Some(true)),
+            slice_type => (slice_type, None),
+        };
+        // Planes that are coded on their own have the scaling lists of 4:4:4.
+        let mut level_scale = LevelScale::new(
+            sps.scaling_matrix.as_ref(),
+            pps.scaling_matrix.as_ref(),
+            sps.chroma_format_idc == 3,
+        );
+        if sps.separate_colour_plane_flag {
+            level_scale.select_plane(header.colour_plane_id.into());
+        }
         SliceContext {
-            slice_type: header.slice_type,
+            slice_type,
+            switching: is_switch.map(|is_switch| Switching {
+                qs: header.slice_qs,
+                is_switch,
+            }),
             references,
             poc: order_count.frame(),
             parity: header.parity(),
@@ -78,11 +100,7 @@ impl SliceContext {
             is_444: sps.chroma_array_type() == 3,
             transform_8x8_mode: pps.transform_8x8_mode_flag,
             allows_lossless: sps.qpprime_y_zero_transform_bypass_flag,
-            level_scale: Arc::new(LevelScale::new(
-                sps.scaling_matrix.as_ref(),
-                pps.scaling_matrix.as_ref(),
-                sps.chroma_array_type() == 3,
-            )),
+            level_scale: Arc::new(level_scale),
             weighting,
         }
     }
@@ -112,6 +130,11 @@ impl SliceContext {
             }
             context
         })
+    }
+
+    /// Whether it is an SI slice, which has one more macroblock type.
+    pub fn has_switching_type(&self) -> bool {
+        self.slice_type == SliceType::I && self.switching.is_some()
     }
 
     pub fn is_b(&self) -> bool {

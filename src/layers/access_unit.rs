@@ -483,6 +483,7 @@ fn any_slice(
             groups,
             rbsp,
             start,
+            partitions: None,
         },
         sps,
         layer,

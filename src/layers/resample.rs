@@ -434,6 +434,10 @@ impl Target<'_> {
         let picture = &below.picture;
         let (plane, stride) = (&samples(picture)[self.plane], picture.stride(self.plane));
         let last = stride as i32 - 1;
+        // In damaged streams the lower layer can end before the macroblock.
+        if across.start > last || across.end <= 0 {
+            return None;
+        }
         let (left, right) = (across.start.clamp(0, last), (across.end - 1).clamp(0, last));
         let (left, right) = (left as usize, right as usize);
         let is_known = |x: usize, y: usize| {

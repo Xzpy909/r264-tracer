@@ -11,6 +11,9 @@ pub(crate) struct Format {
     pub chroma_depth: u8,
     /// Pictures without chroma have grey planes as in 4:2:0.
     pub chroma: ChromaFormat,
+    /// Whether it is a single plane of a 4:4:4 picture whose planes are coded on their
+    /// own. It is decoded like a picture without chroma.
+    pub is_single_plane: bool,
 }
 
 impl Format {
@@ -20,6 +23,18 @@ impl Format {
             self.luma_depth
         } else {
             self.chroma_depth
+        }
+    }
+
+    /// The format of the whole, if this is one of several planes.
+    pub fn of_all_planes(self) -> Format {
+        match self.is_single_plane {
+            true => Format {
+                chroma: ChromaFormat::Yuv444,
+                is_single_plane: false,
+                ..self
+            },
+            false => self,
         }
     }
 

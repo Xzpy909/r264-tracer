@@ -182,7 +182,10 @@ impl SliceHeader {
         }
         let pic_parameter_set_id = r.ue_max(255, "pic_parameter_set_id")? as u8;
         let colour_plane_id = if sps.separate_colour_plane_flag {
-            r.bits(2)? as u8
+            match r.bits(2)? {
+                plane @ 0..3 => plane as u8,
+                _ => return Err(Error::Invalid("colour_plane_id")),
+            }
         } else {
             0
         };
