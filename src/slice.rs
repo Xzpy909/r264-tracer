@@ -2,7 +2,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{Error, Result};
-use crate::nal::{NalType, NalUnit};
+use crate::nal::{NalType, NalUnit, ViewHeader};
 use crate::pps::{Pps, SliceGroupMap};
 use crate::sps::{PicOrderCntType, Sps};
 
@@ -24,6 +24,8 @@ pub struct SliceHeader {
     pub nal_ref_idc: u8,
     /// Whether the slice belongs to an IDR picture.
     pub idr: bool,
+    /// What the NAL unit, or the prefix before it, says in MVC streams.
+    pub view: Option<ViewHeader>,
     pub first_mb_in_slice: u32,
     pub slice_type: SliceType,
     pub pic_parameter_set_id: u8,
@@ -67,6 +69,11 @@ pub enum ListModification {
     LongTerm {
         long_term_pic_num: u32,
     },
+    /// Subtract `abs_diff_view_idx_minus1 + 1` from the predicted index of a
+    /// view.
+    SubtractView(u32),
+    /// Add `abs_diff_view_idx_minus1 + 1` to it.
+    AddView(u32),
 }
 
 /// Weights and offsets for explicit weighted prediction.
@@ -130,7 +137,13 @@ impl SliceHeader {
     pub fn parse<'a>(nal: &'a NalUnit, sps: &Sps, pps: &Pps) -> Result<(Self, BitReader<'a>)> {
         let mut reader = BitReader::new(&nal.rbsp);
         let r = &mut reader;
-        let idr = nal.kind == NalType::IdrSlice;
+        // Pictures of other views can be predicted from the first one also when
+        // they are IDR pictures.
+        let is_other_view = nal.kind == NalType::ViewSlice;
+        let idr = match nal.view {
+            Some(view) if is_other_view => view.idr,
+            _ => nal.kind == NalType::IdrSlice,
+        };
         let nal_ref_idc = nal.ref_idc;
         if idr && nal_ref_idc == 0 {
             return Err(Error::Invalid("nal_ref_idc"));
@@ -144,7 +157,7 @@ impl SliceHeader {
             3 => SliceType::Sp,
             _ => SliceType::Si,
         };
-        if idr && !matches!(slice_type, SliceType::I | SliceType::Si) {
+        if idr && !is_other_view && !matches!(slice_type, SliceType::I | SliceType::Si) {
             return Err(Error::Invalid("slice_type"));
         }
         let pic_parameter_set_id = r.ue_max(255, "pic_parameter_set_id")? as u8;
@@ -218,7 +231,7 @@ impl SliceHeader {
         for list in 0..usize::from(is_p || is_b) + usize::from(is_b) {
             if r.flag()? {
                 ref_pic_list_modification[list] =
-                    parse_list_modification(r, num_ref_idx_active[list])?;
+                    parse_list_modification(r, num_ref_idx_active[list], is_other_view)?;
             }
         }
         let pred_weight_table =
@@ -283,6 +296,7 @@ impl SliceHeader {
         let header = SliceHeader {
             nal_ref_idc,
             idr,
+            view: nal.view,
             first_mb_in_slice,
             slice_type,
             pic_parameter_set_id,
@@ -336,15 +350,22 @@ impl SliceHeader {
     }
 }
 
-fn parse_list_modification(r: &mut BitReader, active: u8) -> Result<Vec<ListModification>> {
+fn parse_list_modification(
+    r: &mut BitReader,
+    active: u8,
+    is_other_view: bool,
+) -> Result<Vec<ListModification>> {
+    let max = if is_other_view { 5 } else { 3 };
     let mut commands = Vec::new();
     loop {
-        commands.push(match r.ue_max(3, "modification_of_pic_nums_idc")? {
+        commands.push(match r.ue_max(max, "modification_of_pic_nums_idc")? {
             0 => ListModification::Subtract(r.ue()?.saturating_add(1)),
             1 => ListModification::Add(r.ue()?.saturating_add(1)),
             2 => ListModification::LongTerm {
                 long_term_pic_num: r.ue()?,
             },
+            4 => ListModification::SubtractView(r.ue()?.saturating_add(1)),
+            5 => ListModification::AddView(r.ue()?.saturating_add(1)),
             _ => return Ok(commands),
         });
         if commands.len() > usize::from(active) {

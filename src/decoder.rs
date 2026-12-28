@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::dpb::{Decoded, Dpb};
+use crate::dpb::{Decoded, Dpb, OrderCount, OtherViews};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::job::{HalfFrame, Job, Pool, Slice, Task};
-use crate::nal::{self, AvcConfig, NalType, NalUnit};
+use crate::nal::{self, AvcConfig, NalType, NalUnit, ViewHeader};
 use crate::picture::Picture;
 use crate::pps::Pps;
 use crate::recovery::Damage;
@@ -15,6 +15,7 @@ use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
 use crate::slice_groups::GroupMap;
 use crate::sps::Sps;
+use crate::views::{MAX_VIEWS, SubsetSps, Views};
 
 /// How many messages to keep for the next picture. If none can be decoded, they
 /// must not pile up forever.
@@ -23,14 +24,19 @@ const MAX_MESSAGES: usize = 256;
 /// Decodes a sequence of NAL units into frames.
 pub struct Decoder {
     pub(crate) sps: [Option<Arc<Sps>>; 32],
+    /// Those for other views have numbers of their own.
+    subset_sps: [Option<SubsetSps>; 32],
     pps: Vec<Option<Arc<Pps>>>,
-    picture: Option<Picture>,
-    /// Slices of that picture which wait for it to be complete, because it
-    /// will be decoded on another thread.
-    slices: Vec<Slice>,
-    /// A frame that waits for its second field, and its parameters.
-    half: Option<(HalfFrame, Arc<Sps>)>,
-    pub(crate) dpb: Dpb,
+    /// In decoding order. Those after the first one come with their first
+    /// slice.
+    views: Vec<ViewDecoder>,
+    /// The one that the last slice was for.
+    current: usize,
+    decodes_all_views: bool,
+    /// From the unit before a slice of the first view.
+    prefix: Option<ViewHeader>,
+    /// The recovery point of the current pictures.
+    recovery: Option<RecoveryPoint>,
     /// For the next picture.
     timestamp: Option<i64>,
     messages: Vec<SeiMessage>,
@@ -39,6 +45,28 @@ pub struct Decoder {
     pool: Option<Pool>,
     /// The latest pictures that went to the pool.
     in_progress: VecDeque<Arc<SharedPicture>>,
+}
+
+/// What there is of each view.
+#[derive(Default)]
+struct ViewDecoder {
+    picture: Option<Picture>,
+    /// Slices of that picture which wait for it to be complete, because it
+    /// will be decoded on another thread.
+    slices: Vec<Slice>,
+    /// The picture once it has all its slices. It goes into the buffer when
+    /// those of the other views are there too.
+    finished: Option<Finished>,
+    /// A frame that waits for its second field, and its parameters.
+    half: Option<(HalfFrame, Arc<Sps>)>,
+    dpb: Dpb,
+}
+
+struct Finished {
+    sps: Arc<Sps>,
+    header: SliceHeader,
+    order_count: OrderCount,
+    decoded: Decoded,
 }
 
 impl Default for Decoder {
@@ -52,11 +80,13 @@ impl Decoder {
     pub fn new() -> Decoder {
         Decoder {
             sps: [const { None }; 32],
+            subset_sps: [const { None }; 32],
             pps: vec![None; 256],
-            picture: None,
-            slices: Vec::new(),
-            half: None,
-            dpb: Dpb::default(),
+            views: vec![ViewDecoder::default()],
+            current: 0,
+            decodes_all_views: false,
+            prefix: None,
+            recovery: None,
             timestamp: None,
             messages: Vec::new(),
             length_size: 4,
@@ -82,27 +112,60 @@ impl Decoder {
         }
     }
 
+    /// Whether to decode all views of 3D video (MVC), and not only the first
+    /// one. That is off at the start, because it takes twice the time for two
+    /// views. [`Frame::views`] has the others.
+    ///
+    /// Frames come a little later with this, when the next one starts.
+    pub fn decode_all_views(&mut self, all: bool) {
+        self.finish_picture();
+        for view in 1..self.views.len() {
+            self.close_frame(view);
+        }
+        self.views.truncate(1);
+        self.current = 0;
+        self.decodes_all_views = all;
+    }
+
     /// Decodes one NAL unit, given without its start code.
     ///
     /// An error concerns this NAL unit only: the decoder can go on with the
     /// next one. Macroblocks lost that way are concealed and counted in the
     /// frame.
     pub fn decode_nal(&mut self, data: &[u8]) -> Result<()> {
-        let nal = NalUnit::parse(data)?;
+        let mut nal = NalUnit::parse(data)?;
+        let prefix = self.prefix.take();
         match nal.kind {
-            NalType::Slice | NalType::IdrSlice => self.slice(nal),
+            NalType::Slice | NalType::IdrSlice => {
+                nal.view = prefix;
+                self.slice(nal)
+            }
+            NalType::ViewSlice if self.decodes_all_views => self.slice(nal),
+            NalType::Prefix if self.decodes_all_views => {
+                self.prefix = nal.view;
+                Ok(())
+            }
+            NalType::SubsetSps if self.decodes_all_views => {
+                self.decode_picture();
+                let sps = SubsetSps::parse(&nal.rbsp)?;
+                let id = usize::from(sps.sps.seq_parameter_set_id);
+                self.subset_sps[id] = Some(sps);
+                Ok(())
+            }
             NalType::DataPartition => Err(Error::Unsupported("data partitioning")),
             NalType::Sps => {
-                self.finish_picture();
+                self.finish_before_parameters();
                 let sps = Sps::parse(&nal.rbsp)?;
                 let id = usize::from(sps.seq_parameter_set_id);
                 self.sps[id] = Some(Arc::new(sps));
                 Ok(())
             }
             NalType::Pps => {
-                self.finish_picture();
+                self.finish_before_parameters();
                 let pps = Pps::parse(&nal.rbsp, |sps_id| {
-                    let sps = self.sps[usize::from(sps_id)].as_ref();
+                    let id = usize::from(sps_id);
+                    let subset = self.subset_sps[id].as_ref().map(|subset| &subset.sps);
+                    let sps = self.sps[id].as_ref().or(subset);
                     sps.map_or(1, |sps| sps.chroma_format_idc)
                 })?;
                 let id = usize::from(pps.pic_parameter_set_id);
@@ -123,13 +186,19 @@ impl Decoder {
                 self.messages.drain(..excess);
                 Ok(())
             }
-            NalType::Filler | NalType::Other(_) => Ok(()),
+            NalType::Filler
+            | NalType::Prefix
+            | NalType::SubsetSps
+            | NalType::ViewSlice
+            | NalType::Other(_) => Ok(()),
         }
     }
 
     /// Prepares for video from an MP4 or MKV file. `config` is the
     /// `AVCDecoderConfigurationRecord` of its track: the contents of the `avcC`
-    /// box or of `CodecPrivate`.
+    /// box or of `CodecPrivate`. Files with 3D video have another one for the
+    /// other views, in the `mvcC` box, which can be given to this after the first
+    /// one.
     pub fn configure(&mut self, config: &[u8]) -> Result<()> {
         let config = AvcConfig::parse(config)?;
         self.length_size = config.length_size;
@@ -167,10 +236,10 @@ impl Decoder {
     /// Forgets all pictures, to go on at another place in the video. Frames
     /// that were not taken yet are lost. Parameter sets stay.
     pub fn reset(&mut self) {
-        self.picture = None;
-        self.slices.clear();
-        self.half = None;
-        self.dpb = Dpb::default();
+        self.views.clear();
+        self.views.push(ViewDecoder::default());
+        self.current = 0;
+        self.prefix = None;
         self.timestamp = None;
         self.messages.clear();
     }
@@ -181,22 +250,60 @@ impl Decoder {
     /// have to wait for frames that are shown before it but come later in the
     /// stream. [`Decoder::flush`] makes the last ones available.
     pub fn next_frame(&mut self) -> Option<Frame> {
-        self.dpb.next_frame()
+        self.views[0].dpb.next_frame()
     }
 
     /// Finishes the last picture and outputs all frames, at the end of the
     /// stream.
     pub fn flush(&mut self) {
         self.finish_picture();
-        self.close_frame();
-        self.dpb.output_all();
+        for view in 0..self.views.len() {
+            self.close_frame(view);
+        }
+        self.views[0].dpb.output_all();
         for picture in self.in_progress.drain(..) {
             picture.outcome();
         }
     }
 
+    /// Parameter sets can come between the views of a moment, but otherwise they
+    /// are a sign that the last one is over.
+    fn finish_before_parameters(&mut self) {
+        match self.decodes_all_views {
+            true => self.decode_picture(),
+            false => self.finish_picture(),
+        }
+    }
+
+    /// Finishes the pictures of all views of the current moment.
     fn finish_picture(&mut self) {
-        let Some(mut picture) = self.picture.take() else {
+        self.decode_picture();
+        let mut frames = Vec::new();
+        // The first view takes the frames of the others.
+        for (place, view) in self.views.iter_mut().enumerate().rev() {
+            let Some(finished) = view.finished.take() else {
+                continue;
+            };
+            let Finished {
+                sps,
+                header,
+                order_count,
+                mut decoded,
+            } = finished;
+            if place == 0 {
+                frames.reverse();
+                decoded.views = std::mem::take(&mut frames);
+            }
+            let frame = view.dpb.finish_picture(&sps, &header, order_count, decoded);
+            frames.extend(frame);
+        }
+    }
+
+    /// Decodes the picture whose slices have all arrived.
+    fn decode_picture(&mut self) {
+        let other_views = self.other_views(self.current, None);
+        let view = &mut self.views[self.current];
+        let Some(mut picture) = view.picture.take() else {
             return;
         };
         let sps = picture.sps.clone();
@@ -207,10 +314,15 @@ impl Decoder {
         let messages = std::mem::take(&mut picture.messages);
         let number = picture.trust.number;
         let shared = picture.shared();
-        let references = self.dpb.nearest(&header, order_count);
+        let mut references = view.dpb.nearest(&header, order_count);
+        let other_views = other_views.references(header.parity());
+        references.extend(other_views.filter(|other| {
+            let of_other = &other.view.picture;
+            (of_other.width, of_other.format) == (shared.width, shared.format)
+        }));
         let can_conceal = !references.is_empty();
         // The first field starts a frame, and the second one completes it.
-        let half = self.half.take().map(|(half, _)| half);
+        let half = view.half.take().map(|(half, _)| half);
         let is_first_field = header.field_pic_flag && half.is_none();
         let mut frame = half.as_ref().map(|half| half.frame.picture().clone());
         let mut next_half = None;
@@ -229,9 +341,10 @@ impl Decoder {
             true => shared.clone(),
             false => frame.clone().unwrap_or_else(|| shared.clone()),
         };
+        view.half = next_half;
         let job = Job {
             picture,
-            slices: std::mem::take(&mut self.slices),
+            slices: std::mem::take(&mut view.slices),
             references,
             frame: half,
         };
@@ -248,17 +361,57 @@ impl Decoder {
             timing,
             messages,
             number,
+            view_id: header.view.map_or(0, |view| view.view_id),
+            views: Vec::new(),
         };
-        self.dpb.finish_picture(&sps, &header, order_count, decoded);
-        self.half = next_half;
+        self.views[self.current].finished = Some(Finished {
+            sps,
+            header,
+            order_count,
+            decoded,
+        });
+    }
+
+    /// The pictures of the current moment that the one of the view at `place`
+    /// can be predicted from. Without `views`, that is only to conceal losses.
+    fn other_views(&self, place: usize, views: Option<(&Views, ViewHeader)>) -> OtherViews {
+        let Some((picture, others)) = (self.views[place].picture.as_ref())
+            .filter(|_| place > 0)
+            .map(|picture| (picture, &self.views[..place]))
+        else {
+            return OtherViews::default();
+        };
+        let pictures = others.iter().map(|other| {
+            let finished = other.finished.as_ref()?;
+            let is_alike = finished.header.parity() == picture.first_header.parity()
+                && finished.sps.format() == picture.format
+                && finished.sps.pic_width_in_mbs == picture.sps.pic_width_in_mbs
+                && finished.sps.frame_height_in_mbs() == picture.sps.frame_height_in_mbs();
+            is_alike.then(|| {
+                other
+                    .dpb
+                    .other_view(finished.order_count, &finished.decoded)
+            })
+        });
+        let excluded = (0..place).filter(|&place| {
+            let finished = others[place].finished.as_ref();
+            let view = finished.and_then(|finished| finished.header.view);
+            view.is_some_and(|view| !view.is_inter_view)
+        });
+        let lists = views.map(|(views, header)| views.references(place, header).clone());
+        OtherViews {
+            pictures: pictures.collect(),
+            lists: lists.unwrap_or_default(),
+            excluded: excluded.collect(),
+        }
     }
 
     /// Completes a frame whose second field did not come.
-    fn close_frame(&mut self) {
-        if let Some((half, sps)) = self.half.take() {
+    fn close_frame(&mut self, view: usize) {
+        if let Some((half, sps)) = self.views[view].half.take() {
             let frame = half.frame.picture().clone();
             self.run(Task::Complete(half), frame);
-            self.dpb.close_frame(&sps);
+            self.views[view].dpb.close_frame(&sps);
         }
     }
 
@@ -282,13 +435,30 @@ impl Decoder {
         let pps = self.pps[usize::from(pps_id)]
             .clone()
             .ok_or(Error::MissingParameterSet)?;
-        let sps = self.sps[usize::from(pps.seq_parameter_set_id)]
-            .clone()
-            .ok_or(Error::MissingParameterSet)?;
+        let sps_id = usize::from(pps.seq_parameter_set_id);
+        let mut views = None;
+        let mut place = 0;
+        let sps = match nal.view.filter(|_| nal.kind == NalType::ViewSlice) {
+            None => self.sps[sps_id].clone(),
+            Some(view) => {
+                let subset = self.subset_sps[sps_id].as_ref();
+                let subset = subset.ok_or(Error::MissingParameterSet)?;
+                let all =
+                    (subset.views.clone()).ok_or(Error::Unsupported("this kind of 3D video"))?;
+                place = (all.place(view.view_id).filter(|&place| place > 0))
+                    .ok_or(Error::Invalid("view_id"))?;
+                if place >= MAX_VIEWS {
+                    return Err(Error::Unsupported("more than 16 views"));
+                }
+                views = Some((all, view));
+                Some(subset.sps.clone())
+            }
+        };
+        let sps = sps.ok_or(Error::MissingParameterSet)?;
         check_supported(&sps)?;
         let (header, reader) = SliceHeader::parse(&nal, &sps, &pps)?;
         let start = reader.position();
-        if let Some(picture) = &self.picture {
+        if let Some(picture) = &self.views[self.current].picture {
             let first = &picture.first_header;
             // The copy of an IDR picture does not have to be one. It is no use
             // then, because the references are not the same.
@@ -296,30 +466,37 @@ impl Decoder {
             if header.redundant_pic_cnt > 0 && is_other_kind {
                 return Ok(());
             }
-            if !first.same_picture(&header) {
+            if place == self.current && !first.same_picture(&header) {
                 self.finish_picture();
             }
+        }
+        if place != self.current || self.views[place].finished.is_some() {
+            // Later views belong to the same moment, others to the next one.
+            match place > self.current {
+                true => self.decode_picture(),
+                false => self.finish_picture(),
+            }
+            self.current = place;
+        }
+        while self.views.len() <= place {
+            let dpb = Dpb::for_other_view(self.views.len());
+            self.views.push(ViewDecoder {
+                dpb,
+                ..ViewDecoder::default()
+            });
         }
         if matches!(header.slice_type, SliceType::Sp | SliceType::Si) {
             return Err(Error::Unsupported("SP and SI slices"));
         }
-        if self.picture.is_none() && !self.dpb.completes_frame(&sps, &header) {
-            self.close_frame();
+        if self.views[place].picture.is_none() {
+            self.start_picture(place, &sps, &header);
         }
-        let picture = self.picture.get_or_insert_with(|| {
-            let messages = std::mem::take(&mut self.messages);
-            let recovery = messages.iter().rev().find_map(RecoveryPoint::read);
-            let started = self.dpb.start_picture(&sps, &header, recovery);
-            let in_chunks = self.pool.is_some();
-            let mut picture = Picture::new(sps.clone(), header.clone(), started, in_chunks);
-            picture.timestamp = self.timestamp;
-            picture.timing = sps.vui.as_ref().and_then(|vui| {
-                let mut latest = messages.iter().rev();
-                latest.find_map(|message| PictureTiming::read(message, vui))
-            });
-            picture.messages = messages;
-            picture
-        });
+        let other_views = match &views {
+            Some((views, header)) => self.other_views(place, Some((views, *header))),
+            None => OtherViews::default(),
+        };
+        let view = &mut self.views[place];
+        let picture = view.picture.as_mut().expect("it was started");
         // Without threads, all that comes before a copy is decoded already.
         if self.pool.is_none() && header.redundant_pic_cnt > 0 && !picture.needs_copy(&header) {
             return Ok(());
@@ -329,7 +506,9 @@ impl Decoder {
             None => None,
         };
         let order_count = picture.order_count;
-        let references = self.dpb.reference_lists(&sps, &header, order_count);
+        let references = view
+            .dpb
+            .reference_lists(&sps, &header, order_count, &other_views);
         let context = SliceContext::new(&sps, &pps, &header, references, order_count);
         let field_contexts = picture
             .has_pairs
@@ -346,8 +525,56 @@ impl Decoder {
         if self.pool.is_none() {
             return slice.decode(picture);
         }
-        self.slices.push(slice);
+        view.slices.push(slice);
         Ok(())
+    }
+
+    /// Starts a picture with its first slice.
+    fn start_picture(&mut self, place: usize, sps: &Arc<Sps>, header: &SliceHeader) {
+        if !self.views[place].dpb.completes_frame(sps, header) {
+            match place {
+                // Nothing more will come for the frames of the other views.
+                0 => (0..self.views.len()).for_each(|view| self.close_frame(view)),
+                _ => self.close_frame(place),
+            }
+        }
+        let first = self.views[0].finished.as_ref();
+        // All that comes with the picture of the first view goes for all.
+        let number = first.map(|first| first.decoded.number);
+        let messages = match place {
+            0 => std::mem::take(&mut self.messages),
+            _ => Vec::new(),
+        };
+        if number.is_none() {
+            self.recovery = messages.iter().rev().find_map(RecoveryPoint::read);
+        }
+        let in_chunks = self.pool.is_some();
+        let view = &mut self.views[place];
+        let started = view.dpb.start_picture(sps, header, self.recovery, number);
+        let mut picture = Picture::new(sps.clone(), header.clone(), started, in_chunks);
+        picture.timestamp = self.timestamp;
+        picture.timing = sps.vui.as_ref().and_then(|vui| {
+            let mut latest = messages.iter().rev();
+            latest.find_map(|message| PictureTiming::read(message, vui))
+        });
+        picture.messages = messages;
+        let order_count = picture.order_count;
+        view.picture = Some(picture);
+        // If they are not of the same moment, some were lost in between.
+        let is_other_moment = |other: &ViewDecoder| {
+            let finished = other.finished.as_ref();
+            finished.is_some_and(|finished| finished.order_count != order_count)
+        };
+        if self.views.iter().any(is_other_moment) {
+            let picture = self.views[place].picture.take();
+            self.finish_picture();
+            self.views[place].picture = picture;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dpb(&self) -> &Dpb {
+        &self.views[0].dpb
     }
 }
 

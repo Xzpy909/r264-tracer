@@ -7,7 +7,9 @@
 //!
 //! Decodes video of the Baseline, Main, High, High 10 and High 4:2:2 profiles,
 //! and of the High 4:4:4 Predictive profile: 4:4:4 chroma, RGB, lossless video
-//! and up to 14 bits per sample, but no separately coded colour planes.
+//! and up to 14 bits per sample, but no separately coded colour planes. Of 3D
+//! video in the Stereo High and Multiview High profiles, all views are decoded
+//! on request, see [`Decoder::decode_all_views`].
 //! Everything else is reported as [`Error::Unsupported`]; see the README for
 //! the plan.
 //!
@@ -65,6 +67,7 @@ mod slice_groups;
 pub mod sps;
 mod syntax;
 mod transform;
+mod views;
 
 pub use bits::BitReader;
 pub use decoder::Decoder;

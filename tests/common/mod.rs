@@ -13,6 +13,15 @@ pub fn decode(stream: &[u8]) -> Vec<Frame> {
     frames
 }
 
+#[allow(dead_code)] // Not every test needs it.
+pub fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
 /// The samples of a frame as raw video files have them: two bytes for each,
 /// low byte first, if there are more than 8 bits.
 #[allow(dead_code)] // Not every test needs it.

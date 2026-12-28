@@ -2,7 +2,7 @@
 # Makes the test streams in this directory from FFmpeg's synthetic sources,
 # and the CRC-32 of every frame as decoded by FFmpeg.
 # The random streams come from the test in src/random_syntax.rs
-# instead.
+# instead, and those with several views from another encoder, see below.
 set -eu
 cd "$(dirname "$0")"
 
@@ -39,7 +39,25 @@ encode refresh 45 "testsrc2=size=64x48:rate=25" 32 intra-refresh=1:keyint=12:bfr
 unset keep_messages
 encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:fullrange=on main
 
+# FFmpeg does not have the other views of 3D video either. The streams with two
+# views come from the reference encoder JM 19.0 (`lencod` with
+# encoder_stereo.cfg), and the checksums from its decoder (`ldecod` with
+# `DecodeAllLayers=1`). The encoder has to count profiles 118 and 128 among the
+# High profiles in `is_FREXT_profile`, or it writes invalid parameter sets. Both
+# views are cut from the same picture, 10 samples apart:
+#   testsrc2=size=144x64:rate=10,format=yuv420p,crop=96:64:8:0 (and 18:0)
+# or, for the interlaced ones, `rate=20,tinterlace=interleave_top`. Settings:
+#   views         FramesToBeEncoded=8 NumberBFrames=3 HierarchicalCoding=1
+#                 NumberReferenceFrames=3
+#   views-fields  FramesToBeEncoded=6 NumberBFrames=1 HierarchicalCoding=0
+#                 NumberReferenceFrames=2 PicInterlace=1 SymbolMode=0
+#                 WeightedBiprediction=2 DirectModeType=0
+#   views-pairs   FramesToBeEncoded=6 NumberBFrames=0 HierarchicalCoding=0
+#                 NumberReferenceFrames=2 MbInterlace=1 DirectModeType=0
+# and always SearchRange=16 LevelIDC=21.
+
 for stream in *.h264; do
+    case $stream in views*) continue ;; esac
     # FFmpeg has no slice groups. These checksums are of what OpenH264 makes of
     # the stream without its redundant slices.
     [ "$stream" = random-groups.h264 ] && continue

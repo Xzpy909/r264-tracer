@@ -419,6 +419,7 @@ impl SliceDecoder<'_> {
 
             let motion: [NeighbourMotion; 2] = if self.context.direct_spatial {
                 let is_still = !second.is_long_term
+                    && !second.is_other_view
                     && col_index == 0
                     && col_vector.x.abs() <= 1
                     && col_vector.y.abs() <= 1;

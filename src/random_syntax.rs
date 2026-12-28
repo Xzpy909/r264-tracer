@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::cabac::{Cabac, Contexts, next_context, range_lps};
 use crate::cavlc::LONGEST_PREFIX;
-use crate::dpb::{Dpb, picture_number};
+use crate::dpb::{Dpb, OtherViews, picture_number};
 use crate::frame::ChromaFormat;
 use crate::macroblock::{SliceDecoder, slice_contexts};
 use crate::nal::{self, NalType, NalUnit};
@@ -480,7 +480,7 @@ impl<'a> Generator<'a> {
             marks[0].is_some() != marks[1].is_some()
                 && (frame_num.wrapping_sub(other)) % (1 << LOG2_MAX_FRAME_NUM) > 6
         };
-        let needs_fields = self.decoder.dpb.marks().into_iter().any(is_stuck);
+        let needs_fields = self.decoder.dpb().marks().into_iter().any(is_stuck);
         if is_interlaced && (needs_fields || self.chance(2)) {
             let first = self.random.below(2) as usize;
             self.picture(number, Some(first));
@@ -561,7 +561,7 @@ impl<'a> Generator<'a> {
         } else if !idr {
             frame_num = self.ref_frame_num + 1;
             // Filling a gap slides the window, see `marking`.
-            let marks = self.decoder.dpb.marks();
+            let marks = self.decoder.dpb().marks();
             let long_term = marks
                 .iter()
                 .filter(|(_, m)| m.iter().any(|m| *m >= Some(0)));
@@ -616,12 +616,12 @@ impl<'a> Generator<'a> {
         };
 
         // The reference pictures there will be when this picture starts.
-        let mut dpb = self.decoder.dpb.clone();
+        let mut dpb = self.decoder.dpb().clone();
         let mut intra = self.header_start(&kind, 0, SliceType::I);
         // Ones are valid for what is left, and it does not matter here.
         intra.0.push_str("1111111111111111");
         let (header, _) = self.parse(&kind, &intra, &pps);
-        let order_count = dpb.start_picture(&self.sps, &header, None).0;
+        let order_count = dpb.start_picture(&self.sps, &header, None, None).0;
         let numbers = dpb.numbers(&self.sps, &header);
 
         let mut restarted = false;
@@ -746,7 +746,8 @@ impl<'a> Generator<'a> {
                 bits.se(self.random.below(13) as i32 - 6);
             }
             let (header, _) = self.parse(&kind, &bits, &pps);
-            let references = dpb.reference_lists(&self.sps, &header, order_count);
+            let references =
+                dpb.reference_lists(&self.sps, &header, order_count, &OtherViews::default());
             let context = SliceContext::new(&self.sps, &pps, &header, references, order_count);
             let fields = has_pairs.then(|| context.for_fields(order_count));
             let numbers: Vec<_> = units.iter().map(|unit| unit * step).collect();
@@ -830,7 +831,7 @@ impl<'a> Generator<'a> {
         if is_b {
             // Temporal direct prediction in FFmpeg mixes up references that
             // have the same `frame_num`, as an old long-term one can.
-            let is_spatial = self.random.below(2) == 1 || self.decoder.dpb.shares_frame_num();
+            let is_spatial = self.random.below(2) == 1 || self.decoder.dpb().shares_frame_num();
             bits.u(1, is_spatial.into());
         }
         let count = numbers[0].len() + numbers[1].len();
@@ -1152,7 +1153,7 @@ impl<'a> Generator<'a> {
         numbers: &[usize],
         slice: &mut Bits,
     ) {
-        let order_count = Dpb::default().start_picture(&self.sps, header, None);
+        let order_count = Dpb::default().start_picture(&self.sps, header, None, None);
         let mut picture = Picture::new(self.sps.clone(), header.clone(), order_count, false);
         let number = picture.add_slice(header, pps);
         let qp = header.slice_qp;

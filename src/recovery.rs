@@ -89,6 +89,8 @@ struct Pending {
 pub(crate) struct Recovery {
     /// Number of the latest picture.
     number: u64,
+    /// Whether that is the first one.
+    is_first: bool,
     pending: Vec<Pending>,
     /// The picture order counts from which on damage is forgiven.
     points: Vec<(i32, Damage)>,
@@ -99,9 +101,11 @@ pub(crate) struct Recovery {
 }
 
 impl Recovery {
-    /// Counts a new picture and returns its number.
-    pub fn count(&mut self) -> u64 {
-        self.number += 1;
+    /// Counts a new picture and returns its number. With several views, that is
+    /// given by the first one.
+    pub fn count(&mut self, number: Option<u64>) -> u64 {
+        self.is_first = self.number == 0;
+        self.number = number.unwrap_or(self.number + 1);
         self.number
     }
 
@@ -119,7 +123,7 @@ impl Recovery {
             self.pending.clear();
             self.points.clear();
             self.suspicion = None;
-        } else if number == 1 {
+        } else if self.is_first {
             self.suspicion = Some((Damage::BEFORE_START, None));
         }
         if let Some(message) = message {
@@ -152,7 +156,9 @@ impl Recovery {
         }
         // Many streams have intra pictures without telling. References to
         // pictures before them are seldom, and noticed in most cases.
-        let is_start = header.slice_type == SliceType::I && header.nal_ref_idc != 0;
+        let is_intra = header.slice_type == SliceType::I;
+        let is_anchor = header.view.is_some_and(|view| view.is_anchor);
+        let is_start = (is_intra || is_anchor) && header.nal_ref_idc != 0;
         let has_point = self.points.last().is_some_and(|point| point.0 == poc);
         if let Some((_, from @ None)) = &mut self.suspicion {
             let is_start = is_start && self.pending.is_empty();
@@ -232,7 +238,7 @@ mod tests {
                 frame_count,
                 is_broken_link,
             });
-            let number = recovery.count();
+            let number = recovery.count(None);
             let trust = recovery.start_picture(&header, poc, 16, message);
             let is_right = |damage| !trust.judge(damage, true).is_some();
             (
@@ -289,7 +295,7 @@ mod tests {
             idr: true,
             ..header()
         };
-        recovery.count();
+        recovery.count(None);
         let trust = recovery.start_picture(&header, 0, 16, None);
         assert_eq!(trust.judge(Damage::NONE, true), Damage::NONE);
         let pictures = [
