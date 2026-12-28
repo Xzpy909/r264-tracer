@@ -54,7 +54,15 @@ encode display 2 "testsrc2=size=48x32:rate=5,setsar=40/33" 40 colorprim=bt2020:t
 #                 WeightedBiprediction=2 DirectModeType=0
 #   views-pairs   FramesToBeEncoded=6 NumberBFrames=0 HierarchicalCoding=0
 #                 NumberReferenceFrames=2 MbInterlace=1 DirectModeType=0
-# and always SearchRange=16 LevelIDC=21.
+#   views-planes         FramesToBeEncoded=5 NumberBFrames=1 HierarchicalCoding=0
+#                        NumberReferenceFrames=3 SliceMode=1 SliceArgument=11
+#   views-planes-fields  FramesToBeEncoded=4 NumberBFrames=1 HierarchicalCoding=0
+#                        NumberReferenceFrames=2 PicInterlace=1 SliceMode=1
+#                        SliceArgument=11 WeightedBiprediction=2
+# and always SearchRange=16 LevelIDC=21. No encoder makes the last two, and no profile
+# has them. They are three streams with YUVFormat=0 SymbolMode=0, of the planes of a
+# 4:4:4 picture, whose slices were put together with their `colour_plane_id`, in the
+# second one in random order. The checksums are of what JM makes of those three.
 
 # The scalable streams come from the ITU's JSVM 9.19.15 (`H264AVCEncoderLibTestStatic`),
 # and the checksums of their highest layer from its decoder. For fields that

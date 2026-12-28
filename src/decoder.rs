@@ -22,9 +22,9 @@ use crate::views::{MAX_VIEWS, SubsetSps, Views};
 /// must not pile up forever.
 const MAX_MESSAGES: usize = 256;
 
-/// No profile has this.
-const SEPARATE_PLANES: Error =
-    Error::Unsupported("separately coded colour planes in 3D or scalable video");
+/// How many places each view has in [`Decoder::views`], for the case that its colour
+/// planes are coded separately. Otherwise only the first one is used.
+const PLANES: usize = 3;
 
 /// Decodes a sequence of NAL units into frames.
 pub struct Decoder {
@@ -34,10 +34,10 @@ pub struct Decoder {
     /// Those of alpha planes.
     alpha_sps: [Option<Arc<Sps>>; 32],
     pps: Vec<Option<Arc<Pps>>>,
-    /// In decoding order. Those after the first one come with their first
-    /// slice.
+    /// In decoding order, [`PLANES`] places for each view. Those after the first one
+    /// come with their first slice.
     views: Vec<ViewDecoder>,
-    /// The one that the last slice was for.
+    /// The first place of the view that the last slice was for.
     current: usize,
     decodes_all_views: bool,
     decodes_all_layers: bool,
@@ -58,7 +58,7 @@ pub struct Decoder {
     in_progress: VecDeque<Arc<SharedPicture>>,
 }
 
-/// What there is of each view.
+/// What there is of each view, or of each colour plane of it.
 #[derive(Default)]
 struct ViewDecoder {
     picture: Option<Picture>,
@@ -367,12 +367,16 @@ impl Decoder {
     fn finish_picture(&mut self) {
         self.start_layers();
         self.decode_picture();
-        let finished = self.views.iter().filter_map(|view| view.finished.as_ref());
-        let mut planes = finished.filter(|plane| plane.sps.separate_colour_plane_flag);
-        // The planes of a frame only make sense together.
-        let shows_planes = planes.any(|plane| plane.decoded.show);
+        for planes in self.views.chunks_mut(PLANES) {
+            let finished = planes.iter_mut().filter_map(|view| view.finished.as_mut());
+            let mut shown: Vec<_> = finished.map(|plane| &mut plane.decoded.show).collect();
+            // The planes of a frame only make sense together.
+            let is_any = shown.iter().any(|show| **show);
+            shown.iter_mut().for_each(|show| **show = is_any);
+        }
+        let mut planes = Vec::new();
         let mut frames = Vec::new();
-        // The first view takes the frames of the others.
+        // The first plane takes the frames of the others, and so does the first view.
         for (place, view) in self.views.iter_mut().enumerate().rev() {
             let Some(finished) = view.finished.take() else {
                 continue;
@@ -383,33 +387,40 @@ impl Decoder {
                 order_count,
                 mut decoded,
             } = finished;
-            decoded.show |= shows_planes;
+            if place % PLANES == 0 {
+                decoded.planes = std::mem::take(&mut planes);
+            }
             if place == 0 {
                 frames.reverse();
                 decoded.views = std::mem::take(&mut frames);
             }
             let frame = view.dpb.finish_picture(&sps, &header, order_count, decoded);
-            frames.extend(frame);
+            match place % PLANES {
+                0 => frames.extend(frame),
+                _ => planes.extend(frame),
+            }
         }
     }
 
     /// Decodes the picture whose slices have all arrived. There are three if the planes
     /// are coded separately.
     fn decode_picture(&mut self) {
-        let mut open = self.views.iter().filter_map(|view| view.picture.as_ref());
+        let open = self.views[self.current..].iter().take(PLANES);
+        let mut open = open.filter_map(|view| view.picture.as_ref());
         let first = open.next().filter(|first| first.format.is_single_plane);
         if let Some((sps, header)) = first.map(|first| (first.sps.clone(), &first.first_header)) {
             let header = header.clone();
-            for plane in 0..3 {
+            for plane in 0..PLANES {
                 // One without any slices is concealed.
-                self.add_view(plane);
-                if self.views[plane].picture.is_none() {
+                let place = self.current + plane;
+                self.add_view(place);
+                if self.views[place].picture.is_none() {
                     let colour_plane_id = plane as u8;
                     let header = SliceHeader {
                         colour_plane_id,
                         ..header.clone()
                     };
-                    self.start_picture(plane, &sps, &header);
+                    self.start_picture(place, &sps, &header);
                 }
             }
         }
@@ -472,8 +483,12 @@ impl Decoder {
             timing,
             messages,
             number,
-            view_id: (header.view).map_or(header.colour_plane_id.into(), |view| view.view_id),
+            view_id: match place % PLANES {
+                0 => header.view.map_or(0, |view| view.view_id),
+                plane => plane as u16,
+            },
             views: Vec::new(),
+            planes: Vec::new(),
             base,
         };
         self.views[place].finished = Some(Finished {
@@ -522,7 +537,8 @@ impl Decoder {
             }
         };
         if sps.separate_colour_plane_flag {
-            return Err(SEPARATE_PLANES);
+            // The standard does not allow this.
+            return Err(Error::Invalid("separate_colour_plane_flag"));
         }
         if !Layers::supports(&sps) {
             return Err(Error::Unsupported("this format in scalable video"));
@@ -561,15 +577,14 @@ impl Decoder {
     /// can be predicted from. Without `views`, that is only to conceal losses.
     fn other_views(&self, place: usize, views: Option<(&Views, ViewHeader)>) -> OtherViews {
         let Some((picture, others)) = (self.views[place].picture.as_ref())
-            .filter(|picture| {
-                let has_views = !picture.format.is_single_plane && picture.sps.alpha.is_none();
-                place > 0 && has_views
-            })
+            .filter(|picture| picture.sps.alpha.is_none())
             .map(|picture| (picture, &self.views[..place]))
         else {
             return OtherViews::default();
         };
-        let pictures = others.iter().map(|other| {
+        // A colour plane is only predicted from the same one of other views.
+        let others = others.iter().skip(place % PLANES).step_by(PLANES);
+        let pictures = others.clone().map(|other| {
             let finished = other.finished.as_ref()?;
             let is_alike = finished.header.parity() == picture.first_header.parity()
                 && finished.sps.format() == picture.format
@@ -581,12 +596,11 @@ impl Decoder {
                     .other_view(finished.order_count, &finished.decoded)
             })
         });
-        let excluded = (0..place).filter(|&place| {
-            let finished = others[place].finished.as_ref();
-            let view = finished.and_then(|finished| finished.header.view);
-            view.is_some_and(|view| !view.is_inter_view)
+        let excluded = others.enumerate().filter_map(|(place, other)| {
+            let view = other.finished.as_ref()?.header.view?;
+            (!view.is_inter_view).then_some(place)
         });
-        let lists = views.map(|(views, header)| views.references(place, header).clone());
+        let lists = views.map(|(views, header)| views.references(place / PLANES, header).clone());
         OtherViews {
             pictures: pictures.collect(),
             lists: lists.unwrap_or_default(),
@@ -643,6 +657,7 @@ impl Decoder {
                 if place >= MAX_VIEWS {
                     return Err(Error::Unsupported("more than 16 views"));
                 }
+                place *= PLANES;
                 views = Some((all, view));
                 Some(subset.sps.clone())
             }
@@ -669,10 +684,7 @@ impl Decoder {
                 false => NalType::Slice,
             };
             sps = alpha_sps;
-            place = 1;
-        }
-        if sps.separate_colour_plane_flag && views.is_some() {
-            return Err(SEPARATE_PLANES);
+            place = PLANES;
         }
         let (header, reader) = SliceHeader::parse(&nal, &sps, &pps)?;
         let mut reader = reader;
@@ -684,10 +696,6 @@ impl Decoder {
             _ => None,
         };
         let start = reader.position();
-        // The slices of planes that are coded separately can come in turns.
-        if sps.separate_colour_plane_flag {
-            place = header.colour_plane_id.into();
-        }
         let mut open = self.views.iter().filter_map(|view| view.picture.as_ref());
         if let Some(picture) = open.next() {
             let first = &picture.first_header;
@@ -697,21 +705,15 @@ impl Decoder {
             if header.redundant_pic_cnt > 0 && is_other_kind {
                 return Ok(());
             }
-            let is_same = first.same_picture(&header);
-            if sps.separate_colour_plane_flag {
-                if !is_same || !Arc::ptr_eq(&sps, &picture.sps) {
-                    self.finish_picture();
-                }
-            } else if place == self.current && !is_same {
+            // Planes that are coded separately must have the same parameters.
+            let is_other_format =
+                sps.separate_colour_plane_flag && !Arc::ptr_eq(&sps, &picture.sps);
+            if place == self.current && (is_other_format || !first.same_picture(&header)) {
                 self.finish_picture();
             }
         }
-        if sps.separate_colour_plane_flag {
-            if self.views.iter().any(|view| view.finished.is_some()) {
-                self.finish_picture();
-            }
-            self.current = 0;
-        } else if place != self.current || self.views[place].finished.is_some() {
+        self.add_view(place);
+        if place != self.current || self.views[place].finished.is_some() {
             // Later views belong to the same moment, others to the next one.
             match place > self.current {
                 true => self.decode_picture(),
@@ -726,7 +728,11 @@ impl Decoder {
             }
             self.current = place;
         }
-        self.add_view(place);
+        // The slices of planes that are coded separately can come in turns.
+        if sps.separate_colour_plane_flag {
+            place += usize::from(header.colour_plane_id);
+            self.add_view(place);
+        }
         // The Extended profile does not have these together with anything from others.
         if pps.entropy_coding_mode_flag
             || pps.transform_8x8_mode_flag
@@ -788,7 +794,7 @@ impl Decoder {
         Ok(())
     }
 
-    /// Prepares for the view at `place` in decoding order.
+    /// Prepares for the view or plane at `place`.
     fn add_view(&mut self, place: usize) {
         while self.views.len() <= place {
             let dpb = Dpb::for_other_view(self.views.len());
@@ -858,6 +864,11 @@ impl Decoder {
         picture.messages = messages;
         let order_count = picture.order_count;
         view.picture = Some(picture);
+        // The other planes of a view follow the first one, whatever is wrong with them.
+        let planes = self.views[place - place % PLANES..].iter().take(PLANES);
+        if planes.filter(|plane| plane.picture.is_some()).count() > 1 {
+            return;
+        }
         // If they are not of the same moment, some were lost in between.
         let is_other_moment = |other: &ViewDecoder| {
             let finished = other.finished.as_ref();
