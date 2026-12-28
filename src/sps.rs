@@ -139,10 +139,16 @@ pub struct Vui {
     /// `None` when the stream does not describe its colours.
     pub colour_description: Option<ColourDescription>,
     pub timing: Option<Timing>,
+    /// `None` without parameters of the hypothetical reference decoder.
+    pub delay_lengths: Option<DelayLengths>,
+    /// Whether SEI messages tell how to show each picture.
+    pub pic_struct_present_flag: bool,
     pub bitstream_restriction: Option<BitstreamRestriction>,
 }
 
-/// Colour description codes (Tables E-3 to E-5).
+/// What the colours of a video mean. The codes are those of Tables E-3 to E-5,
+/// which are the same as in other video formats (ITU-T H.273). 1 stands for
+/// BT.709 in all three, which is what most HD video has, and 2 for unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct ColourDescription {
@@ -158,6 +164,15 @@ pub struct Timing {
     pub num_units_in_tick: u32,
     pub time_scale: u32,
     pub fixed_frame_rate_flag: bool,
+}
+
+/// Widths in bits of numbers in picture timing SEI messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct DelayLengths {
+    pub cpb_removal_delay: u8,
+    pub dpb_output_delay: u8,
+    pub time_offset: u8,
 }
 
 /// The restrictions that matter for output order.
@@ -371,18 +386,17 @@ fn parse_vui(r: &mut BitReader) -> Result<Vui> {
             fixed_frame_rate_flag: r.flag()?,
         });
     }
-    let nal_hrd = r.flag()?;
-    if nal_hrd {
-        skip_hrd(r)?;
+    // For NAL units and for slices only. If both are there, the lengths are the
+    // same.
+    for _ in 0..2 {
+        if r.flag()? {
+            vui.delay_lengths = Some(parse_hrd(r)?);
+        }
     }
-    let vcl_hrd = r.flag()?;
-    if vcl_hrd {
-        skip_hrd(r)?;
-    }
-    if nal_hrd || vcl_hrd {
+    if vui.delay_lengths.is_some() {
         r.flag()?; // low_delay_hrd_flag
     }
-    r.flag()?; // pic_struct_present_flag
+    vui.pic_struct_present_flag = r.flag()?;
     if r.flag()? {
         r.flag()?; // motion_vectors_over_pic_boundaries_flag
         r.ue()?; // max_bytes_per_pic_denom
@@ -402,8 +416,8 @@ fn parse_vui(r: &mut BitReader) -> Result<Vui> {
     Ok(vui)
 }
 
-/// `hrd_parameters()`, which decoding has no use for.
-fn skip_hrd(r: &mut BitReader) -> Result<()> {
+/// `hrd_parameters()`, of which only the lengths at the end are of use.
+fn parse_hrd(r: &mut BitReader) -> Result<DelayLengths> {
     let count = 1 + r.ue_max(31, "cpb_cnt_minus1")?;
     r.bits(8)?; // bit_rate_scale, cpb_size_scale
     for _ in 0..count {
@@ -411,6 +425,10 @@ fn skip_hrd(r: &mut BitReader) -> Result<()> {
         r.ue()?; // cpb_size_value_minus1
         r.flag()?; // cbr_flag
     }
-    r.bits(20)?; // three delay lengths and time_offset_length
-    Ok(())
+    r.bits(5)?; // initial_cpb_removal_delay_length_minus1
+    Ok(DelayLengths {
+        cpb_removal_delay: 1 + r.bits(5)? as u8,
+        dpb_output_delay: 1 + r.bits(5)? as u8,
+        time_offset: r.bits(5)? as u8,
+    })
 }

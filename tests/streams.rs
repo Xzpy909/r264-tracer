@@ -3,7 +3,8 @@
 mod common;
 
 use r264_tracer::nal::{self, NalType, NalUnit};
-use r264_tracer::{ChromaFormat, Decoder, Frame, pps::Pps, slice::SliceHeader, sps::Sps};
+use r264_tracer::{ChromaFormat, ColourDescription, Decoder, Frame, Scan};
+use r264_tracer::{pps::Pps, slice::SliceHeader, sps::Sps};
 
 macro_rules! stream {
     ($name:literal) => {
@@ -15,7 +16,7 @@ macro_rules! stream {
     };
 }
 
-const STREAMS: [(&str, &[u8], &str); 32] = [
+const STREAMS: [(&str, &[u8], &str); 33] = [
     stream!("slices"),
     stream!("sliced-deblocking"),
     stream!("noise"),
@@ -59,6 +60,8 @@ const STREAMS: [(&str, &[u8], &str); 32] = [
     stream!("lossless-high10-422"),
     stream!("random-lossless"),
     stream!("random-pairs-lossless-high10-422"),
+    // With a description of its colours.
+    stream!("display"),
 ];
 
 fn crc32(data: &[u8]) -> u32 {
@@ -149,6 +152,52 @@ fn frames_with_more_chroma() {
     assert_eq!(frame.to_i420_16(), expected);
     let rounded = expected.iter().map(|&s| ((s + 2) / 4).min(255) as u8);
     assert!(rounded.eq(frame.to_i420()));
+}
+
+#[test]
+fn frames_tell_how_to_show_them() {
+    let find = |name| STREAMS.into_iter().find(|s| s.0 == name).unwrap().1;
+    let frame = &common::decode(find("display"))[0];
+    assert_eq!(frame.sample_aspect_ratio(), Some((40, 33)));
+    let colours = ColourDescription {
+        colour_primaries: 9,
+        transfer_characteristics: 16,
+        matrix_coefficients: 9,
+    };
+    assert_eq!(frame.colour_description(), Some(colours));
+    assert!(frame.is_full_range());
+    assert_eq!(frame.scan(), Scan::Progressive);
+
+    let frame = &common::decode(find("interlaced"))[0];
+    assert_eq!(frame.sample_aspect_ratio(), Some((1, 1)));
+    assert_eq!(frame.colour_description(), None);
+    assert!(!frame.is_full_range());
+    let has = |name, scan| {
+        let frames = common::decode(find(name));
+        frames.iter().filter(|f| f.scan() == scan).count()
+    };
+    assert_eq!(has("interlaced", Scan::TopFieldFirst), 8);
+    assert_eq!(has("random-fields", Scan::TopFieldFirst), 8);
+    assert_eq!(has("random-fields", Scan::BottomFieldFirst), 6);
+    assert_eq!(has("random-fields", Scan::Progressive), 10);
+
+    // A picture timing message says that each second picture is a whole frame.
+    let mut decoder = Decoder::new();
+    let mut pictures = 0;
+    for unit in nal::annex_b_units(find("interlaced")) {
+        // The first bit after the header is 1 in the first slice of a picture.
+        if is_slice(unit) && unit[1] & 0x80 != 0 {
+            pictures += 1;
+            if pictures % 2 == 0 {
+                decoder.decode_nal(&[6, 1, 1, 0x04, 0x80]).unwrap();
+            }
+        }
+        decoder.decode_nal(unit).unwrap();
+    }
+    decoder.flush();
+    let frames: Vec<_> = std::iter::from_fn(|| decoder.next_frame()).collect();
+    let progressive = frames.iter().filter(|f| f.scan() == Scan::Progressive);
+    assert_eq!((progressive.count(), frames.len()), (4, 8));
 }
 
 /// Decodes as an application does, which takes frames as they come.

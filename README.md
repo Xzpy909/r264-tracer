@@ -22,7 +22,7 @@ from the public specification (ITU-T H.264). There is no encoder.
 | Transform | 4x4 and 8x8, with scaling matrices, or none in lossless macroblocks |
 | Weighted prediction | Explicit and implicit |
 | Reference pictures | Short-term and long-term, reordering, gaps in `frame_num` |
-| Output | In display order |
+| Output | In display order, with aspect ratio, colour description, and field order of interlaced video |
 | Slices | Several per picture, in any order, slice groups (FMO), redundant slices |
 | Deblocking | Complete for the above |
 
@@ -53,7 +53,7 @@ frame is not in the stream, the frame shows the other one with its lines doubled
 7. **Later** (done): 10-bit video, pictures from MP4 and MKV files, interlaced
    video, slice groups and redundant slices, 4:2:2 chroma.
 8. **Lossless** (done): transform bypass for 4:2:0 and 4:2:2 video.
-9. **Display information**: colour description, sample aspect ratio, and
+9. **Display information** (done): colour description, sample aspect ratio, and
    whether a frame is interlaced and which field comes first.
 10. **4:4:4 and RGB**: 4:4:4 chroma with 8 to 10 bits, also lossless.
 11. **Captions and clean starts**: captions and other SEI messages, and knowing
@@ -89,6 +89,12 @@ rounded to that; `Frame::to_i420_16` and `Frame::rows_16` give all of them. Of
 4:2:2 video, both `to_i420` functions average every two rows of chroma.
 `Frame::rows` and `Frame::rows_16` give the rows as they are, and
 `Frame::chroma_format` and `Frame::plane_size` tell how many there are.
+
+To show a frame correctly, a player also needs to know a few things about it.
+`Frame::sample_aspect_ratio` gives the shape of its samples,
+`Frame::colour_description` and `Frame::is_full_range` tell which colours they
+stand for, and `Frame::scan` tells whether it is interlaced and which field comes
+first. Many streams say nothing about colours.
 
 This library does not read MP4 and MKV files itself. When another one does, give
 the decoder what it finds:
@@ -137,7 +143,8 @@ cargo test --release matches_ffmpeg -- --ignored
 ```
 
 - `tests/ffmpeg_sweep.rs` encodes 3900 small streams with x264 at different
-  quantizers, slice layouts, prediction and filter settings.
+  quantizers, slice layouts, prediction and filter settings. A second test in it
+  checks aspect ratio, colours and field order.
 - `src/random_syntax.rs` makes pictures from random valid syntax, which reaches
   every macroblock type, every CAVLC code and rare uses of reference pictures,
   fields, pairs of macroblocks and prediction weights.

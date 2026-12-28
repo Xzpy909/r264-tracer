@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::frame::Frame;
+use crate::frame::{Display, Frame, Scan};
 use crate::sample::Format;
+use crate::sei::PictureTiming;
 use crate::shared::{SharedPicture, View};
 use crate::slice::{ListModification, MarkingOperation, RefPicMarking, SliceHeader, SliceType};
 use crate::slice_context::ReferenceLists;
@@ -258,6 +259,7 @@ pub(crate) struct Decoded {
     /// Whether it is worth output.
     pub show: bool,
     pub timestamp: Option<i64>,
+    pub timing: Option<PictureTiming>,
 }
 
 #[derive(Clone, Default)]
@@ -272,6 +274,8 @@ pub(crate) struct Dpb {
     previous: Option<Previous>,
     /// Set while the second field of the last entry can still come.
     open: Option<Open>,
+    /// Whether the last picture that tells is interlaced.
+    shows_fields: Option<bool>,
     next_id: u32,
     ready: VecDeque<Frame>,
 }
@@ -322,6 +326,7 @@ impl Dpb {
             // of no more use then, and neither are they without one.
             self.output_all();
             self.entries.clear();
+            self.shows_fields = None;
             (self.size_in_mbs, self.format, self.is_interlaced) = format;
         }
         if self.open.is_some() {
@@ -720,6 +725,7 @@ impl Dpb {
             field,
             show,
             timestamp,
+            timing,
         } = decoded;
         let poc = [order_count.top, order_count.bottom];
         match (header.parity(), self.entries.last_mut()) {
@@ -730,6 +736,7 @@ impl Dpb {
                 entry.is_empty &= !show;
             }
             (parity, _) => {
+                let scan = self.scan(sps, header, order_count, timing);
                 let is_there = |field: usize| parity.is_none_or(|parity| parity == field);
                 let mut fields = [None, None];
                 if let Some(parity) = parity {
@@ -751,6 +758,7 @@ impl Dpb {
                         picture: frame,
                         crop: sps.crop,
                         timestamp,
+                        display: Display::new(sps, scan),
                     }),
                 });
                 self.next_id = self.next_id.wrapping_add(1);
@@ -762,6 +770,47 @@ impl Dpb {
         });
         if self.open.is_none() {
             self.output(sps);
+        }
+    }
+
+    /// How to show a frame, given its only or first picture. Which field comes
+    /// first is a guess, for the case that both have the same order count.
+    fn scan(
+        &mut self,
+        sps: &Sps,
+        header: &SliceHeader,
+        order_count: OrderCount,
+        timing: Option<PictureTiming>,
+    ) -> Scan {
+        let has_fields = header.field_pic_flag || sps.mb_adaptive_frame_field_flag;
+        let is_interlaced = match timing {
+            Some(timing) if timing.is_interlaced.is_some() => timing.is_interlaced,
+            _ if header.field_pic_flag => Some(true),
+            Some(timing) => match timing.pic_struct {
+                // Two fields one after the other. This is said of interlaced
+                // video, but also of films in between of the next kind.
+                3 | 4 => has_fields.then_some(true),
+                // Whole frames, or three fields, which stretch films from 24 to
+                // 30 frames per second.
+                _ => Some(false),
+            },
+            None if has_fields => Some(true),
+            None => {
+                let is_whole = sps.frame_mbs_only_flag || order_count.top == order_count.bottom;
+                is_whole.then_some(false)
+            }
+        };
+        // Interlaced video can have single frames that are coded as a whole, and
+        // they do not always tell. Then they are like those before them.
+        self.shows_fields = is_interlaced.or(self.shows_fields);
+        let bottom_first = match header.parity() {
+            Some(parity) => parity == 1,
+            None => timing.is_some_and(|timing| matches!(timing.pic_struct, 4 | 6)),
+        };
+        match (self.shows_fields.unwrap_or(true), bottom_first) {
+            (false, _) => Scan::Progressive,
+            (true, false) => Scan::TopFieldFirst,
+            (true, true) => Scan::BottomFieldFirst,
         }
     }
 
@@ -900,8 +949,12 @@ impl Dpb {
             .iter_mut()
             .filter(|e| e.waiting.is_some())
             .min_by_key(|e| e.poc());
-        match first.and_then(|e| e.waiting.take()) {
-            Some(frame) => {
+        let frame = first.and_then(|entry| Some((entry.poc, entry.waiting.take()?)));
+        match frame {
+            Some((poc, mut frame)) => {
+                if let [Some(top), Some(bottom)] = poc {
+                    frame.display.scan = frame.display.scan.in_order(top, bottom);
+                }
                 self.ready.push_back(frame);
                 true
             }
