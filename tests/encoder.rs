@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{decode, raw};
-use r264_tracer::encoder::{Encoder, Image, Settings};
+use r264_tracer::encoder::{Encoder, Image, RateControl, Settings};
 
 /// Size, and a source for FFmpeg.
 const SOURCES: [((usize, usize), &str); 6] = [
@@ -62,7 +62,12 @@ fn ffmpeg_decodes_the_same() {
         assert_eq!(video.len(), FRAMES * size);
         for quantizer in QUANTIZERS {
             let mut settings = Settings::new(width, height);
-            settings.quantizer = quantizer;
+            // All the same in every third stream.
+            settings.rate_control = match quantizer % 3 {
+                0 => RateControl::Quantizer(quantizer),
+                _ => RateControl::Quality(quantizer.into()),
+            };
+            settings.lookahead = quantizer.into();
             settings.key_frame_interval = 14;
             // 0 to 7, and different ones for each source.
             settings.b_frames = ((usize::from(quantizer) + width / 16) % 8) as u8;

@@ -48,8 +48,12 @@ pub(super) struct Search<'a> {
 
 impl Search<'_> {
     /// Returns the best motion vector and its cost. Besides the obvious places, the
-    /// search starts at the best of `starts`.
-    pub fn run(&self, starts: impl Iterator<Item = MotionVector>) -> (MotionVector, u32) {
+    /// search starts at the best of `starts`. `distances` are for [`Self::refine`].
+    pub fn run(
+        &self,
+        starts: impl Iterator<Item = MotionVector>,
+        distances: &[i32],
+    ) -> (MotionVector, u32) {
         // Whole samples first.
         let first = [self.predicted, MotionVector::default()];
         let mut best = ((0, 0), u32::MAX);
@@ -69,7 +73,7 @@ impl Search<'_> {
         self.step(&SQUARE, &mut best);
 
         // Then halves and quarters, where the transform makes a difference.
-        self.refine(vector((best.0.0 * 4, best.0.1 * 4)), &[2, 1])
+        self.refine(vector((best.0.0 * 4, best.0.1 * 4)), distances)
     }
 
     /// Tries the places around a vector at some distances in quarters of a sample,

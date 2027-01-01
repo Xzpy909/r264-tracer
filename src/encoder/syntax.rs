@@ -60,6 +60,11 @@ pub(super) struct Coded {
     pub shape: Shape,
 }
 
+/// Whether the stream has a quantizer and levels for a macroblock.
+pub(super) fn has_levels(mb: &Macroblock) -> bool {
+    mb.kind == Kind::Intra16x16 || mb.coded_block_pattern != 0
+}
+
 /// Writes the macroblocks of a slice.
 pub(super) struct MacroblockWriter<'a> {
     pub cabac: &'a mut CabacEncoder,
@@ -68,6 +73,10 @@ pub(super) struct MacroblockWriter<'a> {
     pub slice_type: SliceType,
     /// How many pictures there are in each reference list.
     pub references: [usize; 2],
+    /// `QP` of the last macroblock, and whether it was different from the one before
+    /// that.
+    pub last_qp: i8,
+    pub last_qp_changed: bool,
 }
 
 impl MacroblockWriter<'_> {
@@ -91,7 +100,8 @@ impl MacroblockWriter<'_> {
         self.intra_type(None);
     }
 
-    /// `macroblock_layer()` for the other kinds. This also notes the differences of
+    /// `macroblock_layer()` for the other kinds. The quantizer in the macroblock has to
+    /// be that of the last one if [`has_levels`] says no. This also notes the differences of
     /// motion vectors in the macroblock.
     pub fn macroblock(&mut self, coded: &mut Coded) {
         let mb = &mut coded.macroblock;
@@ -120,11 +130,26 @@ impl MacroblockWriter<'_> {
         if matches!(mb.kind, Kind::Inter | Kind::Direct) && has_luma && coded.shape.allows_8x8() {
             self.transform_8x8_flag(mb);
         }
-        if mb.coded_block_pattern != 0 || mb.kind == Kind::Intra16x16 {
-            // mb_qp_delta is always 0.
-            self.cabac.decision(60, false);
+        if has_levels(mb) {
+            self.qp_delta(mb.qp - self.last_qp);
             self.residual(mb, &coded.levels);
         }
+    }
+
+    /// `mb_qp_delta`.
+    fn qp_delta(&mut self, delta: i8) {
+        // It wraps around, and there is one more on the negative side.
+        let delta = (i32::from(delta) + 26).rem_euclid(52) - 26;
+        let code = match delta {
+            1.. => 2 * delta - 1,
+            _ => -2 * delta,
+        };
+        let mut context = 60 + usize::from(self.last_qp_changed);
+        for i in 0..code {
+            self.cabac.decision(context, true);
+            context = if i == 0 { 62 } else { 63 };
+        }
+        self.cabac.decision(context, false);
     }
 
     /// `transform_size_8x8_flag`.

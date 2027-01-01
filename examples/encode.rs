@@ -7,9 +7,16 @@
 //! ffmpeg -i clip.mp4 -pix_fmt yuv420p -f yuv4mpegpipe - | encode - clip.h264
 //! ```
 //!
-//! After that, `--quantizer 30` sets the quantizer and `--key-frames 60` after how
-//! many frames there is a key frame. `--references 1` is faster than the usual 3, and so is
-//! `--b-frames 0`.
+//! More options can follow:
+//!
+//! - `--quality 30` for smaller files than with the usual 23
+//! - `--bitrate 2000` for an average of 2000 kbit/s instead
+//! - `--max-bitrate 4000:8000` for at most 4000 kbit/s with a buffer of 8000 kbit
+//! - `--quantizer 30` for the same quantizer everywhere
+//! - `--masking false` to treat smooth and noisy areas alike
+//! - `--lookahead 0` to encode each frame as soon as possible
+//! - `--key-frames 60` for a key frame at least every 60 frames
+//! - `--references 1` and `--b-frames 0`, which are faster than the usual 3
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -18,14 +25,16 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use r264_tracer::encoder::{Encoder, Image, Settings};
+use r264_tracer::encoder::{Encoder, Image, MaxBitrate, RateControl, Settings};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [input, output, options @ ..] = args.as_slice() else {
         eprintln!(
-            "usage: encode <input.y4m> <output.h264> [--quantizer <0 to 51>] \
-             [--key-frames <interval>] [--references <1 to 16>] [--b-frames <0 to 16>]"
+            "usage: encode <input.y4m> <output.h264> [--quality <0 to 51>] \
+             [--bitrate <kbit/s>] [--max-bitrate <kbit/s>[:<kbit>]] [--quantizer <0 to 51>] \
+             [--masking <true or false>] [--lookahead <frames>] [--key-frames <interval>] \
+             [--references <1 to 16>] [--b-frames <0 to 16>]"
         );
         return ExitCode::FAILURE;
     };
@@ -46,7 +55,24 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
     let mut settings = read_header(&mut input)?;
     for option in options.chunks(2) {
         match option {
-            [name, value] if name == "--quantizer" => settings.quantizer = value.parse()?,
+            [name, value] if name == "--quantizer" => {
+                settings.rate_control = RateControl::Quantizer(value.parse()?);
+            }
+            [name, value] if name == "--quality" => {
+                settings.rate_control = RateControl::Quality(value.parse()?);
+            }
+            [name, value] if name == "--bitrate" => {
+                settings.rate_control = RateControl::Bitrate(kilobits(value)?);
+            }
+            [name, value] if name == "--max-bitrate" => {
+                let (rate, buffer) = value.split_once(':').unwrap_or((value, value));
+                settings.max_bitrate = Some(MaxBitrate {
+                    bits_per_second: kilobits(rate)?,
+                    buffer: kilobits(buffer)?,
+                });
+            }
+            [name, value] if name == "--lookahead" => settings.lookahead = value.parse()?,
+            [name, value] if name == "--masking" => settings.masking = value.parse()?,
             [name, value] if name == "--key-frames" => {
                 settings.key_frame_interval = value.parse()?;
             }
@@ -88,6 +114,12 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
         time.as_secs_f64() * 1000.0 / frames.max(1) as f64
     );
     Ok(())
+}
+
+/// Reads a number of kilobits.
+fn kilobits(value: &str) -> Result<u32, Box<dyn Error>> {
+    let bits = value.parse::<u32>()?.checked_mul(1000);
+    bits.ok_or_else(|| "too many kilobits".into())
 }
 
 /// Reads a line, which is empty only at the end.

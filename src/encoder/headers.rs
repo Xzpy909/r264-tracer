@@ -1,7 +1,7 @@
 //! Parameter sets and slice headers (clause 7.3.2 and 7.3.3).
 
 use super::bits::BitWriter;
-use super::{EncodeError, Settings};
+use super::{EncodeError, MaxBitrate, Settings};
 use crate::slice::PredWeightTable;
 
 /// `log2_max_frame_num`.
@@ -28,6 +28,10 @@ pub(super) struct Level {
     /// The limit for the vertical part of motion vectors in luma samples. It is
     /// larger from level 6 on, but that is of no use here.
     pub vertical_range: i16,
+    /// `MaxBR` and `MaxCPB`: bits in a second, and in the buffer before decoding. Both
+    /// in thousands.
+    bit_rate: u32,
+    buffer: u32,
 }
 
 impl Level {
@@ -44,6 +48,7 @@ const fn level(
     frame_size: u64,
     references: u64,
     vertical_range: i16,
+    (bit_rate, buffer): (u32, u32),
 ) -> Level {
     Level {
         idc,
@@ -51,36 +56,56 @@ const fn level(
         frame_size,
         references,
         vertical_range,
+        bit_rate,
+        buffer,
     }
 }
 
-/// Of levels that only differ in the bit rate, this has the highest, because the
-/// bit rate is not known in advance.
-const LEVELS: [Level; 16] = [
-    level(10, 1_485, 99, 396, 64),
-    level(11, 3_000, 396, 900, 128),
-    level(12, 6_000, 396, 2_376, 128),
-    level(20, 11_880, 396, 2_376, 128),
-    level(21, 19_800, 792, 4_752, 256),
-    level(22, 20_250, 1_620, 8_100, 256),
-    level(30, 40_500, 1_620, 8_100, 256),
-    level(31, 108_000, 3_600, 18_000, 512),
-    level(32, 216_000, 5_120, 20_480, 512),
-    level(41, 245_760, 8_192, 32_768, 512),
-    level(42, 522_240, 8_704, 34_816, 512),
-    level(50, 589_824, 22_080, 110_400, 512),
-    level(51, 983_040, 36_864, 184_320, 512),
-    level(52, 2_073_600, 36_864, 184_320, 512),
-    level(60, 4_177_920, 139_264, 696_320, 512),
-    level(62, 16_711_680, 139_264, 696_320, 512),
+/// The bit rates are those for the High profile, in units of 1000 bits in a second.
+const LEVELS: [Level; 19] = [
+    level(10, 1_485, 99, 396, 64, (80, 218)),
+    level(11, 3_000, 396, 900, 128, (240, 625)),
+    level(12, 6_000, 396, 2_376, 128, (480, 1_250)),
+    level(13, 11_880, 396, 2_376, 128, (960, 2_500)),
+    level(20, 11_880, 396, 2_376, 128, (2_500, 2_500)),
+    level(21, 19_800, 792, 4_752, 256, (5_000, 5_000)),
+    level(22, 20_250, 1_620, 8_100, 256, (5_000, 5_000)),
+    level(30, 40_500, 1_620, 8_100, 256, (12_500, 12_500)),
+    level(31, 108_000, 3_600, 18_000, 512, (17_500, 17_500)),
+    level(32, 216_000, 5_120, 20_480, 512, (25_000, 25_000)),
+    level(40, 245_760, 8_192, 32_768, 512, (25_000, 31_250)),
+    level(41, 245_760, 8_192, 32_768, 512, (62_500, 78_125)),
+    level(42, 522_240, 8_704, 34_816, 512, (62_500, 78_125)),
+    level(50, 589_824, 22_080, 110_400, 512, (168_750, 168_750)),
+    level(51, 983_040, 36_864, 184_320, 512, (300_000, 300_000)),
+    level(52, 2_073_600, 36_864, 184_320, 512, (300_000, 300_000)),
+    level(60, 4_177_920, 139_264, 696_320, 512, (300_000, 300_000)),
+    level(61, 8_355_840, 139_264, 696_320, 512, (600_000, 600_000)),
+    level(
+        62,
+        16_711_680,
+        139_264,
+        696_320,
+        512,
+        (1_000_000, 1_000_000),
+    ),
 ];
+
+/// These are like the next one, but for lower bit rates. So they are only for streams
+/// with a limit.
+const FOR_LOW_BIT_RATES: [u8; 2] = [13, 40];
 
 /// The frame rate that counts for the level if there is none in the settings.
 const DEFAULT_RATE: (u32, u32) = (30, 1);
 
 impl Level {
-    /// The lowest level for a size in macroblocks and a frame rate.
-    fn for_size((width, height): (usize, usize), rate: (u32, u32)) -> Option<Level> {
+    /// The lowest level for a size in macroblocks, a frame rate, and a limit for the bit
+    /// rate if there is one.
+    fn for_size(
+        (width, height): (usize, usize),
+        rate: (u32, u32),
+        limit: Option<MaxBitrate>,
+    ) -> Option<Level> {
         let [width, height] = [width, height].map(|size| size as u64);
         let count = width.checked_mul(height)?;
         LEVELS.into_iter().find(|level| {
@@ -89,6 +114,13 @@ impl Level {
                 && longest * longest <= 8 * level.frame_size
                 && u128::from(count) * u128::from(rate.0)
                     <= u128::from(level.speed) * u128::from(rate.1)
+                && match limit {
+                    None => !FOR_LOW_BIT_RATES.contains(&level.idc),
+                    Some(limit) => {
+                        limit.bits_per_second.div_ceil(1000) <= level.bit_rate
+                            && limit.buffer.div_ceil(1000) <= level.buffer
+                    }
+                }
         })
     }
 }
@@ -269,7 +301,8 @@ impl Headers {
         let Settings { width, height, .. } = *settings;
         let size = (width.div_ceil(16), height.div_ceil(16));
         let rate = settings.frame_rate.unwrap_or(DEFAULT_RATE);
-        let level = Level::for_size(size, rate).ok_or(EncodeError::TooLarge)?;
+        let level =
+            Level::for_size(size, rate, settings.max_bitrate).ok_or(EncodeError::TooLarge)?;
         let possible = (level.references / (size.0 * size.1) as u64).min(16) as u32;
 
         // B-frames need the pictures on both sides, and one more for each level.
@@ -376,7 +409,7 @@ mod tests {
     fn levels() {
         let level = |width, height, rate| {
             let size = (usize::div_ceil(width, 16), usize::div_ceil(height, 16));
-            Level::for_size(size, (rate, 1)).map(|level| level.idc)
+            Level::for_size(size, (rate, 1), None).map(|level| level.idc)
         };
         assert_eq!(level(176, 144, 15), Some(10));
         assert_eq!(level(720, 576, 25), Some(30));
@@ -392,5 +425,17 @@ mod tests {
         assert_eq!(level(16_880, 16, 1), Some(60));
         assert_eq!(level(16_896, 16, 1), None);
         assert_eq!(level(7680, 4320, 1000), None);
+
+        let limited = |bits_per_second, buffer| {
+            let limit = MaxBitrate {
+                bits_per_second,
+                buffer,
+            };
+            Level::for_size((120, 68), (30, 1), Some(limit)).map(|level| level.idc)
+        };
+        assert_eq!(limited(25_000_000, 31_250_000), Some(40));
+        assert_eq!(limited(25_000_001, 31_250_000), Some(41));
+        assert_eq!(limited(1_000_000, 100_000_000), Some(50));
+        assert_eq!(limited(u32::MAX, 1), None);
     }
 }
