@@ -227,13 +227,18 @@ The encoder is **unfinished**. It is only there with the Cargo feature
 `unstable-encoder`, and its API can change in any release, also in those that
 promise not to break anything else.
 
-So far it makes streams of the High profile from progressive 8-bit 4:2:0 video, with
-key frames, P-frames and B-frames. It has all sizes of blocks for intra prediction and
-motion, several reference frames, weighted prediction for fades, both transforms,
-CABAC, motion vectors in quarters of a sample and deblocking. It can aim for a constant
-quality or an average bit rate, and keep to a maximum bit rate. For that it looks ahead
-to find new scenes and the parts that later frames reuse. Still missing is speed. The
+So far it makes streams of the High, Main and Constrained Baseline profiles from
+progressive 8-bit 4:2:0 video, with key frames, P-frames and B-frames. It has all sizes of
+blocks for intra prediction and motion, several reference frames, weighted prediction for
+fades, both transforms, CABAC and CAVLC, motion vectors in quarters of a sample and
+deblocking. It can aim for a constant quality or an average bit rate, and keep to a
+maximum bit rate. For that it looks ahead to find new scenes and the parts that later
+frames reuse. Still missing is speed. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
+
+It does not write MP4 or MKV files, but gives programs for them all they need: packets
+with lengths in place of start codes, the contents of `avcC` or `CodecPrivate`, and when
+to show and to decode each frame. Streams tell their colours and the shape of pixels.
 
 `examples/encode.rs` encodes `.y4m` files, or what FFmpeg sends it:
 

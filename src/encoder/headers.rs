@@ -1,8 +1,9 @@
 //! Parameter sets and slice headers (clause 7.3.2 and 7.3.3).
 
-use super::bits::BitWriter;
-use super::{EncodeError, MaxBitrate, Settings};
+use super::bits::{BitWriter, write_unit};
+use super::{EncodeError, MaxBitrate, Profile, Settings};
 use crate::slice::PredWeightTable;
+use crate::sps::ASPECT_RATIOS;
 
 /// `log2_max_frame_num`.
 const FRAME_NUM_BITS: u32 = 8;
@@ -10,6 +11,10 @@ const FRAME_NUM_BITS: u32 = 8;
 /// `log2_max_pic_order_cnt_lsb`. Pictures that are near each other in the stream are
 /// less than half of what that can count apart.
 const ORDER_BITS: u32 = 8;
+
+/// The first bytes of NAL units with parameter sets.
+pub(super) const SPS_HEADER: u8 = 0x67;
+pub(super) const PPS_HEADER: u8 = 0x68;
 
 /// `pic_init_qp`.
 const INITIAL_QP: i32 = 26;
@@ -105,7 +110,13 @@ impl Level {
         (width, height): (usize, usize),
         rate: (u32, u32),
         limit: Option<MaxBitrate>,
+        profile: Profile,
     ) -> Option<Level> {
+        // Simpler profiles only have four fifths of the bit rates.
+        let in_high = |bits: u32| match profile {
+            Profile::High => bits.div_ceil(1000),
+            _ => (u64::from(bits.div_ceil(1000)) * 5 / 4) as u32,
+        };
         let [width, height] = [width, height].map(|size| size as u64);
         let count = width.checked_mul(height)?;
         LEVELS.into_iter().find(|level| {
@@ -117,8 +128,8 @@ impl Level {
                 && match limit {
                     None => !FOR_LOW_BIT_RATES.contains(&level.idc),
                     Some(limit) => {
-                        limit.bits_per_second.div_ceil(1000) <= level.bit_rate
-                            && limit.buffer.div_ceil(1000) <= level.buffer
+                        in_high(limit.bits_per_second) <= level.bit_rate
+                            && in_high(limit.buffer) <= level.buffer
                     }
                 }
         })
@@ -139,6 +150,7 @@ pub(super) struct Headers {
     /// How often the one in the middle of a row of B-frames can be a reference for
     /// each half of the others.
     pub b_levels: u32,
+    pub has_cabac: bool,
     /// The RBSPs of the parameter sets.
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
@@ -157,7 +169,8 @@ pub(super) enum SliceKind {
         references: u32,
         /// The frame numbers that list 0 starts with, if it is not in the usual order.
         first: Vec<u32>,
-        weights: PredWeightTable,
+        /// If the profile has them.
+        weights: Option<PredWeightTable>,
     },
     B {
         /// How many there are in list 0 and 1. They are in the usual order.
@@ -181,6 +194,7 @@ pub(super) struct SliceStart {
     pub qp: u8,
     /// How many references a P slice has according to the PPS.
     pub default_references: u32,
+    pub has_cabac: bool,
 }
 
 impl SliceStart {
@@ -226,7 +240,9 @@ impl SliceStart {
                     w.ue(references - 1);
                 }
                 self.write_list(&mut w, first);
-                write_weights(&mut w, weights);
+                if let Some(weights) = weights {
+                    write_weights(&mut w, weights);
+                }
             }
             SliceKind::B { references } => {
                 // direct_spatial_mv_pred_flag
@@ -252,8 +268,10 @@ impl SliceStart {
                     w.ue(1).ue(self.frame_number - unused - 1).ue(0);
                 }
             }
-            // cabac_init_idc
-            w.ue(0);
+            if self.has_cabac {
+                // cabac_init_idc
+                w.ue(0);
+            }
         }
         w.se(i32::from(self.qp) - INITIAL_QP);
         w
@@ -301,12 +319,14 @@ impl Headers {
         let Settings { width, height, .. } = *settings;
         let size = (width.div_ceil(16), height.div_ceil(16));
         let rate = settings.frame_rate.unwrap_or(DEFAULT_RATE);
-        let level =
-            Level::for_size(size, rate, settings.max_bitrate).ok_or(EncodeError::TooLarge)?;
+        let profile = settings.profile;
+        let level = Level::for_size(size, rate, settings.max_bitrate, profile)
+            .ok_or(EncodeError::TooLarge)?;
         let possible = (level.references / (size.0 * size.1) as u64).min(16) as u32;
 
         // B-frames need the pictures on both sides, and one more for each level.
-        let b_frames = if possible < 2 { 0 } else { settings.b_frames };
+        let has_b_frames = possible >= 2 && profile != Profile::Baseline;
+        let b_frames = if has_b_frames { settings.b_frames } else { 0 };
         let wanted_levels = (u32::from(b_frames) + 1).ilog2().saturating_sub(1);
         let b_levels = wanted_levels.min(possible.saturating_sub(2));
         let needed = if b_frames > 0 { 2 + b_levels } else { 1 };
@@ -317,11 +337,49 @@ impl Headers {
             references,
             b_frames: b_frames.into(),
             b_levels,
+            has_cabac: settings.cabac && profile != Profile::Baseline,
             sps: Vec::new(),
-            pps: pps(references),
+            pps: Vec::new(),
         };
         headers.sps = sps(settings, &headers);
+        headers.pps = pps(profile, &headers);
         Ok(headers)
+    }
+
+    /// `max_num_reorder_frames`: the next P-frame and the B-frames that are references
+    /// come before those that are shown earlier.
+    pub fn reordered(&self) -> u32 {
+        if self.b_frames > 0 {
+            1 + self.b_levels
+        } else {
+            0
+        }
+    }
+
+    /// The `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15) for a stream whose NAL
+    /// units come after their length in four bytes.
+    pub fn config(&self, profile: Profile) -> Vec<u8> {
+        // The version, and what comes first in the SPS: profile, constraint flags and
+        // level. Then the size of a length minus 1 and the number of SPSs, with bits
+        // above them that are always 1.
+        let mut config = vec![1, self.sps[0], self.sps[1], self.sps[2], 0xff, 0xe0 | 1];
+        let mut add = |header: u8, rbsp: &[u8]| {
+            let mut unit = Vec::new();
+            write_unit(&mut unit, header, rbsp);
+            config.extend((unit.len() as u16).to_be_bytes());
+            config.extend(unit);
+            // After the SPS comes the number of PPSs.
+            if header == SPS_HEADER {
+                config.push(1);
+            }
+        };
+        add(SPS_HEADER, &self.sps);
+        add(PPS_HEADER, &self.pps);
+        if profile == Profile::High {
+            // 4:2:0, 8 bits for luma and for chroma, and no extensions of the SPS
+            config.extend([0xfc | 1, 0xf8, 0xf8, 0]);
+        }
+        config
     }
 }
 
@@ -329,13 +387,23 @@ fn sps(settings: &Settings, headers: &Headers) -> Vec<u8> {
     let Settings { width, height, .. } = *settings;
     let in_mbs = |size: usize| size.div_ceil(16) as u32;
     let mut w = BitWriter::default();
-    // profile_idc for High, constraint flags
-    w.bits(8, 100).bits(8, 0).bits(8, headers.level.idc.into());
-    // seq_parameter_set_id, chroma_format_idc for 4:2:0, bit_depth_luma_minus8 and
-    // bit_depth_chroma_minus8
-    w.ue(0).ue(1).ue(0).ue(0);
-    // qpprime_y_zero_transform_bypass_flag, seq_scaling_matrix_present_flag
-    w.flag(false).flag(false);
+    // profile_idc and constraint flags. Those of Baseline say that decoders for Main can
+    // show it, too.
+    let (profile, flags) = match settings.profile {
+        Profile::Baseline => (66, 0b1100_0000),
+        Profile::Main => (77, 0b0100_0000),
+        Profile::High => (100, 0),
+    };
+    w.bits(8, profile).bits(8, flags);
+    w.bits(8, headers.level.idc.into());
+    // seq_parameter_set_id
+    w.ue(0);
+    if settings.profile == Profile::High {
+        // chroma_format_idc for 4:2:0, bit_depth_luma_minus8 and bit_depth_chroma_minus8
+        w.ue(1).ue(0).ue(0);
+        // qpprime_y_zero_transform_bypass_flag, seq_scaling_matrix_present_flag
+        w.flag(false).flag(false);
+    }
     w.ue(FRAME_NUM_BITS - 4);
     // pic_order_cnt_type
     w.ue(0).ue(ORDER_BITS - 4);
@@ -351,9 +419,36 @@ fn sps(settings: &Settings, headers: &Headers) -> Vec<u8> {
         w.ue(0).ue(right).ue(0).ue(bottom);
     }
 
-    // vui_parameters_present_flag. Aspect ratio, overscan, video signal type and
-    // location of chroma samples are not there.
-    w.flag(true).bits(4, 0);
+    // vui_parameters_present_flag
+    w.flag(true);
+    w.flag(settings.sample_aspect_ratio.is_some());
+    if let Some(ratio) = settings.sample_aspect_ratio {
+        match ASPECT_RATIOS.iter().position(|&other| other == ratio) {
+            Some(place) => w.bits(8, 1 + place as u32),
+            None => w
+                .bits(8, 255)
+                .bits(16, ratio.0.into())
+                .bits(16, ratio.1.into()),
+        };
+    }
+    // overscan_info_present_flag
+    w.flag(false);
+    let colours = settings.colour_description;
+    // video_signal_type_present_flag
+    let has_signal_type = settings.is_full_range || colours.is_some();
+    w.flag(has_signal_type);
+    if has_signal_type {
+        // video_format (unspecified)
+        w.bits(3, 5).flag(settings.is_full_range);
+        w.flag(colours.is_some());
+        if let Some(colours) = colours {
+            w.bits(8, colours.colour_primaries.into());
+            w.bits(8, colours.transfer_characteristics.into());
+            w.bits(8, colours.matrix_coefficients.into());
+        }
+    }
+    // chroma_loc_info_present_flag
+    w.flag(false);
     w.flag(settings.frame_rate.is_some());
     if let Some((frames, seconds)) = settings.frame_rate {
         // A tick is the length of a field. Timestamps can still differ, so
@@ -368,36 +463,35 @@ fn sps(settings: &Settings, headers: &Headers) -> Vec<u8> {
     // log2_max_mv_length_horizontal and vertical, in quarters of a sample
     w.ue(13);
     w.ue((headers.level.vertical_range as u32 * 4).ilog2());
-    // max_num_reorder_frames: the next P frame and the B-frames that are
-    // references come before those that are shown earlier.
-    w.ue(if headers.b_frames > 0 {
-        1 + headers.b_levels
-    } else {
-        0
-    });
+    w.ue(headers.reordered());
     // max_dec_frame_buffering
     w.ue(headers.kept);
     w.finish()
 }
 
-fn pps(references: u32) -> Vec<u8> {
+fn pps(profile: Profile, headers: &Headers) -> Vec<u8> {
     let mut w = BitWriter::default();
     // pic_parameter_set_id, seq_parameter_set_id, entropy_coding_mode_flag and
     // bottom_field_pic_order_in_frame_present_flag
-    w.ue(0).ue(0).flag(true).flag(false);
+    w.ue(0).ue(0).flag(headers.has_cabac).flag(false);
     // num_slice_groups_minus1, number of references minus 1 for both lists
-    w.ue(0).ue(references - 1).ue(0);
+    w.ue(0).ue(headers.references - 1).ue(0);
     // weighted_pred_flag, weighted_bipred_idc: P slices have weights, and those of B
     // slices follow from the distances in time.
-    w.flag(true).bits(2, 2);
+    match profile {
+        Profile::Baseline => w.flag(false).bits(2, 0),
+        _ => w.flag(true).bits(2, 2),
+    };
     // pic_init_qp_minus26, pic_init_qs_minus26, chroma_qp_index_offset
     w.se(INITIAL_QP - 26).se(0).se(0);
     // deblocking_filter_control_present_flag, constrained_intra_pred_flag and
     // redundant_pic_cnt_present_flag
     w.flag(false).flag(false).flag(false);
-    // transform_8x8_mode_flag, pic_scaling_matrix_present_flag and
-    // second_chroma_qp_index_offset
-    w.flag(true).flag(false).se(0);
+    if profile == Profile::High {
+        // transform_8x8_mode_flag, pic_scaling_matrix_present_flag and
+        // second_chroma_qp_index_offset
+        w.flag(true).flag(false).se(0);
+    }
     w.finish()
 }
 
@@ -409,7 +503,7 @@ mod tests {
     fn levels() {
         let level = |width, height, rate| {
             let size = (usize::div_ceil(width, 16), usize::div_ceil(height, 16));
-            Level::for_size(size, (rate, 1), None).map(|level| level.idc)
+            Level::for_size(size, (rate, 1), None, Profile::High).map(|level| level.idc)
         };
         assert_eq!(level(176, 144, 15), Some(10));
         assert_eq!(level(720, 576, 25), Some(30));
@@ -426,16 +520,23 @@ mod tests {
         assert_eq!(level(16_896, 16, 1), None);
         assert_eq!(level(7680, 4320, 1000), None);
 
-        let limited = |bits_per_second, buffer| {
+        let limited_in = |profile, bits_per_second, buffer| {
             let limit = MaxBitrate {
                 bits_per_second,
                 buffer,
             };
-            Level::for_size((120, 68), (30, 1), Some(limit)).map(|level| level.idc)
+            Level::for_size((120, 68), (30, 1), Some(limit), profile).map(|level| level.idc)
         };
+        let limited = |rate, buffer| limited_in(Profile::High, rate, buffer);
         assert_eq!(limited(25_000_000, 31_250_000), Some(40));
         assert_eq!(limited(25_000_001, 31_250_000), Some(41));
         assert_eq!(limited(1_000_000, 100_000_000), Some(50));
         assert_eq!(limited(u32::MAX, 1), None);
+        for profile in [Profile::Baseline, Profile::Main] {
+            let limited = |rate, buffer| limited_in(profile, rate, buffer);
+            assert_eq!(limited(20_000_000, 25_000_000), Some(40));
+            assert_eq!(limited(20_000_001, 25_000_000), Some(41));
+            assert_eq!(limited(20_000_000, 25_000_001), Some(41));
+        }
     }
 }

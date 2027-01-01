@@ -8,7 +8,7 @@ use crate::error::{Error, Result};
 ///
 /// Looked up by the number of leading zeros and the 3 bits after the first
 /// one bit. Entries are (length, value); length 0 marks an invalid code.
-struct Vlc([[(u8, u8); 8]; 16]);
+pub(crate) struct Vlc(pub [[(u8, u8); 8]; 16]);
 
 impl Vlc {
     /// Builds the table from codes written as in the standard, checking at
@@ -102,7 +102,7 @@ const fn indexed(codes: &[&str]) -> Vlc {
 }
 
 /// Table 9-5 for 0 <= nC < 2, 2 <= nC < 4 and 4 <= nC < 8.
-static COEFF_TOKEN: [Vlc; 3] = [
+pub(crate) static COEFF_TOKEN: [Vlc; 3] = [
     coeff_token(&[
         ["1", "", "", ""],
         ["000101", "01", "", ""],
@@ -243,7 +243,7 @@ static COEFF_TOKEN: [Vlc; 3] = [
 ];
 
 /// Table 9-5 for nC == -1.
-static COEFF_TOKEN_CHROMA_DC: Vlc = coeff_token(&[
+pub(crate) static COEFF_TOKEN_CHROMA_DC: Vlc = coeff_token(&[
     ["01", "", "", ""],
     ["000111", "1", "", ""],
     ["000100", "000110", "001", ""],
@@ -270,7 +270,7 @@ static COEFF_TOKEN_CHROMA_DC_422: Vlc = coeff_token(&[
 ]);
 
 /// Tables 9-7 and 9-8: `total_zeros` for each `TotalCoeff` from 1.
-static TOTAL_ZEROS: [Vlc; 15] = [
+pub(crate) static TOTAL_ZEROS: [Vlc; 15] = [
     indexed(&[
         "1",
         "011",
@@ -323,7 +323,7 @@ static TOTAL_ZEROS: [Vlc; 15] = [
 ];
 
 /// Table 9-9 (a): `total_zeros` for chroma DC blocks of 4:2:0.
-static TOTAL_ZEROS_CHROMA_DC: [Vlc; 3] = [
+pub(crate) static TOTAL_ZEROS_CHROMA_DC: [Vlc; 3] = [
     indexed(&["1", "01", "001", "000"]),
     indexed(&["1", "01", "00"]),
     indexed(&["1", "0"]),
@@ -341,7 +341,7 @@ static TOTAL_ZEROS_CHROMA_DC_422: [Vlc; 7] = [
 ];
 
 /// Table 9-10: `run_before` for `zerosLeft` 1 to 6 and above 6.
-static RUN_BEFORE: [Vlc; 7] = [
+pub(crate) static RUN_BEFORE: [Vlc; 7] = [
     indexed(&["1", "0"]),
     indexed(&["1", "01", "00"]),
     indexed(&["11", "10", "01", "00"]),

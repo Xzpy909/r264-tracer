@@ -15,13 +15,13 @@ use crate::slice::SliceType;
 
 /// `coded_block_pattern` of Intra_4x4 macroblocks for each `codeNum`
 /// (Table 9-4 for ChromaArrayType 1 and 2).
-const INTRA_CBP: [u8; 48] = [
+pub(crate) const INTRA_CBP: [u8; 48] = [
     47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26, 28,
     35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
 ];
 
 /// The same for inter macroblocks.
-const INTER_CBP: [u8; 48] = [
+pub(crate) const INTER_CBP: [u8; 48] = [
     0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
     36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];

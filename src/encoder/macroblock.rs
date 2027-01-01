@@ -1,11 +1,10 @@
 //! Chooses how to code each macroblock, and does so.
 
-use super::cabac::CabacEncoder;
 use super::cost::{Block, Lambda, satd, satd_8x8, vector_cost};
 use super::headers::Level;
 use super::quantize::{Quantizer, transform_4x4, transform_8x8};
 use super::search::Search;
-use super::syntax::{Coded, MacroblockWriter, Shape, has_levels, predicted_mode};
+use super::syntax::{Coded, Entropy, MacroblockWriter, Shape, has_levels, predicted_mode};
 use crate::dpb::Reference;
 use crate::inter::{self, Area, Lines, MotionVector, Weights};
 use crate::intra::{self, Available, Target};
@@ -55,7 +54,7 @@ pub(super) struct PictureCoder<'a> {
     pub context: SliceContext,
     /// The reference lists. Slices that do not use them have empty ones.
     pub references: &'a [Vec<Reference>; 2],
-    pub cabac: CabacEncoder,
+    pub entropy: Entropy,
     pub slice: u32,
     /// The quantizer of each macroblock.
     pub qps: &'a [u8],
@@ -69,6 +68,8 @@ pub(super) struct PictureCoder<'a> {
     /// Without scaling lists, these are the same for all planes.
     pub scale: &'a LevelScale,
     pub level: Level,
+    /// Whether the profile has the 8x8 transform.
+    pub has_8x8: bool,
     /// How many motion vectors the last macroblock of a P slice has.
     pub vectors_before: usize,
 }
@@ -130,7 +131,7 @@ impl PictureCoder<'_> {
                     chroma: &chroma[i],
                 }),
             );
-            self.cabac.terminate(address + 1 == count);
+            self.entropy.end_of_macroblock(address + 1 == count);
         }
     }
 
@@ -558,13 +559,14 @@ impl PictureCoder<'_> {
         };
         debug_assert!(self.vectors_before + vectors <= self.level.vectors_in_two());
         self.vectors_before = vectors;
-        let before = self.cabac.checkpoint();
-        let bits_before = self.cabac.bit_count();
+        let before = self.entropy.checkpoint();
+        let bits_before = self.entropy.bit_count();
         let mut writer = MacroblockWriter {
-            cabac: &mut self.cabac,
+            entropy: &mut self.entropy,
             picture: &self.picture,
             neighbours,
             slice_type: self.context.slice_type,
+            has_8x8: self.has_8x8,
             references: [0, 1].map(|list| self.references[list].len()),
             last_qp: self.last_qp,
             last_qp_changed: self.last_qp_changed,
@@ -578,8 +580,9 @@ impl PictureCoder<'_> {
         }
         if !is_skipped {
             writer.macroblock(&mut coded);
-            if writer.cabac.bit_count() - bits_before > MAX_BITS {
-                writer.cabac.go_back(before);
+            let bits = writer.entropy.bit_count() - bits_before;
+            if bits > MAX_BITS || writer.entropy.is_impossible() {
+                writer.entropy.go_back(before);
                 if has_skip {
                     writer.skip_flag(false);
                 }
@@ -607,7 +610,7 @@ impl PictureCoder<'_> {
             }
             // The encoder starts anew each time, but nothing comes in between.
             let rows = rows.map(|row| &self.source[plane][row]);
-            self.cabac.pcm_samples(rows);
+            self.entropy.pcm_samples(rows);
         }
         Macroblock {
             kind: Kind::Pcm,
@@ -657,7 +660,7 @@ impl PictureCoder<'_> {
         }
 
         let at = self.block_at(address, 0, 0);
-        if allows_8x8 && shape.allows_8x8() {
+        if allows_8x8 && self.has_8x8 && shape.allows_8x8() {
             mb.transform_8x8 = self.difference(0, at, 16, true) < self.difference(0, at, 16, false);
         }
         let mut coded = Coded {
@@ -829,7 +832,8 @@ impl PictureCoder<'_> {
         }
         let mut best = None;
         let mut best_cost = limit.min(best_mode.1);
-        for kind in [Kind::Intra8x8, Kind::Intra4x4] {
+        let kinds = [Kind::Intra8x8, Kind::Intra4x4];
+        for &kind in &kinds[usize::from(!self.has_8x8)..] {
             let blocks = self.small_intra(address, neighbours, usable, quantizers, kind, best_cost);
             if let Some((coded, cost)) = blocks {
                 best_cost = cost;

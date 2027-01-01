@@ -1,27 +1,38 @@
 //! Writing bits and NAL units, the reverse of [`crate::bits`] and
 //! [`crate::nal`].
 
+use super::StreamFormat;
+
 /// Collects the bits of an RBSP (clause 7.2 and 9.1).
 #[derive(Debug, Default)]
 pub(super) struct BitWriter {
     bytes: Vec<u8>,
-    /// How many bits of the last byte are used, or 0 if it is full.
-    used: u32,
+    /// The last bits, which do not fill a byte yet. Those above them are 0.
+    rest: u64,
+    /// How many there are, up to 7.
+    count: u32,
+}
+
+/// What it takes to go back to an earlier moment.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Mark {
+    len: usize,
+    rest: u64,
+    count: u32,
 }
 
 impl BitWriter {
     /// `u(n)` for `n` up to 32.
+    #[inline]
     pub fn bits(&mut self, count: u32, value: u32) -> &mut Self {
         debug_assert!(u64::from(value) < 1 << count);
-        for i in (0..count).rev() {
-            if self.used == 0 {
-                self.bytes.push(0);
-            }
-            if let Some(last) = self.bytes.last_mut() {
-                *last |= ((value >> i & 1) as u8) << (7 - self.used);
-            }
-            self.used = (self.used + 1) % 8;
+        self.rest = self.rest << count | u64::from(value);
+        self.count += count;
+        while self.count >= 8 {
+            self.count -= 8;
+            self.bytes.push((self.rest >> self.count) as u8);
         }
+        self.rest &= (1 << self.count) - 1;
         self
     }
 
@@ -42,25 +53,65 @@ impl BitWriter {
         self.ue(if value > 0 { size - 1 } else { size })
     }
 
+    /// How many bits there are so far.
+    pub fn bit_count(&self) -> usize {
+        self.bytes.len() * 8 + self.count as usize
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark {
+            len: self.bytes.len(),
+            rest: self.rest,
+            count: self.count,
+        }
+    }
+
+    pub fn go_back(&mut self, to: Mark) {
+        self.bytes.truncate(to.len);
+        (self.rest, self.count) = (to.rest, to.count);
+    }
+
+    /// Fills up the last byte with zeros.
+    pub fn align_with_zeros(&mut self) {
+        self.bits((8 - self.count) % 8, 0);
+    }
+
+    /// Adds whole bytes after the last one, which has to be full.
+    pub fn bytes(&mut self, bytes: &[u8]) {
+        debug_assert_eq!(self.count, 0);
+        self.bytes.extend_from_slice(bytes);
+    }
+
     /// Ends the RBSP with the stop bit.
     pub fn finish(mut self) -> Vec<u8> {
-        self.flag(true);
+        self.flag(true).align_with_zeros();
         self.bytes
     }
 
     /// Fills up the last byte with ones, as CABAC needs it before slice data.
     pub fn align_with_ones(mut self) -> Vec<u8> {
-        while self.used != 0 {
+        while self.count != 0 {
             self.flag(true);
         }
         self.bytes
     }
 }
 
-/// Appends a NAL unit with a start code to `stream`. Where the payload looks like
-/// a start code, a byte goes in between (clause 7.4.1).
-pub(super) fn write_nal(stream: &mut Vec<u8>, header: u8, rbsp: &[u8]) {
-    stream.extend_from_slice(&[0, 0, 0, 1, header]);
+/// Appends a NAL unit with a start code or its length to `stream`.
+pub(super) fn write_nal(stream: &mut Vec<u8>, format: StreamFormat, header: u8, rbsp: &[u8]) {
+    let start = stream.len();
+    stream.extend_from_slice(&[0, 0, 0, 1]);
+    write_unit(stream, header, rbsp);
+    if format == StreamFormat::Lengths {
+        let length = (stream.len() - start - 4) as u32;
+        stream[start..start + 4].copy_from_slice(&length.to_be_bytes());
+    }
+}
+
+/// Appends a NAL unit without anything before it. Where the payload looks like a start
+/// code, a byte goes in between (clause 7.4.1).
+pub(super) fn write_unit(stream: &mut Vec<u8>, header: u8, rbsp: &[u8]) {
+    stream.push(header);
     let mut zeros = 0;
     for &byte in rbsp {
         if zeros == 2 && byte <= 3 {
@@ -109,7 +160,7 @@ mod tests {
         ];
         let mut stream = Vec::new();
         for payload in payloads {
-            write_nal(&mut stream, 0x65, payload);
+            write_nal(&mut stream, StreamFormat::StartCodes, 0x65, payload);
         }
         let units: Vec<_> = annex_b_units(&stream).collect();
         assert_eq!(units.len(), payloads.len());

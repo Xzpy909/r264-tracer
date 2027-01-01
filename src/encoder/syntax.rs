@@ -2,7 +2,9 @@
 //! contexts from clause 9.3.2 and 9.3.3.1). This is the reverse of
 //! [`crate::syntax`].
 
-use super::cabac::CabacEncoder;
+use super::cabac::{self, CabacEncoder};
+use super::cavlc::{self, CavlcEncoder};
+use crate::cavlc::Context;
 use crate::macroblock::{BLOCK_ORDER, Levels};
 use crate::motion::{
     B_LISTS, B_SUB_TYPES, LARGE_PARTITIONS, Lists, Partition, SMALL_PARTITIONS, Surroundings,
@@ -11,6 +13,7 @@ use crate::motion::{
 use crate::neighbours::Neighbours;
 use crate::picture::{Kind, Macroblock, Picture};
 use crate::slice::SliceType;
+use crate::syntax::{INTER_CBP, INTRA_CBP};
 
 /// How an inter macroblock is divided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,12 +68,103 @@ pub(super) fn has_levels(mb: &Macroblock) -> bool {
     mb.kind == Kind::Intra16x16 || mb.coded_block_pattern != 0
 }
 
+/// The entropy encoder of a slice.
+#[allow(clippy::large_enum_variant)] // There is only one at a time.
+pub(super) enum Entropy {
+    Cavlc(CavlcEncoder),
+    Cabac(CabacEncoder),
+}
+
+/// What it takes to go back to an earlier moment.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Checkpoint {
+    Cavlc(cavlc::Checkpoint),
+    Cabac(cabac::Checkpoint),
+}
+
+impl Entropy {
+    pub fn checkpoint(&self) -> Checkpoint {
+        match self {
+            Entropy::Cavlc(cavlc) => Checkpoint::Cavlc(cavlc.checkpoint()),
+            Entropy::Cabac(cabac) => Checkpoint::Cabac(cabac.checkpoint()),
+        }
+    }
+
+    pub fn go_back(&mut self, to: Checkpoint) {
+        match (self, to) {
+            (Entropy::Cavlc(cavlc), Checkpoint::Cavlc(to)) => cavlc.go_back(to),
+            (Entropy::Cabac(cabac), Checkpoint::Cabac(to)) => cabac.go_back(to),
+            _ => unreachable!("a slice only has one kind"),
+        }
+    }
+
+    /// How many bits there are so far, give or take a few.
+    pub fn bit_count(&self) -> usize {
+        match self {
+            Entropy::Cavlc(cavlc) => cavlc.writer.bit_count(),
+            Entropy::Cabac(cabac) => cabac.bit_count(),
+        }
+    }
+
+    /// Whether the profile does not allow what was written since the last checkpoint.
+    pub fn is_impossible(&self) -> bool {
+        matches!(self, Entropy::Cavlc(cavlc) if cavlc.is_impossible)
+    }
+
+    /// The samples of an I_PCM macroblock, after its type.
+    pub fn pcm_samples<'a>(&mut self, rows: impl Iterator<Item = &'a [u8]>) {
+        match self {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.writer.align_with_zeros();
+                rows.for_each(|row| cavlc.writer.bytes(row));
+            }
+            Entropy::Cabac(cabac) => cabac.pcm_samples(rows),
+        }
+    }
+
+    /// `end_of_slice_flag` after each macroblock, or what CAVLC has in its place.
+    pub fn end_of_macroblock(&mut self, is_last: bool) {
+        match self {
+            Entropy::Cavlc(cavlc) => {
+                if is_last && cavlc.skip_run > 0 {
+                    cavlc.end_of_run();
+                }
+            }
+            Entropy::Cabac(cabac) => cabac.terminate(is_last),
+        }
+    }
+
+    /// The bytes of the slice after its end.
+    pub fn finish(self) -> Vec<u8> {
+        match self {
+            Entropy::Cavlc(cavlc) => cavlc.writer.finish(),
+            Entropy::Cabac(cabac) => cabac.finish(),
+        }
+    }
+}
+
+/// `codeNum` for each `coded_block_pattern`.
+const fn codes_of(patterns: &[u8; 48]) -> [u8; 48] {
+    let mut codes = [0; 48];
+    let mut i = 0;
+    while i < 48 {
+        codes[patterns[i] as usize] = i as u8;
+        i += 1;
+    }
+    codes
+}
+
+static INTRA_CBP_CODES: [u8; 48] = codes_of(&INTRA_CBP);
+static INTER_CBP_CODES: [u8; 48] = codes_of(&INTER_CBP);
+
 /// Writes the macroblocks of a slice.
 pub(super) struct MacroblockWriter<'a> {
-    pub cabac: &'a mut CabacEncoder,
+    pub entropy: &'a mut Entropy,
     pub picture: &'a Picture,
     pub neighbours: &'a Neighbours,
     pub slice_type: SliceType,
+    /// Whether the profile has the 8x8 transform.
+    pub has_8x8: bool,
     /// How many pictures there are in each reference list.
     pub references: [usize; 2],
     /// `QP` of the last macroblock, and whether it was different from the one before
@@ -84,14 +178,18 @@ impl MacroblockWriter<'_> {
         self.slice_type == SliceType::B
     }
 
-    /// `mb_skip_flag`.
+    /// `mb_skip_flag`, or what CAVLC has in its place.
     pub fn skip_flag(&mut self, is_skipped: bool) {
         let increment =
             self.neighbours
                 .macroblocks_beside(self.picture)
                 .increment(false, 1, |mb| mb.kind != Kind::Skipped);
         let first = if self.is_b() { 24 } else { 11 };
-        self.cabac.decision(first + increment, is_skipped);
+        match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) if is_skipped => cavlc.skip_run += 1,
+            Entropy::Cavlc(cavlc) => cavlc.end_of_run(),
+            Entropy::Cabac(cabac) => cabac.decision(first + increment, is_skipped),
+        }
     }
 
     /// The start of `macroblock_layer()` for an I_PCM macroblock. Its samples have
@@ -140,33 +238,51 @@ impl MacroblockWriter<'_> {
     fn qp_delta(&mut self, delta: i8) {
         // It wraps around, and there is one more on the negative side.
         let delta = (i32::from(delta) + 26).rem_euclid(52) - 26;
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.writer.se(delta);
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
         let code = match delta {
             1.. => 2 * delta - 1,
             _ => -2 * delta,
         };
         let mut context = 60 + usize::from(self.last_qp_changed);
         for i in 0..code {
-            self.cabac.decision(context, true);
+            cabac.decision(context, true);
             context = if i == 0 { 62 } else { 63 };
         }
-        self.cabac.decision(context, false);
+        cabac.decision(context, false);
     }
 
-    /// `transform_size_8x8_flag`.
+    /// `transform_size_8x8_flag`, if there is one.
     fn transform_8x8_flag(&mut self, mb: &Macroblock) {
+        if !self.has_8x8 {
+            return;
+        }
         let increment =
             self.neighbours
                 .macroblocks_beside(self.picture)
                 .increment(false, 1, |mb| mb.transform_8x8);
-        self.cabac.decision(399 + increment, mb.transform_8x8);
+        match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => _ = cavlc.writer.flag(mb.transform_8x8),
+            Entropy::Cabac(cabac) => cabac.decision(399 + increment, mb.transform_8x8),
+        }
     }
 
     /// `mb_type` of an inter macroblock, and `mb_pred()` or `sub_mb_pred()`.
     fn motion(&mut self, mb: &mut Macroblock, shape: Shape) {
+        // CAVLC has a type that says that the index is 0 for all 8x8 blocks.
+        let all_from_first = !self.is_b()
+            && matches!(shape, Shape::Small(_))
+            && mb.ref_idx[0] == [0; 4]
+            && matches!(self.entropy, Entropy::Cavlc(_));
         if self.is_b() {
             self.b_types(mb, shape);
         } else {
-            self.p_types(shape);
+            self.p_types(shape, all_from_first);
         }
         let uses = |mb: &Macroblock, list: usize, part: Partition| {
             let block = part.block_8x8();
@@ -176,7 +292,8 @@ impl MacroblockWriter<'_> {
         for list in 0..2 {
             let mut latest = None;
             for part in shape.partitions().filter(|&part| uses(mb, list, part)) {
-                if latest.replace(part.block_8x8()) != Some(part.block_8x8()) {
+                let is_new = latest.replace(part.block_8x8()) != Some(part.block_8x8());
+                if is_new && !all_from_first {
                     self.reference_index(mb, list, part.block_8x8());
                 }
             }
@@ -201,23 +318,38 @@ impl MacroblockWriter<'_> {
     }
 
     /// `mb_type` and `sub_mb_type` in P slices.
-    fn p_types(&mut self, shape: Shape) {
+    fn p_types(&mut self, shape: Shape, all_from_first: bool) {
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                match shape {
+                    Shape::Large(shape) => _ = cavlc.writer.ue(shape as u32),
+                    Shape::Small(shapes) => {
+                        cavlc.writer.ue(3 + u32::from(all_from_first));
+                        for shape in shapes {
+                            cavlc.writer.ue(shape as u32);
+                        }
+                    }
+                }
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
         let bins: [(usize, bool); 3] = match shape {
             Shape::Large(0) => [(14, false), (15, false), (16, false)],
             Shape::Large(shape) => [(14, false), (15, true), (17, shape == 1)],
             Shape::Small(_) => [(14, false), (15, false), (16, true)],
         };
         for (context, bin) in bins {
-            self.cabac.decision(context, bin);
+            cabac.decision(context, bin);
         }
         if let Shape::Small(shapes) = shape {
             for shape in shapes {
-                self.cabac.decision(21, shape == 0);
+                cabac.decision(21, shape == 0);
                 if shape > 0 {
-                    self.cabac.decision(22, shape > 1);
+                    cabac.decision(22, shape > 1);
                 }
                 if shape > 1 {
-                    self.cabac.decision(23, shape == 2);
+                    cabac.decision(23, shape == 2);
                 }
             }
         }
@@ -257,13 +389,20 @@ impl MacroblockWriter<'_> {
         let beside = self.neighbours.macroblocks_beside(self.picture);
         let is_direct = |mb: &Macroblock| matches!(mb.kind, Kind::Skipped | Kind::Direct);
         let increment = beside.increment(false, 1, |mb| !is_direct(mb));
-        self.cabac.decision(27 + increment, mb_type > 0);
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.writer.ue(mb_type as u32);
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
+        cabac.decision(27 + increment, mb_type > 0);
         if mb_type == 0 {
             return;
         }
-        self.cabac.decision(30, mb_type > 2);
+        cabac.decision(30, mb_type > 2);
         let (bins, count) = match mb_type {
-            1 | 2 => return self.cabac.decision(32, mb_type == 2),
+            1 | 2 => return cabac.decision(32, mb_type == 2),
             3..11 => (mb_type - 3, 4),
             11 => (14, 4),
             22 => (15, 4),
@@ -272,21 +411,28 @@ impl MacroblockWriter<'_> {
         };
         for i in (0..count).rev() {
             let context = if i == count - 1 { 31 } else { 32 };
-            self.cabac.decision(context, bins >> i & 1 == 1);
+            cabac.decision(context, bins >> i & 1 == 1);
         }
     }
 
     /// `sub_mb_type` of a B slice.
     fn b_sub_type(&mut self, sub_type: usize) {
-        self.cabac.decision(36, sub_type > 0);
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.writer.ue(sub_type as u32);
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
+        cabac.decision(36, sub_type > 0);
         if sub_type == 0 {
             return;
         }
-        self.cabac.decision(37, sub_type > 2);
+        cabac.decision(37, sub_type > 2);
         let (rest, count) = match sub_type {
             1 | 2 => (sub_type - 1, 1),
             _ => {
-                self.cabac.decision(38, sub_type > 6);
+                cabac.decision(38, sub_type > 6);
                 match sub_type {
                     3..7 => (sub_type - 3, 2),
                     7..11 => (sub_type - 7, 3),
@@ -295,7 +441,7 @@ impl MacroblockWriter<'_> {
             }
         };
         for i in (0..count).rev() {
-            self.cabac.decision(39, rest >> i & 1 == 1);
+            cabac.decision(39, rest >> i & 1 == 1);
         }
     }
 
@@ -310,12 +456,23 @@ impl MacroblockWriter<'_> {
                 mb.ref_idx[list][block] > 0 && mb.direct_blocks >> block & 1 == 0
             })
             .increment(false, 2, |above_zero| above_zero);
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                let index = mb.ref_idx[list][block];
+                match self.references[list] {
+                    2 => cavlc.writer.flag(index == 0),
+                    _ => cavlc.writer.ue(index as u32),
+                };
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
         let mut context = 54 + increment;
         for i in 1..=mb.ref_idx[list][block] {
-            self.cabac.decision(context, true);
+            cabac.decision(context, true);
             context = if i == 1 { 58 } else { 59 };
         }
-        self.cabac.decision(context, false);
+        cabac.decision(context, false);
     }
 
     /// `mb_type` of an intra macroblock, which includes the prediction mode and the
@@ -323,6 +480,24 @@ impl MacroblockWriter<'_> {
     fn intra_type(&mut self, mb: Option<(u8, &Macroblock)>) {
         let is_small = |mb: &Macroblock| matches!(mb.kind, Kind::Intra4x4 | Kind::Intra8x8);
         let is_nxn = mb.is_some_and(|(_, mb)| is_small(mb));
+        if let Entropy::Cavlc(cavlc) = &mut *self.entropy {
+            let inter_types = match self.slice_type {
+                SliceType::I => 0,
+                SliceType::B => 23,
+                _ => 5,
+            };
+            let pattern = mb.map_or(0, |(_, mb)| mb.coded_block_pattern);
+            let mb_type = match mb {
+                None => 25,
+                Some(_) if is_nxn => 0,
+                Some((mode, _)) => {
+                    let has_luma = pattern & 15 != 0;
+                    1 + mode + 4 * (pattern >> 4) + 12 * u8::from(has_luma)
+                }
+            };
+            cavlc.writer.ue(inter_types + u32::from(mb_type));
+            return;
+        }
         // For the first bin, the luma pattern, the two bins of the chroma pattern
         // and those of the prediction mode.
         let contexts = match self.slice_type {
@@ -336,28 +511,32 @@ impl MacroblockWriter<'_> {
                 [32, 33, 34, 34, 35, 35]
             }
             _ => {
-                self.cabac.decision(14, true);
+                if let Entropy::Cabac(cabac) = &mut *self.entropy {
+                    cabac.decision(14, true);
+                }
                 [17, 18, 19, 19, 20, 20]
             }
         };
-        self.cabac.decision(contexts[0], !is_nxn);
+        let Entropy::Cabac(cabac) = &mut *self.entropy else {
+            return;
+        };
+        cabac.decision(contexts[0], !is_nxn);
         let Some((mode, mb)) = mb else {
-            self.cabac.terminate(true);
+            cabac.terminate(true);
             return;
         };
         if is_nxn {
             return;
         }
-        self.cabac.terminate(false);
+        cabac.terminate(false);
         let chroma = mb.coded_block_pattern >> 4;
-        self.cabac
-            .decision(contexts[1], mb.coded_block_pattern & 15 != 0);
-        self.cabac.decision(contexts[2], chroma > 0);
+        cabac.decision(contexts[1], mb.coded_block_pattern & 15 != 0);
+        cabac.decision(contexts[2], chroma > 0);
         if chroma > 0 {
-            self.cabac.decision(contexts[3], chroma == 2);
+            cabac.decision(contexts[3], chroma == 2);
         }
-        self.cabac.decision(contexts[4], mode >> 1 == 1);
-        self.cabac.decision(contexts[5], mode & 1 == 1);
+        cabac.decision(contexts[4], mode >> 1 == 1);
+        cabac.decision(contexts[5], mode & 1 == 1);
     }
 
     /// `prev_intra4x4_pred_mode_flag` and `rem_intra4x4_pred_mode`, or the same for
@@ -365,10 +544,20 @@ impl MacroblockWriter<'_> {
     fn intra_mode(&mut self, mb: &Macroblock, block: usize) {
         let predicted = predicted_mode(self.picture, self.neighbours, mb, block);
         let mode = mb.intra_modes[block];
-        self.cabac.decision(68, mode == predicted);
-        if mode != predicted {
-            let rest = mode - u8::from(mode > predicted);
-            (0..3).for_each(|i| self.cabac.decision(69, rest >> i & 1 == 1));
+        let rest = (mode != predicted).then(|| mode - u8::from(mode > predicted));
+        match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.writer.flag(rest.is_none());
+                if let Some(rest) = rest {
+                    cavlc.writer.bits(3, rest.into());
+                }
+            }
+            Entropy::Cabac(cabac) => {
+                cabac.decision(68, rest.is_none());
+                if let Some(rest) = rest {
+                    (0..3).for_each(|i| cabac.decision(69, rest >> i & 1 == 1));
+                }
+            }
         }
     }
 
@@ -379,9 +568,16 @@ impl MacroblockWriter<'_> {
                 .macroblocks_beside(self.picture)
                 .increment(false, 1, |mb| mb.intra_chroma_mode != 0);
         let mode = mb.intra_chroma_mode;
-        self.cabac.decision(64 + increment, mode > 0);
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.writer.ue(mode.into());
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
+        cabac.decision(64 + increment, mode > 0);
         for i in 1..=mode.min(2) {
-            self.cabac.decision(67, mode > i);
+            cabac.decision(67, mode > i);
         }
     }
 
@@ -393,6 +589,16 @@ impl MacroblockWriter<'_> {
         part: Partition,
         difference: [i16; 2],
     ) {
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc
+                    .writer
+                    .se(difference[0].into())
+                    .se(difference[1].into());
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
         let beside = self
             .neighbours
             .beside(self.picture, mb, part.block(), (4, 4), |mb, block| {
@@ -406,13 +612,24 @@ impl MacroblockWriter<'_> {
                 3..33 => 1,
                 _ => 2,
             };
-            self.cabac
-                .motion_vector_difference(40 + 7 * component, increment, value.into());
+            cabac.motion_vector_difference(40 + 7 * component, increment, value.into());
         }
     }
 
     /// `coded_block_pattern`.
     fn coded_block_pattern(&mut self, mb: &Macroblock) {
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                let codes = match mb.is_intra() {
+                    true => &INTRA_CBP_CODES,
+                    false => &INTER_CBP_CODES,
+                };
+                let code = codes[usize::from(mb.coded_block_pattern)];
+                cavlc.writer.ue(code.into());
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
         for block in 0..4 {
             let increment = self
                 .neighbours
@@ -421,33 +638,50 @@ impl MacroblockWriter<'_> {
                 })
                 .increment(false, 2, |is_zero| is_zero);
             let bit = mb.coded_block_pattern >> block & 1 == 1;
-            self.cabac.decision(73 + increment, bit);
+            cabac.decision(73 + increment, bit);
         }
         let chroma = |mb: &Macroblock| mb.coded_block_pattern >> 4;
         let beside = self.neighbours.macroblocks_beside(self.picture);
         let first = 77 + beside.increment(false, 2, |mb| chroma(mb) != 0);
         let second = 81 + beside.increment(false, 2, |mb| chroma(mb) == 2);
-        self.cabac.decision(first, chroma(mb) > 0);
+        cabac.decision(first, chroma(mb) > 0);
         if chroma(mb) > 0 {
-            self.cabac.decision(second, chroma(mb) == 2);
+            cabac.decision(second, chroma(mb) == 2);
         }
     }
 
     /// `residual()`.
-    fn residual(&mut self, mb: &Macroblock, levels: &Levels) {
+    fn residual(&mut self, mb: &mut Macroblock, levels: &Levels) {
+        let mut in_turns = [0; 256];
+        let mut luma = &levels.luma;
+        let mut is_8x8 = mb.transform_8x8;
+        if is_8x8 && matches!(self.entropy, Entropy::Cavlc(_)) {
+            // Four blocks take turns with the levels of an 8x8 block.
+            for (i, level) in luma.iter().enumerate() {
+                let place = i / 64 * 64 + i % 4 * 16 + i % 64 / 4;
+                in_turns[place] = *level;
+            }
+            for (i, levels) in in_turns.chunks_exact(16).enumerate() {
+                let count = levels.iter().filter(|&&level| level != 0).count();
+                mb.total_coeff[BLOCK_ORDER[i]] = count as u8;
+            }
+            luma = &in_turns;
+            is_8x8 = false;
+        }
+        let mb = &*mb;
         let has_dc = mb.kind == Kind::Intra16x16;
         if has_dc {
             self.dc_block(mb, 0, 0, &levels.luma_dc);
         }
-        if mb.transform_8x8 {
-            for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
+        if let (true, Entropy::Cabac(cabac)) = (is_8x8, &mut *self.entropy) {
+            for (i, levels) in luma.chunks_exact(64).enumerate() {
                 if mb.coded_block_pattern >> i & 1 == 1 {
-                    self.cabac.residual_block(5, None, levels);
+                    cabac.residual_block(5, None, levels);
                 }
             }
         }
-        for (i, levels) in levels.luma.chunks_exact(16).enumerate() {
-            if mb.transform_8x8 || mb.coded_block_pattern >> (i / 4) & 1 == 0 {
+        for (i, levels) in luma.chunks_exact(16).enumerate() {
+            if is_8x8 || mb.coded_block_pattern >> (i / 4) & 1 == 0 {
                 continue;
             }
             let (category, levels) = if has_dc {
@@ -473,11 +707,22 @@ impl MacroblockWriter<'_> {
 
     /// A DC block of a plane, for which there is a bit in `coded_dc`.
     fn dc_block(&mut self, mb: &Macroblock, category: usize, plane: usize, levels: &[i32]) {
+        let context = match plane {
+            0 => self.levels_nearby(mb, 0, 0),
+            _ => Context::ChromaDc,
+        };
+        let cabac = match &mut *self.entropy {
+            Entropy::Cavlc(cavlc) => {
+                cavlc.residual_block(context, levels);
+                return;
+            }
+            Entropy::Cabac(cabac) => cabac,
+        };
         let increment =
             self.neighbours
                 .macroblocks_beside(self.picture)
                 .increment(mb.is_intra(), 2, |mb| mb.coded_dc >> plane & 1 == 1);
-        self.cabac.residual_block(category, Some(increment), levels);
+        cabac.residual_block(category, Some(increment), levels);
     }
 
     /// Another block of a plane, given its raster position.
@@ -489,6 +734,13 @@ impl MacroblockWriter<'_> {
         block: usize,
         levels: &[i32],
     ) {
+        if let Entropy::Cavlc(_) = self.entropy {
+            let context = self.levels_nearby(mb, plane, block);
+            if let Entropy::Cavlc(cavlc) = &mut *self.entropy {
+                cavlc.residual_block(context, levels);
+            }
+            return;
+        }
         let size = if plane == 0 { (4, 4) } else { (2, 2) };
         let increment = self
             .neighbours
@@ -496,7 +748,23 @@ impl MacroblockWriter<'_> {
                 mb.total_coeff[16 * plane + block] > 0
             })
             .increment(mb.is_intra(), 2, |has_levels| has_levels);
-        self.cabac.residual_block(category, Some(increment), levels);
+        if let Entropy::Cabac(cabac) = &mut *self.entropy {
+            cabac.residual_block(category, Some(increment), levels);
+        }
+    }
+
+    /// How many levels the blocks around one have on average, which CAVLC needs.
+    fn levels_nearby(&self, mb: &Macroblock, plane: usize, block: usize) -> Context {
+        let size = if plane == 0 { (4, 4) } else { (2, 2) };
+        let beside = self
+            .neighbours
+            .beside(self.picture, mb, block, size, |mb, block| {
+                mb.total_coeff[16 * plane + block]
+            });
+        Context::Neighbours(match (beside.left, beside.above) {
+            (Some(left), Some(above)) => (left + above + 1) >> 1,
+            (left, above) => left.or(above).unwrap_or(0),
+        })
     }
 }
 

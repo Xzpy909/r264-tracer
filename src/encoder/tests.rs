@@ -2,6 +2,7 @@
 //! encoder predicts from.
 
 use super::*;
+use crate::cavlc::LONGEST_PREFIX;
 use crate::nal::annex_b_units;
 use crate::picture::Kind;
 use crate::{Decoder, Frame, StreamInfo};
@@ -301,6 +302,219 @@ fn streams_say_what_they_are() {
     assert_eq!(info.frame_rate(), Some((60000, 1001)));
 }
 
+fn colours(matrix_coefficients: u8) -> ColourDescription {
+    ColourDescription {
+        colour_primaries: 9,
+        transfer_characteristics: 1,
+        matrix_coefficients,
+    }
+}
+
+#[test]
+fn streams_tell_how_to_show_them() {
+    let info = |change: &dyn Fn(&mut Settings)| {
+        let mut settings = Settings::new(720, 576);
+        change(&mut settings);
+        StreamInfo::from_config(&Encoder::new(settings).unwrap().config()).unwrap()
+    };
+    let plain = info(&|_| {});
+    assert_eq!(plain.sample_aspect_ratio(), None);
+    assert_eq!(plain.colour_description(), None);
+    assert!(!plain.is_full_range());
+    for ratio in [(1, 1), (16, 11), (2, 1), (64, 45), (65535, 1)] {
+        let info = info(&|settings| settings.sample_aspect_ratio = Some(ratio));
+        assert_eq!(info.sample_aspect_ratio(), Some(ratio));
+    }
+    for is_full_range in [false, true] {
+        for colours in [None, Some(colours(9))] {
+            let info = info(&|settings| {
+                settings.is_full_range = is_full_range;
+                settings.colour_description = colours;
+                settings.frame_rate = Some((25, 1));
+            });
+            assert_eq!(info.is_full_range(), is_full_range);
+            assert_eq!(info.colour_description(), colours);
+            assert_eq!(info.frame_rate(), Some((25, 1)));
+        }
+    }
+}
+
+const PROFILES: [Profile; 3] = [Profile::Baseline, Profile::Main, Profile::High];
+
+#[test]
+fn all_profiles_with_both_kinds_of_coding() {
+    for profile in PROFILES {
+        for cabac in [false, true] {
+            LONGEST_PREFIX.set(0);
+            for quantizer in [0, 2, 9, 20, 28, 37, 51] {
+                for noise in [0, 12, 255] {
+                    let mut settings = Settings::new(150, 86);
+                    settings.profile = profile;
+                    settings.cabac = cabac;
+                    settings.rate_control = RateControl::Quantizer(quantizer);
+                    settings.reference_frames = 1 + quantizer % 4;
+                    settings.b_frames = quantizer % 5;
+                    let images = (0..8).map(|i| picture(150, 86, i, noise));
+                    check(&settings, images);
+                }
+            }
+            // Fades, scenes, and a quantizer for each macroblock
+            let mut settings = Settings::new(160, 96);
+            settings.profile = profile;
+            settings.cabac = cabac;
+            let images = |i: usize| faded(picture(160, 96, i, 2), 64 - 4 * i);
+            check(&settings, (0..12).map(images).chain(scenes(8, 24)));
+            // Still pictures end with a run of skipped macroblocks.
+            settings.rate_control = RateControl::Quantizer(30);
+            check(&settings, (0..4).map(|_| picture(160, 96, 0, 0)));
+            if profile != Profile::High {
+                assert!(LONGEST_PREFIX.get() <= 15);
+            }
+        }
+    }
+}
+
+#[test]
+fn levels_that_are_too_large_for_simple_profiles() {
+    for profile in PROFILES {
+        let mut settings = Settings::new(64, 64);
+        settings.profile = profile;
+        settings.cabac = false;
+        settings.rate_control = RateControl::Quantizer(0);
+        LONGEST_PREFIX.set(0);
+        // A checkerboard in Cb and Cr. Each macroblock is the opposite of those that it
+        // is predicted from, and a DC level stands for all of it.
+        let images = (0..4).map(|i| {
+            let mut image = vec![128; 64 * 64 * 3 / 2];
+            for (at, sample) in image[64 * 64..].iter_mut().enumerate() {
+                let (x, y) = (at % 32 / 8, at / 32 / 8);
+                *sample = if (x + y + i) % 2 == 0 { 255 } else { 0 };
+            }
+            image
+        });
+        check(&settings, images);
+        let longest = LONGEST_PREFIX.get();
+        assert_eq!(longest > 15, profile == Profile::High, "{longest}");
+    }
+}
+
+#[test]
+fn simple_profiles_only_have_simple_tools() {
+    for (profile, cabac) in [
+        (Profile::Baseline, true),
+        (Profile::Main, true),
+        (Profile::Main, false),
+        (Profile::High, false),
+    ] {
+        let mut settings = Settings::new(64, 48);
+        settings.profile = profile;
+        settings.cabac = cabac;
+        let mut encoder = Encoder::new(settings).unwrap();
+        let is_baseline = profile == Profile::Baseline;
+        let pps = &encoder.pps;
+        assert_eq!(pps.entropy_coding_mode_flag, cabac && !is_baseline);
+        assert_eq!(pps.weighted_pred_flag, !is_baseline);
+        assert_eq!(pps.weighted_bipred_idc, if is_baseline { 0 } else { 2 });
+        assert_eq!(pps.transform_8x8_mode_flag, profile == Profile::High);
+        let idc = [66, 77, 100][profile as usize];
+        assert_eq!(encoder.sps.profile_idc, idc);
+        assert_eq!(encoder.config()[1], idc);
+        let packets = encode(&mut encoder, (0..6).map(|i| picture(64, 48, i, 3)));
+        let has_b_frames = packets.iter().any(|packet| packet.is_discardable);
+        assert_eq!(has_b_frames, !is_baseline);
+    }
+}
+
+#[test]
+fn files_get_what_they_need() {
+    let images = || (0..30).map(|i| picture(64, 48, i, 3));
+    for profile in PROFILES {
+        let [with_lengths, with_codes] =
+            [StreamFormat::Lengths, StreamFormat::StartCodes].map(|stream_format| {
+                let mut settings = Settings::new(64, 48);
+                settings.profile = profile;
+                settings.stream_format = stream_format;
+                settings.key_frame_interval = 12;
+                let mut encoder = Encoder::new(settings).unwrap();
+                (encoder.config(), encode(&mut encoder, images()))
+            });
+        assert_eq!(with_lengths.0, with_codes.0);
+        let mut decoder = Decoder::new();
+        decoder.configure(&with_lengths.0).unwrap();
+        let mut frames = Vec::new();
+        for (packet, other) in with_lengths.1.iter().zip(&with_codes.1) {
+            // Only the parameter sets are missing.
+            let unit = annex_b_units(&other.data).last().unwrap();
+            assert_eq!(packet.data[..4], (unit.len() as u32).to_be_bytes());
+            assert_eq!(&packet.data[4..], unit);
+            assert_eq!(packet.decoding_timestamp, other.decoding_timestamp);
+            let timestamp = Some(packet.timestamp);
+            decoder.decode_sample(&packet.data, timestamp).unwrap();
+            frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+        }
+        decoder.flush();
+        frames.extend(std::iter::from_fn(|| decoder.next_frame()));
+        let timestamps: Vec<_> = frames.iter().filter_map(Frame::timestamp).collect();
+        assert_eq!(timestamps, (0..30).collect::<Vec<i64>>());
+        let keys = with_codes.1.iter().filter(|packet| packet.is_key_frame);
+        for key in keys {
+            let units = annex_b_units(&key.data).map(|unit| unit[0] & 31);
+            assert_eq!(units.collect::<Vec<_>>(), [7, 8, 5]);
+        }
+    }
+}
+
+#[test]
+fn decoding_times_always_increase() {
+    for b_frames in [0, 1, 2, 3, 7, 16] {
+        for lookahead in [0, 20] {
+            // How many images there are between flushes.
+            for counts in [&[40][..], &[1, 2, 3, 30, 1, 1], &[2, 1, 9], &[1]] {
+                let mut settings = Settings::new(16, 16);
+                settings.b_frames = b_frames;
+                settings.lookahead = lookahead;
+                settings.key_frame_interval = 25;
+                let mut encoder = Encoder::new(settings).unwrap();
+                let mut number = 0;
+                // Frames that last longer and longer.
+                let time = |number: i64| 1000 + number * 40 + number * number;
+                for &count in counts {
+                    for _ in 0..count {
+                        let image = picture(16, 16, number as usize, 0);
+                        let image = Image::from_i420(&image, 16, 16).unwrap();
+                        encoder.encode(&image, time(number)).unwrap();
+                        number += 1;
+                    }
+                    encoder.flush();
+                }
+                let packets = packets(&mut encoder);
+                assert_eq!(packets.len(), number as usize);
+                let mut last = i64::MIN;
+                for packet in &packets {
+                    assert!(last < packet.decoding_timestamp);
+                    assert!(packet.decoding_timestamp <= packet.timestamp);
+                    last = packet.decoding_timestamp;
+                }
+                if b_frames == 0 {
+                    let is_same = |packet: &Packet| packet.timestamp == packet.decoding_timestamp;
+                    assert!(packets.iter().all(is_same));
+                }
+            }
+        }
+    }
+    // Images without times, or with the strangest ones, do no harm.
+    for times in [[0; 3], [i64::MIN, i64::MAX, 0], [i64::MAX, i64::MIN, 7]] {
+        let mut encoder = Encoder::new(Settings::new(16, 16)).unwrap();
+        for time in times {
+            let image = picture(16, 16, 0, 0);
+            let image = Image::from_i420(&image, 16, 16).unwrap();
+            encoder.encode(&image, time).unwrap();
+        }
+        encoder.flush();
+        assert_eq!(packets(&mut encoder).len(), 3);
+    }
+}
+
 fn limit(bits_per_second: u32, buffer: u32) -> MaxBitrate {
     MaxBitrate {
         bits_per_second,
@@ -341,6 +555,14 @@ fn wrong_settings_and_images() {
         (|s| s.reference_frames = 0, "reference_frames"),
         (|s| s.reference_frames = 17, "reference_frames"),
         (|s| s.b_frames = 17, "b_frames"),
+        (
+            |s| s.sample_aspect_ratio = Some((1, 0)),
+            "sample_aspect_ratio",
+        ),
+        (
+            |s| s.colour_description = Some(colours(0)),
+            "colour_description",
+        ),
         (|s| s.frame_rate = Some((0, 1)), "frame_rate"),
         (|s| s.frame_rate = Some((30, 0)), "frame_rate"),
         (|s| s.frame_rate = Some((u32::MAX, 1)), "frame_rate"),
