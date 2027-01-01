@@ -1,20 +1,23 @@
 //! Chooses how to code each macroblock, and does so.
 
 use super::cabac::CabacEncoder;
-use super::cost::{Block, Lambda, satd, satd_8x8};
+use super::cost::{Block, Lambda, satd, satd_8x8, vector_cost};
+use super::headers::Level;
 use super::quantize::{Quantizer, transform_4x4, transform_8x8};
 use super::search::Search;
 use super::syntax::{Coded, MacroblockWriter, Shape, predicted_mode};
-use crate::inter::{self, Area, Lines, MotionVector};
+use crate::dpb::Reference;
+use crate::inter::{self, Area, Lines, MotionVector, Weights};
 use crate::intra::{self, Available, Target};
 use crate::macroblock::{BLOCK_ORDER, Levels};
 use crate::motion::{
-    LARGE_PARTITIONS, Partition, SMALL_PARTITIONS, Surroundings, WHOLE, mark_done,
+    LARGE_PARTITIONS, Partition, SMALL_PARTITIONS, Surroundings, WHOLE, mark_done, predict_direct,
 };
 use crate::neighbours::{Neighbours, Usable};
 use crate::picture::{Kind, Macroblock, Picture};
 use crate::scaling::LevelScale;
-use crate::shared::View;
+use crate::slice::SliceType;
+use crate::slice_context::SliceContext;
 use crate::transform::{
     Scan, add_residual_4x4, add_residual_8x8, chroma_dc, luma_dc, scale_4x4, scale_8x8,
 };
@@ -26,20 +29,19 @@ const MAX_BITS: usize = 3200 - 16;
 /// Bits for choosing an Intra_16x16 or chroma prediction mode, roughly.
 const MODE_BITS: u32 = 3;
 
-/// A picture to predict from.
-#[derive(Clone)]
-pub(super) struct Reference {
-    pub view: View,
-    /// Different for each picture.
-    pub id: u32,
-}
-
 /// Bits for the type of a macroblock that is a single partition, is in two halves
-/// or has 8x8 blocks, roughly.
-const SHAPE_BITS: [u32; 4] = [1, 3, 3, 3];
+/// or has 8x8 blocks, roughly. For P and B slices.
+const SHAPE_BITS: [[u32; 4]; 2] = [[1, 3, 3, 3], [1, 6, 6, 5]];
 
-/// The same for the ways to divide an 8x8 block.
+/// The same for the ways to divide an 8x8 block in P slices.
 const SMALL_SHAPE_BITS: [u32; 4] = [1, 2, 3, 3];
+
+/// Bits that tell that a whole macroblock or an 8x8 block in a B slice is predicted
+/// from a single list, or from both. For halves they are part of the shape.
+const LIST_BITS: [u32; 2] = [2, 4];
+
+/// The same for direct prediction.
+const DIRECT_BITS: u32 = 1;
 
 /// Codes the macroblocks of a picture that is a single slice.
 pub(super) struct PictureCoder<'a> {
@@ -49,16 +51,53 @@ pub(super) struct PictureCoder<'a> {
     pub planes: [Vec<u8>; 3],
     /// Has the macroblocks that are done. Its planes are not used.
     pub picture: Picture,
-    /// Reference list 0. Empty in I slices.
-    pub references: &'a [Reference],
+    /// What the decoder makes of the slice header.
+    pub context: SliceContext,
+    /// The reference lists. Slices that do not use them have empty ones.
+    pub references: &'a [Vec<Reference>; 2],
     pub cabac: CabacEncoder,
     pub slice: u32,
     /// For luma and chroma.
     pub qp: [u8; 2],
     /// Without scaling lists, these are the same for all planes.
     pub scale: &'a LevelScale,
-    /// The limit for the vertical part of motion vectors.
-    pub vertical_range: i16,
+    pub level: Level,
+    /// How many motion vectors the last macroblock of a P slice has.
+    pub vectors_before: usize,
+}
+
+/// What is on hand for choosing the motion of a macroblock.
+struct Place<'a> {
+    address: usize,
+    neighbours: &'a Neighbours,
+}
+
+/// Where to look for a partition.
+struct Candidates {
+    /// The pictures to try in each list.
+    indices: [Vec<usize>; 2],
+    /// Vectors to start from.
+    starts: [Option<MotionVector>; 2],
+    is_half: bool,
+    /// Whether the cost includes that of telling which lists it uses.
+    counts_lists: bool,
+}
+
+/// How many vectors a macroblock may have. Then there are always enough left for four
+/// blocks in the next one.
+const MOST_VECTORS: usize = 12;
+
+/// How often the vectors of a prediction from both lists are refined.
+const BOTH_ROUNDS: usize = 2;
+
+/// Takes the motion of an 8x8 block from another macroblock.
+fn copy_motion(from: &Macroblock, to: &mut Macroblock, part: Partition) {
+    for list in 0..2 {
+        let block = part.block_8x8();
+        to.ref_idx[list][block] = from.ref_idx[list][block];
+        to.ref_ids[list][block] = from.ref_ids[list][block];
+        part.fill(&mut to.vectors[list], from.vectors[list][part.block()]);
+    }
 }
 
 /// The quantizers of a macroblock.
@@ -86,20 +125,22 @@ impl PictureCoder<'_> {
         let mut best = u32::MAX;
         let mut inter = None;
         let mut skip = None;
-        if !self.references.is_empty() {
-            let empty = self.new_macroblock(Kind::Inter);
-            let around = Surroundings::new(&self.picture, &neighbours, &empty, 0, WHOLE);
-            let mut mb = empty;
-            self.set_motion(&mut mb, WHOLE, 0, around.skip_vector());
-            skip = Some(mb.vectors[0][0]);
+        if self.context.slice_type != SliceType::I {
+            let expected = self.expected_motion(address, &neighbours);
             // If nothing is left of the residual where the decoder expects the
             // macroblock anyway, hardly anything can be better.
-            let mut coded = self.inter(address, mb, Shape::Large(0), false, for_inter);
+            let mut coded = self.inter(address, expected, Shape::Large(0), false, for_inter);
             if coded.macroblock.coded_block_pattern == 0 {
                 coded.macroblock.kind = Kind::Skipped;
                 return self.write(address, &neighbours, coded);
             }
-            let (mb, shape, cost) = self.choose_motion(address, &neighbours);
+            let (ref_idx, vectors) = (coded.macroblock.ref_idx, coded.macroblock.vectors);
+            skip = Some((ref_idx, vectors));
+            let place = Place {
+                address,
+                neighbours: &neighbours,
+            };
+            let (mb, shape, cost) = self.choose_motion(&place);
             best = cost;
             inter = Some((mb, shape));
         }
@@ -116,45 +157,107 @@ impl PictureCoder<'_> {
         let mut coded = self.inter(address, mb, shape, true, for_inter);
         let mb = &mut coded.macroblock;
         if mb.coded_block_pattern == 0
-            && shape == Shape::Large(0)
-            && mb.ref_idx[0][0] == 0
-            && Some(mb.vectors[0][0]) == skip
+            && (shape == Shape::Large(0) || self.context.is_b())
+            && Some((mb.ref_idx, mb.vectors)) == skip
         {
             mb.kind = Kind::Skipped;
+        }
+        if self.context.is_b() && matches!(mb.kind, Kind::Skipped | Kind::Direct) {
+            mb.direct_blocks = 0b1111;
         }
         self.write(address, &neighbours, coded);
     }
 
-    fn set_motion(&self, mb: &mut Macroblock, part: Partition, index: usize, vector: MotionVector) {
-        part.fill_8x8(&mut mb.ref_idx[0], index as i8);
-        part.fill_8x8(&mut mb.ref_ids[0], self.references[index].id);
-        part.fill(&mut mb.vectors[0], vector);
+    fn is_b(&self) -> bool {
+        self.context.is_b()
     }
 
-    /// Finds the best way to predict a macroblock from earlier pictures. Returns it
+    /// Sets what a partition is predicted from in one list.
+    fn set_motion(
+        &self,
+        mb: &mut Macroblock,
+        list: usize,
+        part: Partition,
+        motion: Option<(usize, MotionVector)>,
+    ) {
+        let (index, id, vector) = match motion {
+            Some((index, vector)) => (index as i8, self.references[list][index].id, vector),
+            None => (-1, 0, MotionVector::default()),
+        };
+        part.fill_8x8(&mut mb.ref_idx[list], index);
+        part.fill_8x8(&mut mb.ref_ids[list], id);
+        part.fill(&mut mb.vectors[list], vector);
+    }
+
+    /// A macroblock with the motion that it has if it is skipped.
+    fn expected_motion(&self, address: usize, neighbours: &Neighbours) -> Macroblock {
+        let mut mb = self.new_macroblock(Kind::Inter);
+        if !self.is_b() {
+            let around = Surroundings::new(&self.picture, neighbours, &mb, 0, 0, WHOLE);
+            self.set_motion(&mut mb, 0, WHOLE, Some((0, around.skip_vector())));
+            return mb;
+        }
+        let colocated = self.references[1][0].view.picture.macroblock(address);
+        predict_direct(&self.picture, neighbours, &mut mb, colocated);
+        for list in 0..2 {
+            for block in 0..4 {
+                if let Ok(index) = usize::try_from(mb.ref_idx[list][block]) {
+                    mb.ref_ids[list][block] = self.references[list][index].id;
+                }
+            }
+        }
+        mb.kind = Kind::Direct;
+        mb.direct_blocks = 0b1111;
+        mb
+    }
+
+    /// Finds the best way to predict a macroblock from other pictures. Returns it
     /// with the cost of luma.
-    fn choose_motion(&self, address: usize, neighbours: &Neighbours) -> (Macroblock, Shape, u32) {
+    fn choose_motion(&self, place: &Place) -> (Macroblock, Shape, u32) {
+        let Place {
+            address,
+            neighbours,
+        } = *place;
         let empty = self.new_macroblock(Kind::Inter);
         let lambda = self.lambda();
-        // Where the macroblock at the same place of the last picture came from.
-        let last = &self.references[0].view.picture;
-        let before = match last.macroblock(address).motion(0, 0) {
+        let shape_bits = SHAPE_BITS[usize::from(self.is_b())];
+        // Where the macroblock at the same place of the nearest picture came from.
+        let nearest = &self.references[0][0].view.picture;
+        let before = match nearest.macroblock(address).motion(0, 0) {
             (0.., vector) => Some(vector),
             _ => None,
         };
-        let all: Vec<usize> = (0..self.references.len()).collect();
-        let mut whole = empty.clone();
-        let whole_cost = self.search(
-            address, neighbours, &mut whole, WHOLE, 0, false, &all, before,
-        ) + lambda.cost(SHAPE_BITS[0]);
-        let (index, vector) = whole.motion(0, 0);
-        let mut best = (whole, Shape::Large(0), whole_cost);
+        let whole = Candidates {
+            indices: [0, 1].map(|list| (0..self.references[list].len()).collect()),
+            starts: [before, None],
+            is_half: false,
+            counts_lists: true,
+        };
+        let mut mb = empty.clone();
+        let (cost, found) = self.search(place, &mut mb, WHOLE, 0, &whole);
+        let mut best = (mb, Shape::Large(0), cost + lambda.cost(shape_bits[0]));
 
-        // Parts mostly come from the same picture as the whole, or from the last.
-        let mut indices = vec![index as usize];
-        if index > 0 {
-            indices.push(0);
-        }
+        // Parts mostly come from the same picture as the whole, or from the nearest.
+        let indices = found.map(|found| match found {
+            Some((0, _)) => vec![0],
+            Some((index, _)) => vec![index, 0],
+            None => Vec::new(),
+        });
+        let starts = found.map(|found| found.map(|(_, vector)| vector));
+
+        let direct = self
+            .is_b()
+            .then(|| self.expected_motion(address, neighbours));
+        let direct_costs = direct.as_ref().map(|direct| {
+            let costs = [0, 1, 2, 3].map(|i| {
+                let part = Partition::of_8x8(i);
+                self.motion_cost(address, direct, part)
+            });
+            let bits = lambda.cost(DIRECT_BITS);
+            let whole = costs.iter().sum::<u32>() + bits;
+            (costs.map(|cost| cost + bits), whole)
+        });
+
         for shape in [3, 1, 2] {
             let (parts, shape_of) = match shape {
                 3 => (
@@ -163,25 +266,29 @@ impl PictureCoder<'_> {
                 ),
                 _ => (LARGE_PARTITIONS[shape].to_vec(), Shape::Large(shape)),
             };
+            let candidates = Candidates {
+                indices: indices.clone(),
+                starts,
+                is_half: shape_of.is_half(),
+                counts_lists: shape == 3,
+            };
             let mut mb = empty.clone();
-            let mut bits = SHAPE_BITS[shape];
-            if shape == 3 {
+            let mut bits = shape_bits[shape];
+            if shape == 3 && !self.is_b() {
                 bits += 4 * SMALL_SHAPE_BITS[0];
             }
             let mut cost = lambda.cost(bits);
             let mut done = 0;
-            for part in parts {
-                let is_half = shape_of.is_half();
-                cost += self.search(
-                    address,
-                    neighbours,
-                    &mut mb,
-                    part,
-                    done,
-                    is_half,
-                    &indices,
-                    Some(vector),
-                );
+            for (i, part) in parts.into_iter().enumerate() {
+                let (mut part_cost, _) = self.search(place, &mut mb, part, done, &candidates);
+                if let (3, Some(direct), Some((costs, _))) = (shape, &direct, direct_costs) {
+                    if costs[i] <= part_cost {
+                        part_cost = costs[i];
+                        mb.direct_blocks |= 1 << i;
+                        copy_motion(direct, &mut mb, part);
+                    }
+                }
+                cost += part_cost;
                 mark_done(&mut done, part);
                 if cost >= best.2 {
                     break;
@@ -191,45 +298,49 @@ impl PictureCoder<'_> {
                 best = (mb, shape_of, cost);
             }
         }
-        if matches!(best.1, Shape::Small(_)) {
-            best = self.divide_further(address, neighbours, best.0);
+        if let (Some(direct), Some((_, cost))) = (direct, direct_costs) {
+            if cost <= best.2 {
+                best = (direct, Shape::Large(0), cost);
+            }
+        }
+        if matches!(best.1, Shape::Small(_)) && !self.is_b() {
+            best = self.divide_further(place, best.0);
         }
         best
     }
 
-    /// Divides the 8x8 blocks of a macroblock where that helps.
-    fn divide_further(
-        &self,
-        address: usize,
-        neighbours: &Neighbours,
-        mut mb: Macroblock,
-    ) -> (Macroblock, Shape, u32) {
+    /// Divides the 8x8 blocks of a macroblock in a P slice where that helps.
+    fn divide_further(&self, place: &Place, mut mb: Macroblock) -> (Macroblock, Shape, u32) {
         let lambda = self.lambda();
-        let mut total = lambda.cost(SHAPE_BITS[3]);
+        let mut total = lambda.cost(SHAPE_BITS[0][3]);
         let mut shapes = [0; 4];
         let mut done = 0;
+        // One has to be left for each block after this one.
+        let allowed = self.level.vectors_in_two() - self.vectors_before;
+        let mut allowed = allowed.min(MOST_VECTORS) - 3;
         for (i, chosen) in shapes.iter_mut().enumerate() {
             let block = Partition::of_8x8(i);
             let (index, vector) = mb.motion(0, block.block());
-            let indices = [index as usize];
+            let candidates = Candidates {
+                indices: [vec![index as usize], Vec::new()],
+                starts: [Some(vector), None],
+                is_half: false,
+                counts_lists: false,
+            };
             let mut best = None;
             let mut best_cost = u32::MAX;
             for (shape, parts) in SMALL_PARTITIONS.iter().enumerate() {
+                if parts.len() > allowed {
+                    continue;
+                }
                 let mut candidate = mb.clone();
                 let mut done = done;
                 let mut cost = lambda.cost(SMALL_SHAPE_BITS[shape]);
                 for part in *parts {
                     let part = part.within(block);
-                    cost += self.search(
-                        address,
-                        neighbours,
-                        &mut candidate,
-                        part,
-                        done,
-                        false,
-                        &indices,
-                        Some(vector),
-                    );
+                    cost += self
+                        .search(place, &mut candidate, part, done, &candidates)
+                        .0;
                     mark_done(&mut done, part);
                 }
                 if cost < best_cost {
@@ -241,52 +352,145 @@ impl PictureCoder<'_> {
             if let Some(best) = best {
                 mb = best;
             }
+            allowed = allowed + 1 - SMALL_PARTITIONS[*chosen].len();
             total += best_cost;
             mark_done(&mut done, block);
         }
         (mb, Shape::Small(shapes), total)
     }
 
-    /// Finds the motion of a partition in the pictures with these indices and adds
-    /// it to the macroblock. Returns its cost.
-    #[allow(clippy::too_many_arguments)]
+    /// Finds the motion of a partition and adds it to the macroblock. Returns its
+    /// cost, and the best that there is in each list.
     fn search(
         &self,
-        address: usize,
-        neighbours: &Neighbours,
+        place: &Place,
         mb: &mut Macroblock,
         part: Partition,
         done: u16,
-        is_half: bool,
-        indices: &[usize],
-        start: Option<MotionVector>,
-    ) -> u32 {
-        let around = Surroundings::new(&self.picture, neighbours, mb, done, part);
-        let area = self.area(address, part);
+        candidates: &Candidates,
+    ) -> (u32, [Option<(usize, MotionVector)>; 2]) {
+        let area = self.area(place.address, part);
         let at = area.y * self.picture.stride(0) + area.x;
-        let mut best = (0, MotionVector::default());
-        let mut best_cost = u32::MAX;
-        for &index in indices {
-            let search = Search {
-                source: self.source_at(0, at),
-                reference: &self.references[index].view,
-                area,
-                lambda: self.lambda(),
-                vertical_range: self.vertical_range,
-                predicted: around.prediction(part, index as i8, is_half),
-            };
-            let (vector, cost) = search.run(around.vectors().chain(start));
-            let bits = match self.references.len() {
-                1 => 0,
-                _ => 2 * (index + 1).ilog2() + 1,
-            };
-            let cost = cost + self.lambda().cost(bits);
-            if cost < best_cost {
-                (best, best_cost) = ((index, vector), cost);
+        let lambda = self.lambda();
+        let index_bits = |list: usize, index: usize| match self.references[list].len() {
+            1 => 0,
+            _ => 2 * (index + 1).ilog2() + 1,
+        };
+        let around = [0, 1]
+            .map(|list| Surroundings::new(&self.picture, place.neighbours, mb, list, done, part));
+        let search = |list: usize, index: usize| Search {
+            source: self.source_at(0, at),
+            reference: &self.references[list][index].view,
+            area,
+            lambda,
+            vertical_range: self.level.vertical_range,
+            predicted: around[list].prediction(part, index as i8, candidates.is_half),
+            list,
+            weights: None,
+            other: None,
+        };
+        let mut found = [None; 2];
+        let mut costs = [u32::MAX; 2];
+        for list in 0..2 {
+            for &index in &candidates.indices[list] {
+                let mut search = search(list, index);
+                if !self.is_b() {
+                    search.weights = self.luma_weights([index as i8, -1]);
+                }
+                let starts = around[list].vectors().chain(candidates.starts[list]);
+                let (vector, cost) = search.run(starts);
+                let cost = cost + lambda.cost(index_bits(list, index));
+                if cost < costs[list] {
+                    (found[list], costs[list]) = (Some((index, vector)), cost);
+                }
             }
         }
-        self.set_motion(mb, part, best.0, best.1);
-        best_cost
+        let mut best = found;
+        let mut best_cost = costs[0].min(costs[1]);
+        best[usize::from(costs[0] <= costs[1])] = None;
+        if !self.is_b() {
+            self.set_motion(mb, 0, part, best[0]);
+            return (best_cost, found);
+        }
+
+        let [single_bits, both_bits] = match candidates.counts_lists {
+            true => LIST_BITS,
+            false => [0; 2],
+        };
+        best_cost += lambda.cost(single_bits);
+        if let [Some(first), Some(second)] = found {
+            let mut both = [first, second];
+            let weights = self.luma_weights([first.0 as i8, second.0 as i8]);
+            let mut cost = u32::MAX;
+            // One list after the other gets better while the other one stays.
+            for round in 0..BOTH_ROUNDS {
+                let list = (round + 1) % 2;
+                let mut other = [0; 256];
+                let (index, vector) = both[1 - list];
+                let view = &self.references[1 - list][index].view;
+                inter::predict_luma(view, area, vector, None, 1 - list, &mut other);
+                let (index, vector) = both[list];
+                let mut search = search(list, index);
+                search.weights = weights.clone();
+                search.other = Some(&other);
+                let (vector, new) = search.refine(vector, &[1]);
+                // The other vector has to be paid for as well.
+                let predicted =
+                    around[1 - list].prediction(part, both[1 - list].0 as i8, candidates.is_half);
+                let new = new + vector_cost(lambda, both[1 - list].1, predicted);
+                if new >= cost {
+                    break;
+                }
+                both[list].1 = vector;
+                cost = new;
+            }
+            let bits = index_bits(0, first.0) + index_bits(1, second.0) + both_bits;
+            let cost = cost + lambda.cost(bits);
+            if cost < best_cost {
+                (best, best_cost) = (both.map(Some), cost);
+            }
+        }
+        for (list, motion) in best.into_iter().enumerate() {
+            self.set_motion(mb, list, part, motion);
+        }
+        (best_cost, found)
+    }
+
+    /// The weights for a prediction, unless they make no difference to luma.
+    fn luma_weights(&self, indices: [i8; 2]) -> Option<Weights> {
+        self.context.weights(indices).filter(|weights| {
+            let none = (1 << weights.log2_denominators[0], 0);
+            let is_single = indices[1] < 0;
+            !(is_single && weights.factors[0][0] == none)
+        })
+    }
+
+    /// How far the prediction of an 8x8 block is off with the motion in `mb`.
+    fn motion_cost(&self, address: usize, mb: &Macroblock, part: Partition) -> u32 {
+        let area = self.area(address, part);
+        let size = (area.width, area.height);
+        let motions = [0, 1].map(|list| mb.motion(list, part.block()));
+        let weights = self.luma_weights(motions.map(|(index, _)| index));
+        let mut predictions = [[0; 256]; 2];
+        for (list, prediction) in predictions.iter_mut().enumerate() {
+            let (index, vector) = motions[list];
+            if let Ok(index) = usize::try_from(index) {
+                let view = &self.references[list][index].view;
+                inter::predict_luma(view, area, vector, None, list, prediction);
+            }
+        }
+        let [mut first, second] = predictions;
+        match motions {
+            [(..0, _), _] => first = second,
+            [_, (..0, _)] => {}
+            _ => inter::combine_luma(&mut first, &second, size, weights.as_ref()),
+        }
+        let at = area.y * self.picture.stride(0) + area.x;
+        let prediction = Block {
+            samples: &first,
+            stride: 16,
+        };
+        satd(self.source_at(0, at), prediction, size)
     }
 
     /// Where a partition is in the picture.
@@ -332,25 +536,31 @@ impl PictureCoder<'_> {
 
     /// Writes a macroblock and adds it to the picture.
     fn write(&mut self, address: usize, neighbours: &Neighbours, mut coded: Coded) {
-        let is_p = !self.references.is_empty();
+        let has_skip = self.context.slice_type != SliceType::I;
+        let is_skipped = coded.macroblock.kind == Kind::Skipped;
+        let vectors = match coded.macroblock.kind {
+            Kind::Inter if !self.is_b() => coded.shape.partitions().count(),
+            _ => usize::from(is_skipped),
+        };
+        debug_assert!(self.vectors_before + vectors <= self.level.vectors_in_two());
+        self.vectors_before = vectors;
         let before = self.cabac.checkpoint();
         let bits_before = self.cabac.bit_count();
         let mut writer = MacroblockWriter {
             cabac: &mut self.cabac,
             picture: &self.picture,
             neighbours,
-            is_p,
-            references: self.references.len(),
+            slice_type: self.context.slice_type,
+            references: [0, 1].map(|list| self.references[list].len()),
         };
-        let is_skipped = coded.macroblock.kind == Kind::Skipped;
-        if is_p {
+        if has_skip {
             writer.skip_flag(is_skipped);
         }
         if !is_skipped {
             writer.macroblock(&mut coded);
             if writer.cabac.bit_count() - bits_before > MAX_BITS {
                 writer.cabac.go_back(before);
-                if is_p {
+                if has_skip {
                     writer.skip_flag(false);
                 }
                 writer.pcm();
@@ -395,18 +605,30 @@ impl PictureCoder<'_> {
             start: 0,
             stride: self.picture.stride(0),
         };
-        for part in shape.partitions() {
-            let (index, vector) = mb.motion(0, part.block());
-            let sources = [
-                Some((&self.references[index as usize].view, vector, 0)),
-                None,
-            ];
+        // This is for the deblocking filter as well.
+        mb.is_uniform = (0..2).all(|list| {
+            mb.ref_idx[list] == [mb.ref_idx[list][0]; 4]
+                && mb.vectors[list] == [mb.vectors[list][0]; 16]
+        });
+        let parts = match shape {
+            _ if mb.is_uniform => Shape::Large(0),
+            // Direct prediction is not the same everywhere.
+            Shape::Large(0) => Shape::Small([0; 4]),
+            _ => shape,
+        };
+        for part in parts.partitions() {
+            let motions = [0, 1].map(|list| mb.motion(list, part.block()));
+            let sources = [0, 1].map(|list| {
+                let (index, vector) = motions[list];
+                let index = usize::try_from(index).ok()?;
+                Some((&self.references[list][index].view, vector, 0))
+            });
+            let weights = self.context.weights(motions.map(|(index, _)| index));
             let area = self.area(address, part);
             let format = self.picture.format;
-            inter::predict_planes(&mut self.planes, format, lines, area, sources, None);
+            let planes = &mut self.planes;
+            inter::predict_planes(planes, format, lines, area, sources, weights.as_ref());
         }
-        // This is for the deblocking filter.
-        mb.is_uniform = shape == Shape::Large(0);
 
         let at = self.block_at(address, 0, 0);
         if allows_8x8 && shape.allows_8x8() {

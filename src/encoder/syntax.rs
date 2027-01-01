@@ -4,9 +4,13 @@
 
 use super::cabac::CabacEncoder;
 use crate::macroblock::{BLOCK_ORDER, Levels};
-use crate::motion::{LARGE_PARTITIONS, Partition, SMALL_PARTITIONS, Surroundings, mark_done};
+use crate::motion::{
+    B_LISTS, B_SUB_TYPES, LARGE_PARTITIONS, Lists, Partition, SMALL_PARTITIONS, Surroundings,
+    mark_done,
+};
 use crate::neighbours::Neighbours;
 use crate::picture::{Kind, Macroblock, Picture};
+use crate::slice::SliceType;
 
 /// How an inter macroblock is divided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,20 +65,24 @@ pub(super) struct MacroblockWriter<'a> {
     pub cabac: &'a mut CabacEncoder,
     pub picture: &'a Picture,
     pub neighbours: &'a Neighbours,
-    /// Whether it is a P slice and not an I slice.
-    pub is_p: bool,
-    /// How many pictures it can be predicted from.
-    pub references: usize,
+    pub slice_type: SliceType,
+    /// How many pictures there are in each reference list.
+    pub references: [usize; 2],
 }
 
 impl MacroblockWriter<'_> {
+    fn is_b(&self) -> bool {
+        self.slice_type == SliceType::B
+    }
+
     /// `mb_skip_flag`.
     pub fn skip_flag(&mut self, is_skipped: bool) {
         let increment =
             self.neighbours
                 .macroblocks_beside(self.picture)
                 .increment(false, 1, |mb| mb.kind != Kind::Skipped);
-        self.cabac.decision(11 + increment, is_skipped);
+        let first = if self.is_b() { 24 } else { 11 };
+        self.cabac.decision(first + increment, is_skipped);
     }
 
     /// The start of `macroblock_layer()` for an I_PCM macroblock. Its samples have
@@ -101,6 +109,7 @@ impl MacroblockWriter<'_> {
                 self.intra_type(Some((coded.mode_16x16, mb)));
                 self.intra_chroma_mode(mb);
             }
+            Kind::Direct => self.b_type(0),
             Kind::Inter => self.motion(mb, coded.shape),
             _ => unreachable!("the encoder does not choose these"),
         }
@@ -108,7 +117,7 @@ impl MacroblockWriter<'_> {
             self.coded_block_pattern(mb);
         }
         let has_luma = mb.coded_block_pattern & 15 != 0;
-        if mb.kind == Kind::Inter && has_luma && coded.shape.allows_8x8() {
+        if matches!(mb.kind, Kind::Inter | Kind::Direct) && has_luma && coded.shape.allows_8x8() {
             self.transform_8x8_flag(mb);
         }
         if mb.coded_block_pattern != 0 || mb.kind == Kind::Intra16x16 {
@@ -129,6 +138,45 @@ impl MacroblockWriter<'_> {
 
     /// `mb_type` of an inter macroblock, and `mb_pred()` or `sub_mb_pred()`.
     fn motion(&mut self, mb: &mut Macroblock, shape: Shape) {
+        if self.is_b() {
+            self.b_types(mb, shape);
+        } else {
+            self.p_types(shape);
+        }
+        let uses = |mb: &Macroblock, list: usize, part: Partition| {
+            let block = part.block_8x8();
+            mb.ref_idx[list][block] >= 0 && mb.direct_blocks >> block & 1 == 0
+        };
+        // There is one reference index for each 8x8 block or larger partition.
+        for list in 0..2 {
+            let mut latest = None;
+            for part in shape.partitions().filter(|&part| uses(mb, list, part)) {
+                if latest.replace(part.block_8x8()) != Some(part.block_8x8()) {
+                    self.reference_index(mb, list, part.block_8x8());
+                }
+            }
+        }
+        mb.vector_differences = [[[0; 2]; 16]; 2];
+        for list in 0..2 {
+            let mut done = 0;
+            for part in shape.partitions() {
+                if uses(mb, list, part) {
+                    let around =
+                        Surroundings::new(self.picture, self.neighbours, mb, list, done, part);
+                    let (index, vector) = mb.motion(list, part.block());
+                    let predicted = around.prediction(part, index, shape.is_half());
+                    let difference = [vector.x - predicted.x, vector.y - predicted.y];
+                    self.vector_difference(mb, list, part, difference);
+                    let sizes = difference.map(|d| d.unsigned_abs().min(255) as u8);
+                    part.fill(&mut mb.vector_differences[list], sizes);
+                }
+                mark_done(&mut done, part);
+            }
+        }
+    }
+
+    /// `mb_type` and `sub_mb_type` in P slices.
+    fn p_types(&mut self, shape: Shape) {
         let bins: [(usize, bool); 3] = match shape {
             Shape::Large(0) => [(14, false), (15, false), (16, false)],
             Shape::Large(shape) => [(14, false), (15, true), (17, shape == 1)],
@@ -139,7 +187,6 @@ impl MacroblockWriter<'_> {
         }
         if let Shape::Small(shapes) = shape {
             for shape in shapes {
-                // sub_mb_type
                 self.cabac.decision(21, shape == 0);
                 if shape > 0 {
                     self.cabac.decision(22, shape > 1);
@@ -149,41 +196,97 @@ impl MacroblockWriter<'_> {
                 }
             }
         }
-        // There is one reference index for each 8x8 block or larger partition.
-        let mut latest = None;
-        for part in shape.partitions() {
-            if latest.replace(part.block_8x8()) != Some(part.block_8x8()) {
-                self.reference_index(mb, part.block_8x8());
+    }
+
+    /// The same in B slices, for a macroblock that is not direct as a whole.
+    fn b_types(&mut self, mb: &Macroblock, shape: Shape) {
+        let lists = |block: usize| -> Lists {
+            let uses = |list: usize| u8::from(mb.ref_idx[list][block] >= 0);
+            uses(0) | uses(1) << 1
+        };
+        match shape {
+            Shape::Large(0) => self.b_type(lists(0).into()),
+            Shape::Large(shape) => {
+                let both = [lists(0), lists(if shape == 1 { 2 } else { 1 })];
+                let place = B_LISTS.iter().position(|lists| *lists == both);
+                let place = place.expect("all pairs are there");
+                self.b_type(4 + 2 * place + shape - 1);
             }
-        }
-        mb.vector_differences[0] = [[0; 2]; 16];
-        let mut done = 0;
-        for part in shape.partitions() {
-            let around = Surroundings::new(self.picture, self.neighbours, mb, done, part);
-            let index = mb.ref_idx[0][part.block_8x8()];
-            let predicted = around.prediction(part, index, shape.is_half());
-            let vector = mb.vectors[0][part.block()];
-            let difference = [vector.x - predicted.x, vector.y - predicted.y];
-            self.vector_difference(mb, part, difference);
-            let sizes = difference.map(|d| d.unsigned_abs().min(255) as u8);
-            part.fill(&mut mb.vector_differences[0], sizes);
-            mark_done(&mut done, part);
+            Shape::Small(shapes) => {
+                self.b_type(22);
+                for (block, shape) in shapes.into_iter().enumerate() {
+                    if mb.direct_blocks >> block & 1 == 1 {
+                        self.b_sub_type(0);
+                        continue;
+                    }
+                    let wanted = (shape, lists(block));
+                    let place = B_SUB_TYPES.iter().position(|entry| *entry == wanted);
+                    self.b_sub_type(1 + place.expect("all kinds are there"));
+                }
+            }
         }
     }
 
-    /// `ref_idx_l0` for an 8x8 block.
-    fn reference_index(&mut self, mb: &Macroblock, block: usize) {
-        if self.references == 1 {
+    /// `mb_type` of a B slice. 23 is only the start of that of intra macroblocks.
+    fn b_type(&mut self, mb_type: usize) {
+        let beside = self.neighbours.macroblocks_beside(self.picture);
+        let is_direct = |mb: &Macroblock| matches!(mb.kind, Kind::Skipped | Kind::Direct);
+        let increment = beside.increment(false, 1, |mb| !is_direct(mb));
+        self.cabac.decision(27 + increment, mb_type > 0);
+        if mb_type == 0 {
+            return;
+        }
+        self.cabac.decision(30, mb_type > 2);
+        let (bins, count) = match mb_type {
+            1 | 2 => return self.cabac.decision(32, mb_type == 2),
+            3..11 => (mb_type - 3, 4),
+            11 => (14, 4),
+            22 => (15, 4),
+            23 => (13, 4),
+            _ => (mb_type + 4, 5),
+        };
+        for i in (0..count).rev() {
+            let context = if i == count - 1 { 31 } else { 32 };
+            self.cabac.decision(context, bins >> i & 1 == 1);
+        }
+    }
+
+    /// `sub_mb_type` of a B slice.
+    fn b_sub_type(&mut self, sub_type: usize) {
+        self.cabac.decision(36, sub_type > 0);
+        if sub_type == 0 {
+            return;
+        }
+        self.cabac.decision(37, sub_type > 2);
+        let (rest, count) = match sub_type {
+            1 | 2 => (sub_type - 1, 1),
+            _ => {
+                self.cabac.decision(38, sub_type > 6);
+                match sub_type {
+                    3..7 => (sub_type - 3, 2),
+                    7..11 => (sub_type - 7, 3),
+                    _ => (sub_type - 11 + 2, 2),
+                }
+            }
+        };
+        for i in (0..count).rev() {
+            self.cabac.decision(39, rest >> i & 1 == 1);
+        }
+    }
+
+    /// `ref_idx_l0` or `ref_idx_l1` for an 8x8 block.
+    fn reference_index(&mut self, mb: &Macroblock, list: usize, block: usize) {
+        if self.references[list] == 1 {
             return;
         }
         let increment = self
             .neighbours
             .beside(self.picture, mb, block, (2, 2), |mb, block| {
-                mb.ref_idx[0][block] > 0
+                mb.ref_idx[list][block] > 0 && mb.direct_blocks >> block & 1 == 0
             })
             .increment(false, 2, |above_zero| above_zero);
         let mut context = 54 + increment;
-        for i in 1..=mb.ref_idx[0][block] {
+        for i in 1..=mb.ref_idx[list][block] {
             self.cabac.decision(context, true);
             context = if i == 1 { 58 } else { 59 };
         }
@@ -197,15 +300,20 @@ impl MacroblockWriter<'_> {
         let is_nxn = mb.is_some_and(|(_, mb)| is_small(mb));
         // For the first bin, the luma pattern, the two bins of the chroma pattern
         // and those of the prediction mode.
-        let contexts = if self.is_p {
-            self.cabac.decision(14, true);
-            [17, 18, 19, 19, 20, 20]
-        } else {
-            let increment =
-                self.neighbours
-                    .macroblocks_beside(self.picture)
-                    .increment(false, 1, |mb| !is_small(mb));
-            [3 + increment, 6, 7, 8, 9, 10]
+        let contexts = match self.slice_type {
+            SliceType::I => {
+                let beside = self.neighbours.macroblocks_beside(self.picture);
+                let increment = beside.increment(false, 1, |mb| !is_small(mb));
+                [3 + increment, 6, 7, 8, 9, 10]
+            }
+            SliceType::B => {
+                self.b_type(23);
+                [32, 33, 34, 34, 35, 35]
+            }
+            _ => {
+                self.cabac.decision(14, true);
+                [17, 18, 19, 19, 20, 20]
+            }
         };
         self.cabac.decision(contexts[0], !is_nxn);
         let Some((mode, mb)) = mb else {
@@ -252,12 +360,18 @@ impl MacroblockWriter<'_> {
         }
     }
 
-    /// `mvd_l0` for a partition.
-    fn vector_difference(&mut self, mb: &Macroblock, part: Partition, difference: [i16; 2]) {
+    /// `mvd_l0` or `mvd_l1` for a partition.
+    fn vector_difference(
+        &mut self,
+        mb: &Macroblock,
+        list: usize,
+        part: Partition,
+        difference: [i16; 2],
+    ) {
         let beside = self
             .neighbours
             .beside(self.picture, mb, part.block(), (4, 4), |mb, block| {
-                mb.vector_differences[0][block]
+                mb.vector_differences[list][block]
             });
         for (component, value) in difference.into_iter().enumerate() {
             let left = beside.left.map_or(0, |sizes| sizes[component]);

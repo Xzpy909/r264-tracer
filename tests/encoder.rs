@@ -15,7 +15,7 @@ use common::{decode, raw};
 use r264_tracer::encoder::{Encoder, Image, Settings};
 
 /// Size, and a source for FFmpeg.
-const SOURCES: [((usize, usize), &str); 5] = [
+const SOURCES: [((usize, usize), &str); 6] = [
     ((176, 144), "testsrc2=size=176x144"),
     ((208, 112), "mandelbrot=size=208x112:start_scale=0.5"),
     ((150, 86), "testsrc2=size=150x86,noise=alls=40:allf=t"),
@@ -24,13 +24,18 @@ const SOURCES: [((usize, usize), &str); 5] = [
         (192, 160),
         "testsrc2=size=640x480,crop=192:160:'mod(n*37,448)':'mod(n*23,320)'",
     ),
+    // A fade to black and back.
+    (
+        (160, 128),
+        "testsrc2=size=160x128,fade=out:0:10,fade=in:10:10",
+    ),
     // For large levels and I_PCM.
     ((64, 48), "color=gray:size=64x48,noise=alls=100:allf=t"),
 ];
 
 const QUANTIZERS: [u8; 11] = [0, 3, 6, 10, 14, 19, 24, 29, 35, 42, 51];
 
-const FRAMES: usize = 12;
+const FRAMES: usize = 20;
 
 fn ffmpeg(args: &[&str], path: &Path) -> Vec<u8> {
     let output = Command::new("ffmpeg")
@@ -58,7 +63,9 @@ fn ffmpeg_decodes_the_same() {
         for quantizer in QUANTIZERS {
             let mut settings = Settings::new(width, height);
             settings.quantizer = quantizer;
-            settings.key_frame_interval = 8;
+            settings.key_frame_interval = 14;
+            // 0 to 7, and different ones for each source.
+            settings.b_frames = ((usize::from(quantizer) + width / 16) % 8) as u8;
             let mut encoder = Encoder::new(settings).unwrap();
             let mut stream = Vec::new();
             for image in video.chunks_exact(size) {

@@ -8,7 +8,8 @@
 //! ```
 //!
 //! After that, `--quantizer 30` sets the quantizer and `--key-frames 60` after how
-//! many frames there is a key frame. `--references 1` is faster than the usual 3.
+//! many frames there is a key frame. `--references 1` is faster than the usual 3, and so is
+//! `--b-frames 0`.
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -24,7 +25,7 @@ fn main() -> ExitCode {
     let [input, output, options @ ..] = args.as_slice() else {
         eprintln!(
             "usage: encode <input.y4m> <output.h264> [--quantizer <0 to 51>] \
-             [--key-frames <interval>] [--references <1 to 16>]"
+             [--key-frames <interval>] [--references <1 to 16>] [--b-frames <0 to 16>]"
         );
         return ExitCode::FAILURE;
     };
@@ -52,6 +53,7 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
             [name, value] if name == "--references" => {
                 settings.reference_frames = value.parse()?;
             }
+            [name, value] if name == "--b-frames" => settings.b_frames = value.parse()?,
             _ => return Err(format!("unknown option: {}", option[0]).into()),
         }
     }
@@ -76,7 +78,9 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
         frames += 1;
         write(&mut encoder)?;
     }
+    let start = Instant::now();
     encoder.flush();
+    time += start.elapsed();
     write(&mut encoder)?;
     out.flush()?;
     eprintln!(

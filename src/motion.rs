@@ -93,13 +93,13 @@ pub(crate) const SMALL_PARTITIONS: [&[Partition]; 4] = [
 ];
 
 /// Which reference lists a partition uses: bit 0 for list 0, bit 1 for 1.
-type Lists = u8;
+pub(crate) type Lists = u8;
 const L0: Lists = 1;
 const L1: Lists = 2;
 const BI: Lists = 3;
 
 /// `mb_type` 4 to 21 of B slices, in pairs of 16x8 and 8x16 (Table 7-14).
-const B_LISTS: [[Lists; 2]; 9] = [
+pub(crate) const B_LISTS: [[Lists; 2]; 9] = [
     [L0, L0],
     [L1, L1],
     [L0, L1],
@@ -113,7 +113,7 @@ const B_LISTS: [[Lists; 2]; 9] = [
 
 /// `sub_mb_type` 1 to 12 of B slices: index of the shape in
 /// [`SMALL_PARTITIONS`] and the lists (Table 7-18).
-const B_SUB_TYPES: [(usize, Lists); 12] = [
+pub(crate) const B_SUB_TYPES: [(usize, Lists); 12] = [
     (0, L0),
     (0, L1),
     (0, BI),
@@ -449,24 +449,11 @@ impl SliceDecoder<'_> {
 
         // Spatial prediction uses the same references and vectors for the
         // whole macroblock, apart from vectors that are set to zero.
-        let mut spatial = [(-1, MotionVector::default()); 2];
-        if self.context.direct_spatial {
-            for (list, motion) in spatial.iter_mut().enumerate() {
-                let motions = self.neighbour_motions(neighbours, current, list, 0, WHOLE);
-                let index = motions
-                    .iter()
-                    .flatten()
-                    .map(|(index, _)| *index)
-                    .filter(|&index| index >= 0)
-                    .min();
-                if let Some(index) = index {
-                    *motion = (index, median_prediction(motions, index));
-                }
-            }
-            if spatial.iter().all(|(index, _)| *index < 0) {
-                spatial = [(0, MotionVector::default()); 2];
-            }
-        }
+        let spatial = if self.context.direct_spatial {
+            spatial_motions(self.picture, neighbours, current)
+        } else {
+            [(-1, MotionVector::default()); 2]
+        };
 
         for block in (0..16).filter(|b| blocks >> (b / 8 * 2 + b % 4 / 2) & 1 == 1) {
             let block_8x8 = block / 8 * 2 + block % 4 / 2;
@@ -478,22 +465,12 @@ impl SliceDecoder<'_> {
             };
             let (colocated, colocated_block, change) =
                 context.colocated(second, place, width_in_mbs, inferred);
-            // Motion there: from list 0 if used, or else from list 1.
-            let (col_list, (col_index, col_vector)) = match colocated.motion(0, colocated_block) {
-                (..0, _) => (1, colocated.motion(1, colocated_block)),
-                motion => (0, motion),
-            };
+            let (col_list, (col_index, col_vector)) = motion_there(colocated, colocated_block);
 
             let motion: [NeighbourMotion; 2] = if self.context.direct_spatial {
-                let is_still = !second.is_long_term
-                    && !second.is_other_view
-                    && col_index == 0
-                    && col_vector.x.abs() <= 1
-                    && col_vector.y.abs() <= 1;
-                spatial.map(|(index, vector)| match index {
-                    0 if is_still => (0, MotionVector::default()),
-                    _ => (index, vector),
-                })
+                let can_be_still = !second.is_long_term && !second.is_other_view;
+                let is_still = can_be_still && is_still((col_index, col_vector));
+                spatial.map(|motion| stop_if(is_still, motion))
             } else {
                 let col_vector = MotionVector {
                     y: change.vertical(col_vector.y),
@@ -778,6 +755,72 @@ fn neighbour_motions(
     ]
 }
 
+/// What spatial direct prediction uses for the whole macroblock, apart from vectors
+/// that are set to zero (clause 8.4.1.2.2).
+fn spatial_motions(
+    picture: &Picture,
+    neighbours: &Neighbours,
+    current: &Macroblock,
+) -> [NeighbourMotion; 2] {
+    let still = MotionVector::default();
+    let motions = [0, 1].map(|list| {
+        let motions = neighbour_motions(picture, neighbours, current, list, 0, WHOLE);
+        let indices = motions.iter().flatten().map(|(index, _)| *index);
+        match indices.filter(|&index| index >= 0).min() {
+            Some(index) => (index, median_prediction(motions, index)),
+            None => (-1, still),
+        }
+    });
+    match motions {
+        [(..0, _), (..0, _)] => [(0, still); 2],
+        motions => motions,
+    }
+}
+
+/// The motion that direct prediction takes from another picture: from list 0 if
+/// used, or else from list 1. Returns the list as well.
+fn motion_there(colocated: &Macroblock, block: usize) -> (usize, NeighbourMotion) {
+    match colocated.motion(0, block) {
+        (..0, _) => (1, colocated.motion(1, block)),
+        motion => (0, motion),
+    }
+}
+
+/// `colZeroFlag` for a short-term reference picture.
+fn is_still((index, vector): NeighbourMotion) -> bool {
+    index == 0 && vector.x.abs() <= 1 && vector.y.abs() <= 1
+}
+
+/// Spatial direct prediction where the other picture is still or not.
+fn stop_if(is_still: bool, (index, vector): NeighbourMotion) -> NeighbourMotion {
+    match index {
+        0 if is_still => (0, MotionVector::default()),
+        _ => (index, vector),
+    }
+}
+
+/// Spatial direct prediction of a macroblock in a stream without fields and with
+/// `direct_8x8_inference_flag`. `colocated` is the macroblock at the same place of
+/// the first picture in list 1. The ids of the pictures are left out.
+#[cfg(feature = "unstable-encoder")]
+pub(crate) fn predict_direct(
+    picture: &Picture,
+    neighbours: &Neighbours,
+    current: &mut Macroblock,
+    colocated: &Macroblock,
+) {
+    let motions = spatial_motions(picture, neighbours, current);
+    for (i, corner) in [0, 3, 12, 15].into_iter().enumerate() {
+        let is_still = is_still(motion_there(colocated, corner).1);
+        for (list, motion) in motions.into_iter().enumerate() {
+            let (index, vector) = stop_if(is_still, motion);
+            let part = Partition::of_8x8(i);
+            part.fill_8x8(&mut current.ref_idx[list], index);
+            part.fill(&mut current.vectors[list], vector);
+        }
+    }
+}
+
 /// The motion vector of a P_Skip macroblock (clause 8.4.1.1).
 fn skip_vector(motions: NeighbourMotions) -> MotionVector {
     let is_still = |motion: Option<NeighbourMotion>| match motion {
@@ -811,8 +854,8 @@ fn vector_prediction(
     }
 }
 
-/// What the encoder needs to know about the blocks around a partition of a P
-/// macroblock.
+/// What the encoder needs to know about the blocks around a partition, for one of
+/// the reference lists.
 #[cfg(feature = "unstable-encoder")]
 pub(crate) struct Surroundings(NeighbourMotions);
 
@@ -824,11 +867,12 @@ impl Surroundings {
         picture: &Picture,
         neighbours: &Neighbours,
         current: &Macroblock,
+        list: usize,
         done: u16,
         part: Partition,
     ) -> Surroundings {
         Surroundings(neighbour_motions(
-            picture, neighbours, current, 0, done, part,
+            picture, neighbours, current, list, done, part,
         ))
     }
 

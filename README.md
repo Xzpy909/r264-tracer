@@ -228,10 +228,10 @@ The encoder is **unfinished**. It is only there with the Cargo feature
 promise not to break anything else.
 
 So far it makes streams of the High profile from progressive 8-bit 4:2:0 video, with
-key frames and P frames. It has all sizes of blocks for intra prediction and motion,
-several reference frames, both transforms, CABAC, motion vectors in quarters of a
-sample and deblocking. The quantizer is fixed, so there is no way to ask for a bit
-rate. Still missing are B-frames, rate control, and speed. The
+key frames, P-frames and B-frames. It has all sizes of blocks for intra prediction and
+motion, several reference frames, weighted prediction for fades, both transforms,
+CABAC, motion vectors in quarters of a sample and deblocking. The quantizer is fixed,
+so there is no way to ask for a bit rate. Still missing are rate control and speed. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
 
 `examples/encode.rs` encodes `.y4m` files, or what FFmpeg sends it:

@@ -2,8 +2,8 @@
 //! `unstable-encoder`, and anything here can change in any release.
 //!
 //! It makes streams of the High profile from progressive 8-bit 4:2:0 video: key
-//! frames and P frames, each a single slice, with a fixed quantizer. Every key
-//! frame is an IDR picture with parameter sets before it, so that decoding can
+//! frames, P-frames and B-frames, each a single slice, with a fixed quantizer. Every
+//! key frame is an IDR picture with parameter sets before it, so that decoding can
 //! start there.
 //!
 //! ```no_run
@@ -41,30 +41,44 @@ mod search;
 mod syntax;
 #[cfg(test)]
 mod tests;
+mod weights;
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::dpb::Dpb;
+use crate::dpb::{Dpb, OrderCount, Reference};
 use crate::macroblock::slice_contexts;
 use crate::nal::NalUnit;
 use crate::picture::Picture;
 use crate::pps::Pps;
+use crate::recovery::Damage;
 use crate::sample::Planes;
 use crate::scaling::LevelScale;
-use crate::shared::View;
+use crate::shared::{SharedPicture, View};
 use crate::slice::SliceHeader;
+use crate::slice_context::SliceContext;
 use crate::sps::Sps;
 use crate::transform::chroma_qp;
 use bits::write_nal;
 use cabac::CabacEncoder;
-use headers::{Headers, SliceStart};
-use macroblock::{PictureCoder, Reference};
+use headers::{Headers, SliceKind, SliceStart};
+use macroblock::PictureCoder;
+use weights::{Brightness, choose_weights};
 
 /// How much finer the quantizer of key frames is. All frames after them gain from
 /// their quality.
 const KEY_FRAME_BONUS: u8 = 3;
+
+/// How much coarser that of B-frames is. Few frames or none are predicted from them.
+const B_FRAME_MALUS: u8 = 2;
+
+/// The same for those that others are predicted from.
+const B_REFERENCE_MALUS: u8 = 1;
+
+/// The place of a picture in the order in which they are shown has to fit into 31
+/// bits, and each one counts twice.
+const LONGEST_INTERVAL: u32 = 1 << 29;
 
 /// Why something could not be encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +119,8 @@ pub struct Settings {
     /// The stream then says so, and decoders can tell whether they are fast enough.
     pub frame_rate: Option<(u32, u32)>,
     /// The quantizer, from 0 for the best quality to 51 for the smallest files. Each
-    /// step of 6 makes differences twice as coarse. Key frames get a finer one.
+    /// step of 6 makes differences twice as coarse. Key frames get a finer one and
+    /// B-frames a coarser one.
     pub quantizer: u8,
     /// After how many frames the next key frame comes, which is where players can
     /// start. 1 makes every frame one.
@@ -114,6 +129,11 @@ pub struct Settings {
     /// take longer, and make files a bit smaller. Large pictures can have fewer than
     /// asked for, because decoders do not have room for more.
     pub reference_frames: u8,
+    /// How many B-frames there are between two other frames, 0 to 16. They can be
+    /// predicted from both sides, which makes files smaller, but the encoder has to
+    /// wait for the frame after them. Very large pictures have none, because decoders
+    /// do not have room for two references.
+    pub b_frames: u8,
 }
 
 impl Settings {
@@ -126,6 +146,7 @@ impl Settings {
             quantizer: 23,
             key_frame_interval: 250,
             reference_frames: 3,
+            b_frames: 3,
         }
     }
 
@@ -148,6 +169,9 @@ impl Settings {
         }
         if !(1..=16).contains(&self.reference_frames) {
             return Err(EncodeError::InvalidSetting("reference_frames"));
+        }
+        if self.b_frames > 16 {
+            return Err(EncodeError::InvalidSetting("b_frames"));
         }
         Ok(())
     }
@@ -219,10 +243,40 @@ pub struct Packet {
     pub is_key_frame: bool,
 }
 
+/// An image that waits for its turn.
+struct Waiting {
+    /// In whole macroblocks.
+    planes: [Vec<u8>; 3],
+    timestamp: i64,
+    /// How many there are since the last key frame.
+    number: u32,
+}
+
+/// A picture that later ones can be predicted from.
+struct Kept {
+    /// As the decoder will have it.
+    reference: Reference,
+    /// See [`SliceStart::frame_number`].
+    frame_number: u32,
+    /// Of the image it was made from.
+    brightness: Brightness,
+}
+
+/// The part of a picture in the structure of the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Key,
+    P,
+    /// A B-frame that others are predicted from.
+    BReference,
+    B,
+}
+
 /// Encodes images one after the other.
 ///
-/// Packets can come later than their images, and in another order once there are
-/// B-frames, so [`Encoder::next_packet`] has to be called until it returns `None`.
+/// Packets come later than their images if there are B-frames, and in the order in
+/// which decoders need them instead of that in which frames are shown. So
+/// [`Encoder::next_packet`] has to be called until it returns `None`.
 pub struct Encoder {
     settings: Settings,
     headers: Headers,
@@ -230,21 +284,28 @@ pub struct Encoder {
     sps: Arc<Sps>,
     pps: Pps,
     scale: LevelScale,
-    /// How many frames there are since the last key frame. 0 for a key frame next.
-    frame_number: u32,
+    /// How many images there are since the last key frame. 0 for a key frame next.
+    number: u32,
     is_odd_idr: bool,
-    /// The last pictures as the decoder will have them, the latest first.
-    references: Vec<Reference>,
-    /// For the next one.
+    /// Images that are going to be B-frames before the next P-frame.
+    waiting: Vec<Waiting>,
+    /// The reference pictures that the decoder has, in decoding order.
+    kept: Vec<Kept>,
+    /// That of the next picture, see [`SliceStart::frame_number`].
+    frame_number: u32,
+    /// For the next picture.
     next_id: u32,
     packets: VecDeque<Packet>,
+    /// All pictures as they should come out of the decoder, by their timestamps.
+    #[cfg(test)]
+    results: std::collections::HashMap<i64, View>,
 }
 
 impl fmt::Debug for Encoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Encoder")
             .field("settings", &self.settings)
-            .field("frame_number", &self.frame_number)
+            .field("number", &self.number)
             .finish_non_exhaustive()
     }
 }
@@ -262,11 +323,15 @@ impl Encoder {
             sps: Arc::new(sps),
             pps,
             scale: LevelScale::new(None, None, false),
-            frame_number: 0,
+            number: 0,
             is_odd_idr: false,
-            references: Vec::new(),
+            waiting: Vec::new(),
+            kept: Vec::new(),
+            frame_number: 0,
             next_id: 0,
             packets: VecDeque::new(),
+            #[cfg(test)]
+            results: Default::default(),
         })
     }
 
@@ -274,15 +339,22 @@ impl Encoder {
     /// back with its packet and has no other use.
     pub fn encode(&mut self, image: &Image, timestamp: i64) -> Result<(), EncodeError> {
         let Settings { width, height, .. } = self.settings;
-        let source = image.to_macroblocks(width, height)?;
-        let is_key_frame = self.frame_number == 0;
-        let data = self.picture(&source);
-        self.packets.push_back(Packet {
-            data,
+        let image = Waiting {
+            planes: image.to_macroblocks(width, height)?,
             timestamp,
-            is_key_frame,
-        });
-        self.frame_number = (self.frame_number + 1) % self.settings.key_frame_interval;
+            number: self.number,
+        };
+        if self.number == 0 {
+            self.encode_waiting();
+            self.picture(&image, Role::Key);
+        } else {
+            self.waiting.push(image);
+            if self.waiting.len() > self.headers.b_frames {
+                self.encode_waiting();
+            }
+        }
+        let interval = self.settings.key_frame_interval.min(LONGEST_INTERVAL);
+        self.number = (self.number + 1) % interval;
         Ok(())
     }
 
@@ -294,39 +366,184 @@ impl Encoder {
     /// Completes the packets of all images so far. The next image starts with a key
     /// frame.
     pub fn flush(&mut self) {
-        self.frame_number = 0;
+        self.encode_waiting();
+        self.number = 0;
     }
 
-    /// Encodes the next picture, which is given in whole macroblocks.
-    fn picture(&mut self, source: &[Vec<u8>; 3]) -> Vec<u8> {
-        let is_key_frame = self.frame_number == 0;
+    /// Encodes the last of the waiting images as a P-frame, and then the others as
+    /// B-frames.
+    fn encode_waiting(&mut self) {
+        let images = std::mem::take(&mut self.waiting);
+        if let [between @ .., last] = &*images {
+            self.picture(last, Role::P);
+            self.b_frames(between, self.headers.b_levels);
+        }
+    }
+
+    /// Encodes the images between two reference pictures. The one in the middle can
+    /// be a reference for the others, and so on for each half while there are
+    /// `levels` left.
+    fn b_frames(&mut self, images: &[Waiting], levels: u32) {
+        if levels == 0 || images.len() < 3 {
+            for image in images {
+                self.picture(image, Role::B);
+            }
+            return;
+        }
+        let (before, rest) = images.split_at(images.len() / 2);
+        if let [middle, after @ ..] = rest {
+            self.picture(middle, Role::BReference);
+            self.b_frames(before, levels - 1);
+            self.b_frames(after, levels - 1);
+        }
+    }
+
+    /// The pictures before the one with this place in the order, and those after it,
+    /// each time the nearest first. There are at most as many as it can use.
+    fn sides(&self, order: i32) -> [Vec<&Kept>; 2] {
+        let most = self.headers.references as usize;
+        [false, true].map(|is_after| {
+            let kept = self.kept.iter();
+            let mut side: Vec<&Kept> = kept
+                .filter(|kept| (kept.reference.poc > order) == is_after)
+                .collect();
+            side.sort_by_key(|kept| kept.reference.poc.abs_diff(order));
+            side.truncate(most);
+            side
+        })
+    }
+
+    /// Encodes an image and adds its packet.
+    fn picture(&mut self, image: &Waiting, role: Role) {
         let quantizer = self.settings.quantizer;
-        if is_key_frame {
-            self.references.clear();
+        if role == Role::Key {
+            self.kept.clear();
+            self.frame_number = 0;
+        }
+        let order = 2 * image.number as i32;
+        let brightness = Brightness::of(&image.planes);
+        let sides = self.sides(order);
+        let (kind, qp) = match role {
+            Role::Key => {
+                let is_odd = self.is_odd_idr;
+                let qp = quantizer.saturating_sub(KEY_FRAME_BONUS);
+                (SliceKind::Key { is_odd }, qp)
+            }
+            Role::P => {
+                let references = sides[0].iter();
+                let kind = SliceKind::P {
+                    references: sides[0].len() as u32,
+                    first: self.changed_order(&sides[0]),
+                    weights: choose_weights(
+                        &image.planes,
+                        &brightness,
+                        references.map(|kept| (&kept.reference.view, &kept.brightness)),
+                    ),
+                };
+                (kind, quantizer)
+            }
+            Role::B | Role::BReference => {
+                let malus = match role {
+                    Role::B => B_FRAME_MALUS,
+                    _ => B_REFERENCE_MALUS,
+                };
+                let references = [0, 1].map(|list| sides[list].len() as u32);
+                (SliceKind::B { references }, (quantizer + malus).min(51))
+            }
+        };
+        let lists = match role {
+            Role::Key => Default::default(),
+            _ => sides.map(|side| side.iter().map(|kept| kept.reference.clone()).collect()),
+        };
+        // Decoders make room by dropping the picture that they decoded first. It is
+        // better to drop the one that was shown first.
+        let mut dropped = None;
+        if role != Role::B && self.kept.len() == self.headers.kept as usize {
+            let places = 0..self.kept.len();
+            dropped = places.min_by_key(|&place| self.kept[place].reference.poc);
         }
         let start = SliceStart {
+            kind,
             frame_number: self.frame_number,
-            is_odd_idr: self.is_odd_idr,
-            qp: match is_key_frame {
-                true => quantizer.saturating_sub(KEY_FRAME_BONUS),
-                false => quantizer,
-            },
-            references: self.references.len() as u32,
+            order: order as u32,
+            is_reference: role != Role::B,
+            unused: (dropped.filter(|&place| place > 0)).map(|place| self.kept[place].frame_number),
+            qp,
             default_references: self.headers.references,
         };
+
         let mut data = Vec::new();
-        if is_key_frame {
+        if role == Role::Key {
             self.is_odd_idr = !self.is_odd_idr;
             write_nal(&mut data, 0x67, &self.headers.sps);
             write_nal(&mut data, 0x68, &self.headers.pps);
         }
+        let shared = self.slice(&image.planes, &start, &lists, &mut data);
+        #[cfg(test)]
+        self.results
+            .insert(image.timestamp, View::whole(shared.clone()));
+        self.packets.push_back(Packet {
+            data,
+            timestamp: image.timestamp,
+            is_key_frame: role == Role::Key,
+        });
+        if role == Role::B {
+            return;
+        }
+        if let Some(place) = dropped {
+            self.kept.remove(place);
+        }
+        self.kept.push(Kept {
+            reference: Reference {
+                id: self.next_id,
+                view: View::whole(shared),
+                parity: None,
+                fields: None,
+                poc: order,
+                field_pocs: [order; 2],
+                is_long_term: false,
+                is_other_view: false,
+                damage: Damage::NONE,
+            },
+            frame_number: self.frame_number,
+            brightness,
+        });
+        self.next_id = self.next_id.wrapping_add(1);
+        self.frame_number += 1;
+    }
 
+    /// The frame numbers that the decoder has to be told because its list for a
+    /// P-frame, which starts with the picture that was decoded last, is not `wanted`.
+    fn changed_order(&self, wanted: &[&Kept]) -> Vec<u32> {
+        let wanted = wanted.iter().map(|kept| kept.frame_number);
+        let usual = self.kept.iter().rev().map(|kept| kept.frame_number);
+        let last = (wanted.clone().zip(usual)).rposition(|(wanted, usual)| wanted != usual);
+        wanted.take(last.map_or(0, |last| last + 1)).collect()
+    }
+
+    /// Encodes a picture, which is given in whole macroblocks, and adds its NAL unit
+    /// to `data`. Returns what the decoder will make of it.
+    fn slice(
+        &self,
+        source: &[Vec<u8>; 3],
+        start: &SliceStart,
+        lists: &[Vec<Reference>; 2],
+        data: &mut Vec<u8>,
+    ) -> Arc<SharedPicture> {
         // The decoder's view of the picture, which deblocking needs.
         let nal = [&[start.nal_header()], &*start.write().finish()].concat();
         let nal = NalUnit::parse(&nal).expect("the encoder writes valid headers");
         let header = SliceHeader::parse(&nal, &self.sps, &self.pps);
         let (header, _) = header.expect("the encoder writes valid headers");
-        let started = Dpb::default().start_picture(&self.sps, &header, None, None);
+        let (_, trust) = Dpb::default().start_picture(&self.sps, &header, None, None);
+        let order = start.order as i32;
+        let order_count = OrderCount {
+            top: order,
+            bottom: order,
+        };
+        let references = [0, 1].map(|list: usize| lists[list].iter().cloned().map(Some).collect());
+        let context = SliceContext::new(&self.sps, &self.pps, &header, references, order_count);
+        let started = (order_count, trust);
         let mut picture = Picture::new(self.sps.clone(), header.clone(), started, false);
         let slice = picture.add_slice(&header, &self.pps);
         let empty = Planes::Eight(Default::default());
@@ -339,12 +556,14 @@ impl Encoder {
             source,
             planes,
             picture,
-            references: &self.references,
+            context,
+            references: lists,
             cabac: CabacEncoder::new(bytes, slice_contexts(&header)),
             slice,
             qp: [start.qp, chroma_qp(start.qp as i8, 0, 8) as u8],
             scale: &self.scale,
-            vertical_range: self.headers.level.vertical_range,
+            level: self.headers.level,
+            vectors_before: 0,
         };
         coder.run();
         let PictureCoder {
@@ -353,20 +572,12 @@ impl Encoder {
             cabac,
             ..
         } = coder;
-        write_nal(&mut data, start.nal_header(), &cabac.finish());
+        write_nal(data, start.nal_header(), &cabac.finish());
 
         picture.planes = Planes::Eight(planes);
         let shared = picture.shared();
         // This deblocks it.
         picture.finish(&[]);
-        let most = self.headers.references as usize;
-        self.references.truncate(most - 1);
-        let reference = Reference {
-            view: View::whole(shared),
-            id: self.next_id,
-        };
-        self.references.insert(0, reference);
-        self.next_id = self.next_id.wrapping_add(1);
-        data
+        shared
     }
 }

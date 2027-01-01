@@ -1,6 +1,8 @@
 //! How expensive a choice is: how far the prediction is off, and how many bits it
 //! takes to tell the decoder about it.
 
+use crate::inter::MotionVector;
+
 /// Converts bits to the unit of [`sad`] and [`satd`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Lambda(u32);
@@ -21,6 +23,12 @@ impl Lambda {
 /// Length of `se(v)`, which is close enough for CABAC.
 pub(super) fn signed_bits(value: i32) -> u32 {
     2 * (2 * value.unsigned_abs() + 1).ilog2() + 1
+}
+
+/// The cost of coding a motion vector relative to another.
+pub(super) fn vector_cost(lambda: Lambda, vector: MotionVector, predicted: MotionVector) -> u32 {
+    let bits = |value: i16, predicted: i16| signed_bits(i32::from(value) - i32::from(predicted));
+    lambda.cost(bits(vector.x, predicted.x) + bits(vector.y, predicted.y))
 }
 
 /// Samples in rows of `stride`.
