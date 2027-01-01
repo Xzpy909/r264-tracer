@@ -152,6 +152,16 @@ pub(crate) struct Beside<T> {
     pub above: Option<T>,
 }
 
+#[cfg(feature = "unstable-encoder")]
+impl<T> Beside<T> {
+    pub fn map<U>(self, change: impl Fn(T) -> U) -> Beside<U> {
+        Beside {
+            left: self.left.map(&change),
+            above: self.above.map(&change),
+        }
+    }
+}
+
 impl Neighbours {
     /// Looks up `value` beside a block. `block` is the raster position among
     /// the `width` by `height` blocks that make up the macroblock `current`.

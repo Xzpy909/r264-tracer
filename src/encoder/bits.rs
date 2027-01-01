@@ -1,0 +1,120 @@
+//! Writing bits and NAL units, the reverse of [`crate::bits`] and
+//! [`crate::nal`].
+
+/// Collects the bits of an RBSP (clause 7.2 and 9.1).
+#[derive(Debug, Default)]
+pub(super) struct BitWriter {
+    bytes: Vec<u8>,
+    /// How many bits of the last byte are used, or 0 if it is full.
+    used: u32,
+}
+
+impl BitWriter {
+    /// `u(n)` for `n` up to 32.
+    pub fn bits(&mut self, count: u32, value: u32) -> &mut Self {
+        debug_assert!(u64::from(value) < 1 << count);
+        for i in (0..count).rev() {
+            if self.used == 0 {
+                self.bytes.push(0);
+            }
+            if let Some(last) = self.bytes.last_mut() {
+                *last |= ((value >> i & 1) as u8) << (7 - self.used);
+            }
+            self.used = (self.used + 1) % 8;
+        }
+        self
+    }
+
+    pub fn flag(&mut self, value: bool) -> &mut Self {
+        self.bits(1, value.into())
+    }
+
+    /// `ue(v)`.
+    pub fn ue(&mut self, value: u32) -> &mut Self {
+        debug_assert!(value < u32::MAX);
+        let len = (value + 1).ilog2();
+        self.bits(len, 0).bits(len + 1, value + 1)
+    }
+
+    /// `se(v)`.
+    pub fn se(&mut self, value: i32) -> &mut Self {
+        let size = 2 * value.unsigned_abs();
+        self.ue(if value > 0 { size - 1 } else { size })
+    }
+
+    /// Ends the RBSP with the stop bit.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.flag(true);
+        self.bytes
+    }
+
+    /// Fills up the last byte with ones, as CABAC needs it before slice data.
+    pub fn align_with_ones(mut self) -> Vec<u8> {
+        while self.used != 0 {
+            self.flag(true);
+        }
+        self.bytes
+    }
+}
+
+/// Appends a NAL unit with a start code to `stream`. Where the payload looks like
+/// a start code, a byte goes in between (clause 7.4.1).
+pub(super) fn write_nal(stream: &mut Vec<u8>, header: u8, rbsp: &[u8]) {
+    stream.extend_from_slice(&[0, 0, 0, 1, header]);
+    let mut zeros = 0;
+    for &byte in rbsp {
+        if zeros == 2 && byte <= 3 {
+            stream.push(3);
+            zeros = 0;
+        }
+        stream.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::BitReader;
+    use crate::nal::{NalUnit, annex_b_units};
+
+    #[test]
+    fn codes_can_be_read() {
+        let values = [0, 1, 2, 3, 7, 8, 254, 255, 65535, u32::MAX - 1];
+        let mut writer = BitWriter::default();
+        for value in values {
+            writer.ue(value).flag(true);
+            writer.se((value / 2) as i32).se(-((value / 2) as i32));
+            writer.bits(32, value);
+        }
+        let rbsp = writer.finish();
+        let mut reader = BitReader::new(&rbsp);
+        for value in values {
+            assert_eq!(reader.ue(), Ok(value));
+            assert_eq!(reader.flag(), Ok(true));
+            assert_eq!(reader.se(), Ok((value / 2) as i32));
+            assert_eq!(reader.se(), Ok(-((value / 2) as i32)));
+            assert_eq!(reader.bits(32), Ok(value));
+        }
+        assert!(!reader.more_rbsp_data());
+    }
+
+    #[test]
+    fn payloads_never_look_like_start_codes() {
+        let payloads: [&[u8]; 4] = [
+            &[0, 0, 0, 0, 0, 0, 1],
+            &[0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4],
+            &[5, 0, 0, 0, 1, 0x80],
+            &[0, 1, 0, 0, 3, 3],
+        ];
+        let mut stream = Vec::new();
+        for payload in payloads {
+            write_nal(&mut stream, 0x65, payload);
+        }
+        let units: Vec<_> = annex_b_units(&stream).collect();
+        assert_eq!(units.len(), payloads.len());
+        for (unit, payload) in units.into_iter().zip(payloads) {
+            assert_eq!(NalUnit::parse(unit).unwrap().rbsp, payload);
+        }
+    }
+}

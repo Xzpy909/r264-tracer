@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test --release
+      - run: cargo test --release --all-features
 
   # The oldest Rust version that Cargo.toml promises.
   oldest-rust:
@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.85 --profile minimal
-      - run: cargo +1.85 test --release
+      - run: cargo +1.85 test --release --all-features
 
   lints:
     runs-on: ubuntu-latest
@@ -36,7 +36,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo doc --no-deps
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo package

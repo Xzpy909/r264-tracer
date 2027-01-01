@@ -11,7 +11,20 @@ keywords = ["h264", "avc", "video", "decoder"]
 categories = ["multimedia::video", "multimedia::encoding"]
 exclude = [".github", "CLAUDE.md", "assets"]
 
+[features]
+# The encoder. It is unfinished, so its API can change in any release. What
+# Semantic Versioning promises for the rest of the crate does not cover it.
+unstable-encoder = []
+
 [dependencies]
+
+[[example]]
+name = "encode"
+required-features = ["unstable-encoder"]
+
+[[test]]
+name = "encoder"
+required-features = ["unstable-encoder"]
 
 [lints.rust]
 unsafe_code = "forbid"

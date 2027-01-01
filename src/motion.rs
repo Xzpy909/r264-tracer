@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::inter::{self, Area, Lines, MotionVector};
 use crate::macroblock::SliceDecoder;
 use crate::neighbours::Neighbours;
-use crate::picture::{Kind, Macroblock};
+use crate::picture::{Kind, Macroblock, Picture};
 use crate::recovery::Damage;
 use crate::slice_context::SliceContext;
 
@@ -283,13 +283,7 @@ impl SliceDecoder<'_> {
         }
         self.set_reference(current, 0, WHOLE, 0)?;
         let motions = self.neighbour_motions(neighbours, current, 0, 0, WHOLE);
-        let still = |motion: Option<NeighbourMotion>| match motion {
-            Some(motion) => motion == (0, MotionVector::default()),
-            None => true,
-        };
-        if !still(motions[0]) && !still(motions[1]) {
-            current.vectors[0] = [median_prediction(motions, 0); 16];
-        }
+        current.vectors[0] = [skip_vector(motions); 16];
         self.predict_samples(address, current)
     }
 
@@ -419,8 +413,6 @@ impl SliceDecoder<'_> {
         Ok(())
     }
 
-    /// Clause 8.4.1.3.2. Bit n of `done` is set if block n of the current
-    /// macroblock comes earlier in decoding order.
     fn neighbour_motions(
         &self,
         neighbours: &Neighbours,
@@ -429,44 +421,7 @@ impl SliceDecoder<'_> {
         done: u16,
         part: Partition,
     ) -> NeighbourMotions {
-        // The motion at a column of blocks and a line of samples.
-        let at = |x: isize, line: isize| -> Option<NeighbourMotion> {
-            let column = (x & 3) as usize;
-            let (address, line) = match (x, usize::try_from(line)) {
-                (..0, Err(_)) => neighbours.above_left?,
-                (0..4, Err(_)) => (neighbours.above?, 15),
-                (_, Err(_)) => (neighbours.above_right?, 15),
-                (..0, Ok(line)) => neighbours.left?.at(line),
-                (_, Ok(line)) => {
-                    let block = line / 4 * 4 + column;
-                    let available = x < 4 && done >> block & 1 == 1;
-                    return available.then(|| current.motion(list, block));
-                }
-            };
-            let other = &self.picture.macroblocks[address];
-            let (index, mut vector) = other.motion(list, line / 4 * 4 + column);
-            // Fields have half as many lines as frames and two indices for
-            // each of those of a frame. Unused lists keep their index of -1.
-            let index = match (other.is_field, current.is_field) {
-                (true, false) => {
-                    vector.y = vector.y.wrapping_mul(2);
-                    index >> 1
-                }
-                (false, true) => {
-                    vector.y /= 2;
-                    if index < 0 { index } else { index * 2 }
-                }
-                _ => index,
-            };
-            Some((index, vector))
-        };
-        let (x, line) = (part.x as isize, part.y as isize * 4);
-        let right = x + part.width as isize;
-        [
-            at(x - 1, line),
-            at(x, line - 1),
-            at(right, line - 1).or_else(|| at(x - 1, line - 1)),
-        ]
+        neighbour_motions(self.picture, neighbours, current, list, done, part)
     }
 
     /// Derives the motion data of the 8x8 blocks in `blocks`, a bit mask, with
@@ -767,6 +722,92 @@ impl SliceContext {
 fn mark_done(done: &mut u16, part: Partition) {
     for y in part.y..part.y + part.height {
         *done |= ((1 << part.width) - 1) << (y * 4 + part.x);
+    }
+}
+
+/// Clause 8.4.1.3.2. Bit n of `done` is set if block n of the current
+/// macroblock comes earlier in decoding order.
+fn neighbour_motions(
+    picture: &Picture,
+    neighbours: &Neighbours,
+    current: &Macroblock,
+    list: usize,
+    done: u16,
+    part: Partition,
+) -> NeighbourMotions {
+    // The motion at a column of blocks and a line of samples.
+    let at = |x: isize, line: isize| -> Option<NeighbourMotion> {
+        let column = (x & 3) as usize;
+        let (address, line) = match (x, usize::try_from(line)) {
+            (..0, Err(_)) => neighbours.above_left?,
+            (0..4, Err(_)) => (neighbours.above?, 15),
+            (_, Err(_)) => (neighbours.above_right?, 15),
+            (..0, Ok(line)) => neighbours.left?.at(line),
+            (_, Ok(line)) => {
+                let block = line / 4 * 4 + column;
+                let available = x < 4 && done >> block & 1 == 1;
+                return available.then(|| current.motion(list, block));
+            }
+        };
+        let other = &picture.macroblocks[address];
+        let (index, mut vector) = other.motion(list, line / 4 * 4 + column);
+        // Fields have half as many lines as frames and two indices for
+        // each of those of a frame. Unused lists keep their index of -1.
+        let index = match (other.is_field, current.is_field) {
+            (true, false) => {
+                vector.y = vector.y.wrapping_mul(2);
+                index >> 1
+            }
+            (false, true) => {
+                vector.y /= 2;
+                if index < 0 { index } else { index * 2 }
+            }
+            _ => index,
+        };
+        Some((index, vector))
+    };
+    let (x, line) = (part.x as isize, part.y as isize * 4);
+    let right = x + part.width as isize;
+    [
+        at(x - 1, line),
+        at(x, line - 1),
+        at(right, line - 1).or_else(|| at(x - 1, line - 1)),
+    ]
+}
+
+/// The motion vector of a P_Skip macroblock (clause 8.4.1.1).
+fn skip_vector(motions: NeighbourMotions) -> MotionVector {
+    let is_still = |motion: Option<NeighbourMotion>| match motion {
+        Some(motion) => motion == (0, MotionVector::default()),
+        None => true,
+    };
+    if is_still(motions[0]) || is_still(motions[1]) {
+        MotionVector::default()
+    } else {
+        median_prediction(motions, 0)
+    }
+}
+
+/// What the encoder needs to know for a P macroblock with a single partition and
+/// reference index 0.
+#[cfg(feature = "unstable-encoder")]
+pub(crate) struct WholeMotion {
+    pub skip: MotionVector,
+    /// What the vector is coded relative to.
+    pub predicted: MotionVector,
+    /// Of the macroblocks around it.
+    pub nearby: [Option<MotionVector>; 3],
+}
+
+#[cfg(feature = "unstable-encoder")]
+impl WholeMotion {
+    pub fn new(picture: &Picture, neighbours: &Neighbours) -> WholeMotion {
+        let motions = neighbour_motions(picture, neighbours, &Macroblock::new(None), 0, 0, WHOLE);
+        WholeMotion {
+            skip: skip_vector(motions),
+            predicted: median_prediction(motions, 0),
+            nearby: motions.map(|motion| motion.map(|(_, vector)| vector)),
+        }
     }
 }
 

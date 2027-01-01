@@ -64,7 +64,12 @@ pub(crate) enum ResidualBlock {
 impl<T: Copy> Beside<T> {
     /// `condTermFlagA + weight * condTermFlagB`, where the flag is `missing`
     /// for a macroblock that is not available.
-    fn increment(&self, missing: bool, weight: usize, test: impl Fn(T) -> bool) -> usize {
+    pub(crate) fn increment(
+        &self,
+        missing: bool,
+        weight: usize,
+        test: impl Fn(T) -> bool,
+    ) -> usize {
         let flag = |value: Option<T>| usize::from(value.map_or(missing, &test));
         flag(self.left) + weight * flag(self.above)
     }

@@ -59,6 +59,50 @@ const FIELD_SIGNIFICANCE_8X8: [(usize, usize); 63] = [
     (9, 6), (9, 6), (10, 7), (10, 7), (14, 7), (14, 7), (14, 8), (14, 8), (14, 8),
 ];
 
+/// The first context of `coded_block_flag` for each plane and category (Tables 9-34 and 9-40).
+/// Categories 3 and 4 only exist for plane 0.
+pub(crate) const CODED: [[usize; 6]; 3] = [
+    [85, 89, 93, 97, 101, 1012],
+    [460, 464, 468, 0, 0, 1016],
+    [472, 476, 480, 0, 0, 1020],
+];
+
+/// That of `significant_coeff_flag` for frame macroblocks, then for field
+/// macroblocks.
+pub(crate) const SIGNIFICANT: [[[usize; 6]; 3]; 2] = [
+    [
+        [105, 120, 134, 149, 152, 402],
+        [484, 499, 513, 0, 0, 660],
+        [528, 543, 557, 0, 0, 718],
+    ],
+    [
+        [277, 292, 306, 321, 324, 436],
+        [776, 791, 805, 0, 0, 675],
+        [820, 835, 849, 0, 0, 733],
+    ],
+];
+
+/// The same for `last_significant_coeff_flag`.
+pub(crate) const LAST: [[[usize; 6]; 3]; 2] = [
+    [
+        [166, 181, 195, 210, 213, 417],
+        [572, 587, 601, 0, 0, 690],
+        [616, 631, 645, 0, 0, 748],
+    ],
+    [
+        [338, 353, 367, 382, 385, 451],
+        [864, 879, 893, 0, 0, 699],
+        [908, 923, 937, 0, 0, 757],
+    ],
+];
+
+/// The same for `coeff_abs_level_minus1`, which has no difference for fields.
+pub(crate) const LEVEL: [[usize; 6]; 3] = [
+    [227, 237, 247, 257, 266, 426],
+    [952, 962, 972, 0, 0, 708],
+    [982, 992, 1002, 0, 0, 766],
+];
+
 /// `pStateIdx * 2 + valMPS` for each context.
 pub(crate) type Contexts = [u8; CONTEXT_COUNT];
 
@@ -295,43 +339,6 @@ impl<'a> Cabac<'a> {
         range: (usize, usize),
         coeffs: &mut [i32],
     ) -> Result<u8> {
-        // The first context for each plane and category (Tables 9-34 and 9-40).
-        // Categories 3 and 4 only exist for plane 0.
-        const CODED: [[usize; 6]; 3] = [
-            [85, 89, 93, 97, 101, 1012],
-            [460, 464, 468, 0, 0, 1016],
-            [472, 476, 480, 0, 0, 1020],
-        ];
-        /// For frame macroblocks, then for field macroblocks.
-        const SIGNIFICANT: [[[usize; 6]; 3]; 2] = [
-            [
-                [105, 120, 134, 149, 152, 402],
-                [484, 499, 513, 0, 0, 660],
-                [528, 543, 557, 0, 0, 718],
-            ],
-            [
-                [277, 292, 306, 321, 324, 436],
-                [776, 791, 805, 0, 0, 675],
-                [820, 835, 849, 0, 0, 733],
-            ],
-        ];
-        const LAST: [[[usize; 6]; 3]; 2] = [
-            [
-                [166, 181, 195, 210, 213, 417],
-                [572, 587, 601, 0, 0, 690],
-                [616, 631, 645, 0, 0, 748],
-            ],
-            [
-                [338, 353, 367, 382, 385, 451],
-                [864, 879, 893, 0, 0, 699],
-                [908, 923, 937, 0, 0, 757],
-            ],
-        ];
-        const LEVEL: [[usize; 6]; 3] = [
-            [227, 237, 247, 257, 266, 426],
-            [952, 962, 972, 0, 0, 708],
-            [982, 992, 1002, 0, 0, 766],
-        ];
         const CHROMA_DC: usize = 3;
         const LUMA_8X8: usize = 5;
 

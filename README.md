@@ -8,7 +8,8 @@
 # r264-tracer
 
 An H.264/AVC video decoder in safe Rust, with no dependencies. It is written
-from the public specification (ITU-T H.264). There is no encoder.
+from the public specification (ITU-T H.264). An encoder is under way, see
+[Encoder](#encoder).
 
 ## What works
 
@@ -220,6 +221,26 @@ To measure the speed, without writing anything:
 cargo run --release --example bench -- --threads 4 clip.h264
 ```
 
+## Encoder
+
+The encoder is **unfinished**. It is only there with the Cargo feature
+`unstable-encoder`, and its API can change in any release, also in those that
+promise not to break anything else.
+
+So far it makes streams of the Main profile from progressive 8-bit 4:2:0 video, with
+key frames and P frames, CABAC, motion vectors in quarters of a sample and
+deblocking. The quantizer is fixed, so there is no way to ask for a bit rate. Still
+missing are smaller blocks for motion, more than one reference frame, the High
+profile, B-frames, rate control, and speed. The
+[milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
+
+`examples/encode.rs` encodes `.y4m` files, or what FFmpeg sends it:
+
+```sh
+ffmpeg -i clip.mp4 -pix_fmt yuv420p clip.y4m
+cargo run --release --features unstable-encoder --example encode -- clip.y4m clip.h264
+```
+
 ## Tests
 
 `cargo test` needs nothing but Rust. The streams in `tests/data` were made with
@@ -274,6 +295,14 @@ the first view could be compared, and it matches.
 The 64 official streams with scalable video come with decoded frames for each of
 their layers, 159 in all, and every one matches. None of them is interlaced, so
 that was checked with streams made with JSVM.
+
+With `--features unstable-encoder`, there are tests for the encoder as well. They check
+that the decoder gets exactly the pictures that the encoder predicts from. On
+request, `tests/encoder.rs` checks that FFmpeg does, too:
+
+```sh
+cargo test --release --features unstable-encoder --test encoder -- --ignored
+```
 
 On GitHub, the tests run on Linux and Windows for each change, with a shorter run of
 the following one.

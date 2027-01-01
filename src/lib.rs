@@ -14,6 +14,11 @@
 //! [`Decoder::decode_alpha`]. Most mixtures of features that no profile allows are
 //! reported as [`Error::Unsupported`].
 //!
+//! # Features
+//!
+//! `unstable-encoder` adds the module `encoder`. It is unfinished, and its API can
+//! change in any release.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -44,6 +49,8 @@ mod conceal;
 mod deblock;
 mod decoder;
 mod dpb;
+#[cfg(feature = "unstable-encoder")]
+pub mod encoder;
 mod error;
 mod frame;
 mod inter;
