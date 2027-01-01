@@ -254,8 +254,8 @@ impl Item<'_> {
 /// the fields, both are the count of that field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OrderCount {
-    top: i32,
-    bottom: i32,
+    pub top: i32,
+    pub bottom: i32,
 }
 
 impl OrderCount {

@@ -1,7 +1,7 @@
 //! Motion search: finds where a block was in an earlier picture.
 
-use super::cost::{Block, Lambda, sad, satd, signed_bits};
-use crate::inter::{Area, MotionVector, predict_luma};
+use super::cost::{Block, Lambda, sad, satd, vector_cost};
+use crate::inter::{Area, MotionVector, Weights, combine_luma, predict_luma};
 use crate::shared::View;
 
 /// How far a block may reach out of the reference picture, in samples. There it
@@ -37,6 +37,13 @@ pub(super) struct Search<'a> {
     pub vertical_range: i16,
     /// What the vector is coded relative to.
     pub predicted: MotionVector,
+    /// The reference list, which matters for the weights.
+    pub list: usize,
+    /// Those for a prediction from both lists if there is one from the other list,
+    /// or else those for a single prediction.
+    pub weights: Option<Weights>,
+    /// The prediction from the other list, if they are combined.
+    pub other: Option<&'a [u8; 256]>,
 }
 
 impl Search<'_> {
@@ -62,12 +69,21 @@ impl Search<'_> {
         self.step(&SQUARE, &mut best);
 
         // Then halves and quarters, where the transform makes a difference.
-        let whole = (best.0.0 * 4, best.0.1 * 4);
-        let mut best = (whole, self.exact_cost(whole));
-        for distance in [2, 1] {
+        self.refine(vector((best.0.0 * 4, best.0.1 * 4)), &[2, 1])
+    }
+
+    /// Tries the places around a vector at some distances in quarters of a sample,
+    /// each time from the best one on. Returns that and its cost.
+    pub fn refine(&self, start: MotionVector, distances: &[i32]) -> (MotionVector, u32) {
+        let start = (start.x.into(), start.y.into());
+        let mut best = (start, self.exact_cost(start));
+        for &distance in distances {
             let (x, y) = best.0;
             for (dx, dy) in SQUARE {
                 let position = (x + dx * distance, y + dy * distance);
+                if !self.is_allowed(position) {
+                    continue;
+                }
                 let cost = self.exact_cost(position);
                 if cost < best.1 {
                     best = (position, cost);
@@ -87,6 +103,12 @@ impl Search<'_> {
             }
         }
         best.0 != (x, y)
+    }
+
+    /// Whether vectors may be that long, in quarters of a sample.
+    fn is_allowed(&self, (x, y): (i32, i32)) -> bool {
+        let fits = |value: i32, range: i32| (-range * 4..range * 4).contains(&value);
+        fits(x, HORIZONTAL_RANGE) && fits(y, self.vertical_range.into())
     }
 
     /// Keeps a position in whole samples to where vectors may point, with room for
@@ -117,11 +139,8 @@ impl Search<'_> {
     }
 
     /// The cost of coding a vector.
-    fn vector_cost(&self, (x, y): (i32, i32)) -> u32 {
-        let predicted = self.predicted;
-        let bits =
-            signed_bits(x - i32::from(predicted.x)) + signed_bits(y - i32::from(predicted.y));
-        self.lambda.cost(bits)
+    fn vector_cost(&self, position: (i32, i32)) -> u32 {
+        vector_cost(self.lambda, vector(position), self.predicted)
     }
 
     fn try_whole(&self, position: (i32, i32), best: &mut ((i32, i32), u32)) {
@@ -130,7 +149,9 @@ impl Search<'_> {
         let quarters = (x * 4, y * 4);
         let size = (self.area.width, self.area.height);
         let inside = |at: i32, len: usize, size: usize| at >= 0 && at as usize + len <= size;
-        let difference = if inside(place.0, size.0, self.reference.width(0))
+        let is_plain = self.weights.is_none() && self.other.is_none();
+        let difference = if is_plain
+            && inside(place.0, size.0, self.reference.width(0))
             && inside(place.1, size.1, self.reference.lines(0))
         {
             let samples = self.reference.samples::<u8>(0, place.1 as usize);
@@ -157,12 +178,21 @@ impl Search<'_> {
     }
 
     fn predict<'b>(&self, position: (i32, i32), buffer: &'b mut [u8; 256]) -> Block<'b> {
-        let predict = match self.area.width {
-            16 => predict_luma::<u8, 16>,
-            8 => predict_luma::<u8, 8>,
-            _ => predict_luma::<u8, 4>,
-        };
-        predict(self.reference, 8, self.area, vector(position), buffer, 16);
+        let (area, list, vector) = (self.area, self.list, vector(position));
+        let weights = self.weights.as_ref();
+        match self.other {
+            None => predict_luma(self.reference, area, vector, weights, list, buffer),
+            Some(other) => {
+                predict_luma(self.reference, area, vector, None, list, buffer);
+                let size = (area.width, area.height);
+                if list == 0 {
+                    combine_luma(buffer, other, size, weights);
+                } else {
+                    let second = std::mem::replace(buffer, *other);
+                    combine_luma(buffer, &second, size, weights);
+                }
+            }
+        }
         Block {
             samples: buffer,
             stride: 16,

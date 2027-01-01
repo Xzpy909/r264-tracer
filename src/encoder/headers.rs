@@ -2,9 +2,14 @@
 
 use super::bits::BitWriter;
 use super::{EncodeError, Settings};
+use crate::slice::PredWeightTable;
 
 /// `log2_max_frame_num`.
 const FRAME_NUM_BITS: u32 = 8;
+
+/// `log2_max_pic_order_cnt_lsb`. Pictures that are near each other in the stream are
+/// less than half of what that can count apart.
+const ORDER_BITS: u32 = 8;
 
 /// `pic_init_qp`.
 const INITIAL_QP: i32 = 26;
@@ -23,6 +28,14 @@ pub(super) struct Level {
     /// The limit for the vertical part of motion vectors in luma samples. It is
     /// larger from level 6 on, but that is of no use here.
     pub vertical_range: i16,
+}
+
+impl Level {
+    /// `MaxMvsPer2Mb`: how many motion vectors two macroblocks in a row may have.
+    pub fn vectors_in_two(&self) -> usize {
+        // There is no limit below level 3, but that many is the most there can be.
+        if self.idc > 30 { 16 } else { 32 }
+    }
 }
 
 const fn level(
@@ -85,33 +98,67 @@ impl Level {
 pub(super) struct Headers {
     pub level: Level,
     /// `max_num_ref_frames`.
+    pub kept: u32,
+    /// From how many pictures P slices can be predicted, if they are there. B slices
+    /// have at most as many in each list.
     pub references: u32,
+    /// How many B-frames there can be in a row.
+    pub b_frames: usize,
+    /// How often the one in the middle of a row of B-frames can be a reference for
+    /// each half of the others.
+    pub b_levels: u32,
     /// The RBSPs of the parameter sets.
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
 }
 
+/// What kind of picture it is, with what only that kind has in its slice header.
+#[derive(Debug, Clone)]
+pub(super) enum SliceKind {
+    /// An IDR picture.
+    Key {
+        /// Whether the number of IDR pictures before it is odd.
+        is_odd: bool,
+    },
+    P {
+        /// From how many pictures it can be predicted.
+        references: u32,
+        /// The frame numbers that list 0 starts with, if it is not in the usual order.
+        first: Vec<u32>,
+        weights: PredWeightTable,
+    },
+    B {
+        /// How many there are in list 0 and 1. They are in the usual order.
+        references: [u32; 2],
+    },
+}
+
 /// What is different in each slice header.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct SliceStart {
-    /// Of the frames since the last IDR picture, which has number 0.
+    pub kind: SliceKind,
+    /// The number of reference pictures since the last IDR picture, which has number
+    /// 0. Pictures that are not for reference have that of the next one.
     pub frame_number: u32,
-    /// Whether the number of IDR pictures before it is odd.
-    pub is_odd_idr: bool,
+    /// The place in the order in which pictures are shown, from the last IDR picture
+    /// on. Each one counts twice, for its fields.
+    pub order: u32,
+    pub is_reference: bool,
+    /// The frame number of a picture that is not going to be a reference any more.
+    pub unused: Option<u32>,
     pub qp: u8,
-    /// How many pictures a P slice can be predicted from, and what the PPS says.
-    pub references: u32,
+    /// How many references a P slice has according to the PPS.
     pub default_references: u32,
 }
 
 impl SliceStart {
-    pub fn is_idr(&self) -> bool {
-        self.frame_number == 0
-    }
-
     /// The first byte of the NAL unit.
     pub fn nal_header(&self) -> u8 {
-        if self.is_idr() { 0x65 } else { 0x41 }
+        match self.kind {
+            SliceKind::Key { .. } => 0x65,
+            _ if self.is_reference => 0x41,
+            _ => 0x01,
+        }
     }
 
     /// The slice header without anything after it.
@@ -119,27 +166,101 @@ impl SliceStart {
         let mut w = BitWriter::default();
         // first_mb_in_slice, slice_type (all slices of the picture are of the
         // same) and pic_parameter_set_id.
-        w.ue(0).ue(if self.is_idr() { 7 } else { 5 }).ue(0);
+        w.ue(0);
+        w.ue(match self.kind {
+            SliceKind::P { .. } => 5,
+            SliceKind::B { .. } => 6,
+            SliceKind::Key { .. } => 7,
+        });
+        w.ue(0);
         w.bits(FRAME_NUM_BITS, self.frame_number % (1 << FRAME_NUM_BITS));
-        if self.is_idr() {
+        if let SliceKind::Key { is_odd } = self.kind {
             // idr_pic_id has to differ from that of the last picture.
-            w.ue(self.is_odd_idr.into());
+            w.ue(is_odd.into());
+        }
+        w.bits(ORDER_BITS, self.order % (1 << ORDER_BITS));
+        // num_ref_idx_active_override_flag, num_ref_idx_l0_active_minus1,
+        // num_ref_idx_l1_active_minus1, and ref_pic_list_modification()
+        match &self.kind {
+            SliceKind::Key { .. } => {}
+            SliceKind::P {
+                references,
+                first,
+                weights,
+            } => {
+                let is_different = *references != self.default_references;
+                w.flag(is_different);
+                if is_different {
+                    w.ue(references - 1);
+                }
+                self.write_list(&mut w, first);
+                write_weights(&mut w, weights);
+            }
+            SliceKind::B { references } => {
+                // direct_spatial_mv_pred_flag
+                w.flag(true);
+                let is_different = *references != [self.default_references, 1];
+                w.flag(is_different);
+                if is_different {
+                    w.ue(references[0] - 1).ue(references[1] - 1);
+                }
+                w.flag(false).flag(false);
+            }
+        }
+        if let SliceKind::Key { .. } = self.kind {
             // no_output_of_prior_pics_flag, long_term_reference_flag
             w.flag(false).flag(false);
         } else {
-            // num_ref_idx_active_override_flag, num_ref_idx_l0_active_minus1
-            let is_different = self.references != self.default_references;
-            w.flag(is_different);
-            if is_different {
-                w.ue(self.references - 1);
+            if self.is_reference {
+                // adaptive_ref_pic_marking_mode_flag
+                w.flag(self.unused.is_some());
+                if let Some(unused) = self.unused {
+                    // memory_management_control_operation,
+                    // difference_of_pic_nums_minus1, and the end of the list
+                    w.ue(1).ue(self.frame_number - unused - 1).ue(0);
+                }
             }
-            // ref_pic_list_modification_flag_l0, adaptive_ref_pic_marking_mode_flag
-            w.flag(false).flag(false);
             // cabac_init_idc
             w.ue(0);
         }
         w.se(i32::from(self.qp) - INITIAL_QP);
         w
+    }
+
+    /// `ref_pic_list_modification()` for list 0.
+    fn write_list(&self, w: &mut BitWriter, first: &[u32]) {
+        w.flag(!first.is_empty());
+        if first.is_empty() {
+            return;
+        }
+        let mut last = self.frame_number;
+        for &number in first {
+            // modification_of_pic_nums_idc, abs_diff_pic_num_minus1
+            w.ue(u32::from(number > last));
+            w.ue(number.abs_diff(last) - 1);
+            last = number;
+        }
+        w.ue(3);
+    }
+}
+
+/// `pred_weight_table()` for list 0.
+fn write_weights(w: &mut BitWriter, table: &PredWeightTable) {
+    let denominators = [table.luma_log2_weight_denom, table.chroma_log2_weight_denom];
+    w.ue(denominators[0].into()).ue(denominators[1].into());
+    for weights in &table.weights[0] {
+        let (luma, chroma) = weights.split_at(1);
+        for (weights, denominator) in [luma, chroma].into_iter().zip(denominators) {
+            let is_weighted = weights
+                .iter()
+                .any(|&weight| weight != (1 << denominator, 0));
+            w.flag(is_weighted);
+            if is_weighted {
+                for &(weight, offset) in weights {
+                    w.se(weight.into()).se(offset.into());
+                }
+            }
+        }
     }
 }
 
@@ -149,33 +270,44 @@ impl Headers {
         let size = (width.div_ceil(16), height.div_ceil(16));
         let rate = settings.frame_rate.unwrap_or(DEFAULT_RATE);
         let level = Level::for_size(size, rate).ok_or(EncodeError::TooLarge)?;
-        let possible = level.references / (size.0 * size.1) as u64;
-        let references = u64::from(settings.reference_frames).min(possible) as u32;
-        Ok(Headers {
+        let possible = (level.references / (size.0 * size.1) as u64).min(16) as u32;
+
+        // B-frames need the pictures on both sides, and one more for each level.
+        let b_frames = if possible < 2 { 0 } else { settings.b_frames };
+        let wanted_levels = (u32::from(b_frames) + 1).ilog2().saturating_sub(1);
+        let b_levels = wanted_levels.min(possible.saturating_sub(2));
+        let needed = if b_frames > 0 { 2 + b_levels } else { 1 };
+        let references = u32::from(settings.reference_frames).min(possible);
+        let mut headers = Headers {
             level,
+            kept: references.max(needed),
             references,
-            sps: sps(settings, level, references),
+            b_frames: b_frames.into(),
+            b_levels,
+            sps: Vec::new(),
             pps: pps(references),
-        })
+        };
+        headers.sps = sps(settings, &headers);
+        Ok(headers)
     }
 }
 
-fn sps(settings: &Settings, level: Level, references: u32) -> Vec<u8> {
+fn sps(settings: &Settings, headers: &Headers) -> Vec<u8> {
     let Settings { width, height, .. } = *settings;
     let in_mbs = |size: usize| size.div_ceil(16) as u32;
     let mut w = BitWriter::default();
     // profile_idc for High, constraint flags
-    w.bits(8, 100).bits(8, 0).bits(8, level.idc.into());
+    w.bits(8, 100).bits(8, 0).bits(8, headers.level.idc.into());
     // seq_parameter_set_id, chroma_format_idc for 4:2:0, bit_depth_luma_minus8 and
     // bit_depth_chroma_minus8
     w.ue(0).ue(1).ue(0).ue(0);
     // qpprime_y_zero_transform_bypass_flag, seq_scaling_matrix_present_flag
     w.flag(false).flag(false);
     w.ue(FRAME_NUM_BITS - 4);
-    // pic_order_cnt_type: frames come in the order in which they are shown.
-    w.ue(2);
+    // pic_order_cnt_type
+    w.ue(0).ue(ORDER_BITS - 4);
     // max_num_ref_frames, gaps_in_frame_num_value_allowed_flag
-    w.ue(references).flag(false);
+    w.ue(headers.kept).flag(false);
     w.ue(in_mbs(width) - 1).ue(in_mbs(height) - 1);
     // frame_mbs_only_flag, direct_8x8_inference_flag
     w.flag(true).flag(true);
@@ -202,11 +334,16 @@ fn sps(settings: &Settings, level: Level, references: u32) -> Vec<u8> {
     w.flag(true).flag(true).ue(0).ue(0);
     // log2_max_mv_length_horizontal and vertical, in quarters of a sample
     w.ue(13);
-    w.ue((level.vertical_range as u32 * 4).ilog2());
-    // max_num_reorder_frames: decoders can show each frame at once.
-    w.ue(0);
+    w.ue((headers.level.vertical_range as u32 * 4).ilog2());
+    // max_num_reorder_frames: the next P frame and the B-frames that are
+    // references come before those that are shown earlier.
+    w.ue(if headers.b_frames > 0 {
+        1 + headers.b_levels
+    } else {
+        0
+    });
     // max_dec_frame_buffering
-    w.ue(references);
+    w.ue(headers.kept);
     w.finish()
 }
 
@@ -217,8 +354,9 @@ fn pps(references: u32) -> Vec<u8> {
     w.ue(0).ue(0).flag(true).flag(false);
     // num_slice_groups_minus1, number of references minus 1 for both lists
     w.ue(0).ue(references - 1).ue(0);
-    // weighted_pred_flag, weighted_bipred_idc
-    w.flag(false).bits(2, 0);
+    // weighted_pred_flag, weighted_bipred_idc: P slices have weights, and those of B
+    // slices follow from the distances in time.
+    w.flag(true).bits(2, 2);
     // pic_init_qp_minus26, pic_init_qs_minus26, chroma_qp_index_offset
     w.se(INITIAL_QP - 26).se(0).se(0);
     // deblocking_filter_control_present_flag, constrained_intra_pred_flag and

@@ -40,6 +40,19 @@ pub(crate) struct Weights {
     pub factors: [[(i16, i8); 3]; 2],
 }
 
+impl Weights {
+    fn of_plane(&self, plane: usize, depth: u8) -> PlaneWeights {
+        PlaneWeights {
+            log2_denominator: self.log2_denominators[usize::from(plane > 0)],
+            factors: [0, 1].map(|list| {
+                let (weight, offset) = self.factors[list][plane];
+                // Offsets are in units of 8-bit samples.
+                (weight.into(), i32::from(offset) << (depth - 8))
+            }),
+        }
+    }
+}
+
 /// Where the lines of the current picture are in its luma plane. In the chroma
 /// planes, whose rows are half as long, both numbers are half as large.
 #[derive(Clone, Copy)]
@@ -84,14 +97,7 @@ pub(crate) fn predict_planes<S: Sample>(
         };
         let stride = lines.stride >> shift_x;
         let depth = format.depth(plane);
-        let weights = weights.map(|w| PlaneWeights {
-            log2_denominator: w.log2_denominators[usize::from(plane > 0)],
-            factors: [0, 1].map(|list| {
-                let (weight, offset) = w.factors[list][plane];
-                // Offsets are in units of 8-bit samples.
-                (weight.into(), i32::from(offset) << (depth - 8))
-            }),
-        });
+        let weights = weights.map(|weights| weights.of_plane(plane, depth));
         let plane_of = |picture| PlaneOf {
             picture,
             plane,
@@ -129,22 +135,61 @@ pub(crate) fn predict_planes<S: Sample>(
     }
 }
 
-/// Predicts luma alone into `out`, for the motion search of the encoder.
+/// Predicts a block of 8-bit luma alone in rows of 16, for the motion search of the
+/// encoder. `weights` are only those for a single prediction from `list`.
 #[cfg(feature = "unstable-encoder")]
-pub(crate) fn predict_luma<S: Sample, const W: usize>(
+pub(crate) fn predict_luma(
     picture: &View,
-    depth: u8,
     area: Area,
     vector: MotionVector,
-    out: &mut [S],
-    stride: usize,
+    weights: Option<&Weights>,
+    list: usize,
+    out: &mut [u8; 256],
+) {
+    let predict = match area.width {
+        16 => predict_luma_of_width::<16>,
+        8 => predict_luma_of_width::<8>,
+        _ => predict_luma_of_width::<4>,
+    };
+    predict(picture, area, vector, weights, list, out);
+}
+
+#[cfg(feature = "unstable-encoder")]
+fn predict_luma_of_width<const W: usize>(
+    picture: &View,
+    area: Area,
+    vector: MotionVector,
+    weights: Option<&Weights>,
+    list: usize,
+    out: &mut [u8; 256],
 ) {
     let plane = PlaneOf {
         picture,
         plane: 0,
-        depth,
+        depth: 8,
     };
-    luma::<S, W>(plane, area, (vector.x.into(), vector.y.into()), out, stride);
+    luma::<u8, W>(plane, area, (vector.x.into(), vector.y.into()), out, 16);
+    if let Some(weights) = weights {
+        let rows = out.chunks_mut(16).take(area.height);
+        weight_rows::<u8, W>(rows, &weights.of_plane(0, 8), list, 8);
+    }
+}
+
+/// Combines such a block from list 0 with one from list 1.
+#[cfg(feature = "unstable-encoder")]
+pub(crate) fn combine_luma(
+    first: &mut [u8; 256],
+    second: &[u8; 256],
+    (width, height): (usize, usize),
+    weights: Option<&Weights>,
+) {
+    let weights = weights.map(|weights| weights.of_plane(0, 8));
+    let rows = first.chunks_mut(16).take(height);
+    match width {
+        16 => combine::<u8, 16>(rows, second, weights.as_ref(), 8),
+        8 => combine::<u8, 8>(rows, second, weights.as_ref(), 8),
+        _ => combine::<u8, 4>(rows, second, weights.as_ref(), 8),
+    }
 }
 
 /// A plane of a reference picture.
@@ -181,18 +226,38 @@ fn predict_plane<S: Sample, const W: usize>(
     let rows = target.chunks_mut(stride).take(area.height);
     let Some(second) = second else {
         if let Some(weights) = weights {
-            let (weight, offset) = weights.factors[list];
-            for row in rows {
-                weight_one::<S, W>(row, weights.log2_denominator, weight, offset, depth);
-            }
+            weight_rows::<S, W>(rows, &weights, list, depth);
         }
         return;
     };
     let mut other = [S::default(); 256];
     interpolate(second.0, area, second.1, &mut other, 16);
+    combine::<S, W>(rows, &other, weights.as_ref(), depth);
+}
+
+/// Weights the prediction from one list.
+fn weight_rows<'a, S: Sample, const W: usize>(
+    rows: impl Iterator<Item = &'a mut [S]>,
+    weights: &PlaneWeights,
+    list: usize,
+    depth: u8,
+) {
+    let (weight, offset) = weights.factors[list];
+    for row in rows {
+        weight_one::<S, W>(row, weights.log2_denominator, weight, offset, depth);
+    }
+}
+
+/// Averages the prediction from list 0 with that from list 1, which is in rows of 16.
+fn combine<'a, S: Sample, const W: usize>(
+    rows: impl Iterator<Item = &'a mut [S]>,
+    other: &[S; 256],
+    weights: Option<&PlaneWeights>,
+    depth: u8,
+) {
     for (row, other) in rows.zip(other.chunks_exact(16)) {
         let (row, other) = (row_mut::<S, W>(row), row_of::<S, W>(other));
-        *row = match &weights {
+        *row = match weights {
             None => average(row, other),
             Some(weights) => weight_two(row, other, weights, depth),
         };
