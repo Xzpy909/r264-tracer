@@ -8,7 +8,7 @@
 //! ```
 //!
 //! After that, `--quantizer 30` sets the quantizer and `--key-frames 60` after how
-//! many frames there is a key frame.
+//! many frames there is a key frame. `--references 1` is faster than the usual 3.
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -23,7 +23,8 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [input, output, options @ ..] = args.as_slice() else {
         eprintln!(
-            "usage: encode <input.y4m> <output.h264> [--quantizer <0 to 51>] [--key-frames <interval>]"
+            "usage: encode <input.y4m> <output.h264> [--quantizer <0 to 51>] \
+             [--key-frames <interval>] [--references <1 to 16>]"
         );
         return ExitCode::FAILURE;
     };
@@ -47,6 +48,9 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
             [name, value] if name == "--quantizer" => settings.quantizer = value.parse()?,
             [name, value] if name == "--key-frames" => {
                 settings.key_frame_interval = value.parse()?;
+            }
+            [name, value] if name == "--references" => {
+                settings.reference_frames = value.parse()?;
             }
             _ => return Err(format!("unknown option: {}", option[0]).into()),
         }

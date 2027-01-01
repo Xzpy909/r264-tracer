@@ -1,8 +1,7 @@
-//! Motion search: finds where a macroblock was in the last picture.
+//! Motion search: finds where a block was in an earlier picture.
 
 use super::cost::{Block, Lambda, sad, satd, signed_bits};
 use crate::inter::{Area, MotionVector, predict_luma};
-use crate::motion::WholeMotion;
 use crate::shared::View;
 
 /// How far a block may reach out of the reference picture, in samples. There it
@@ -31,27 +30,27 @@ const SQUARE: [(i32, i32); 8] = [
 pub(super) struct Search<'a> {
     pub source: Block<'a>,
     pub reference: &'a View,
-    /// Of the macroblock in the picture.
-    pub x: usize,
-    pub y: usize,
+    /// Of the block in the picture.
+    pub area: Area,
     pub lambda: Lambda,
     /// The limit for the vertical part of vectors, in samples.
     pub vertical_range: i16,
-    pub motion: &'a WholeMotion,
+    /// What the vector is coded relative to.
+    pub predicted: MotionVector,
 }
 
 impl Search<'_> {
-    /// Returns the best motion vector and its cost.
-    pub fn run(&self, other_start: Option<MotionVector>) -> (MotionVector, u32) {
+    /// Returns the best motion vector and its cost. Besides the obvious places, the
+    /// search starts at the best of `starts`.
+    pub fn run(&self, starts: impl Iterator<Item = MotionVector>) -> (MotionVector, u32) {
         // Whole samples first.
-        let starts = [Some(self.motion.predicted), Some(MotionVector::default())];
-        let starts = starts.into_iter().chain(self.motion.nearby);
+        let first = [self.predicted, MotionVector::default()];
         let mut best = ((0, 0), u32::MAX);
-        let mut tried = [(i32::MAX, 0); 6];
-        for (i, start) in starts.chain([other_start]).flatten().enumerate() {
+        let mut tried = [(i32::MAX, 0); 8];
+        for (i, start) in first.into_iter().chain(starts).enumerate() {
             let position = self.limit(((start.x as i32 + 2) >> 2, (start.y as i32 + 2) >> 2));
             if !tried.contains(&position) {
-                tried[i] = position;
+                tried[i % 8] = position;
                 self.try_whole(position, &mut best);
             }
         }
@@ -93,13 +92,24 @@ impl Search<'_> {
     /// Keeps a position in whole samples to where vectors may point, with room for
     /// fractions.
     fn limit(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        let range = |at: usize, size: usize, largest: i32| {
+        let area = self.area;
+        let range = |at: usize, len: usize, size: usize, largest: i32| {
             let lowest = -(at as i32) - OUTSIDE;
-            let highest = (size - at) as i32 - 16 + OUTSIDE;
+            let highest = (size - at - len) as i32 + OUTSIDE;
             (lowest.max(1 - largest), highest.min(largest - 1))
         };
-        let horizontal = range(self.x, self.reference.width(0), HORIZONTAL_RANGE);
-        let vertical = range(self.y, self.reference.lines(0), self.vertical_range.into());
+        let horizontal = range(
+            area.x,
+            area.width,
+            self.reference.width(0),
+            HORIZONTAL_RANGE,
+        );
+        let vertical = range(
+            area.y,
+            area.height,
+            self.reference.lines(0),
+            self.vertical_range.into(),
+        );
         (
             x.clamp(horizontal.0, horizontal.1),
             y.clamp(vertical.0, vertical.1),
@@ -108,7 +118,7 @@ impl Search<'_> {
 
     /// The cost of coding a vector.
     fn vector_cost(&self, (x, y): (i32, i32)) -> u32 {
-        let predicted = self.motion.predicted;
+        let predicted = self.predicted;
         let bits =
             signed_bits(x - i32::from(predicted.x)) + signed_bits(y - i32::from(predicted.y));
         self.lambda.cost(bits)
@@ -116,20 +126,21 @@ impl Search<'_> {
 
     fn try_whole(&self, position: (i32, i32), best: &mut ((i32, i32), u32)) {
         let (x, y) = position;
-        let place = (self.x as i32 + x, self.y as i32 + y);
+        let place = (self.area.x as i32 + x, self.area.y as i32 + y);
         let quarters = (x * 4, y * 4);
-        let inside = |at: i32, size: usize| at >= 0 && at as usize + 16 <= size;
-        let difference = if inside(place.0, self.reference.width(0))
-            && inside(place.1, self.reference.lines(0))
+        let size = (self.area.width, self.area.height);
+        let inside = |at: i32, len: usize, size: usize| at >= 0 && at as usize + len <= size;
+        let difference = if inside(place.0, size.0, self.reference.width(0))
+            && inside(place.1, size.1, self.reference.lines(0))
         {
             let samples = self.reference.samples::<u8>(0, place.1 as usize);
             let block = Block {
                 samples: &samples[place.0 as usize..],
                 stride: self.reference.stride(0),
             };
-            sad(self.source, block)
+            sad(self.source, block, size)
         } else {
-            sad(self.source, self.predict(quarters, &mut [0; 256]))
+            sad(self.source, self.predict(quarters, &mut [0; 256]), size)
         };
         let cost = difference + self.vector_cost(quarters);
         if cost < best.1 {
@@ -141,17 +152,17 @@ impl Search<'_> {
     fn exact_cost(&self, position: (i32, i32)) -> u32 {
         let mut buffer = [0; 256];
         let prediction = self.predict(position, &mut buffer);
-        satd(self.source, prediction, (16, 16)) + self.vector_cost(position)
+        satd(self.source, prediction, (self.area.width, self.area.height))
+            + self.vector_cost(position)
     }
 
     fn predict<'b>(&self, position: (i32, i32), buffer: &'b mut [u8; 256]) -> Block<'b> {
-        let area = Area {
-            x: self.x,
-            y: self.y,
-            width: 16,
-            height: 16,
+        let predict = match self.area.width {
+            16 => predict_luma::<u8, 16>,
+            8 => predict_luma::<u8, 8>,
+            _ => predict_luma::<u8, 4>,
         };
-        predict_luma::<u8, 16>(self.reference, 8, area, vector(position), buffer, 16);
+        predict(self.reference, 8, self.area, vector(position), buffer, 16);
         Block {
             samples: buffer,
             stride: 16,
