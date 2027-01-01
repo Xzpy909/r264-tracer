@@ -37,7 +37,7 @@ const NEXT_STATE_LPS: [u8; 64] = [
 /// Table 9-43, for frame macroblocks: `ctxIdxInc` of `significant_coeff_flag`
 /// and `last_significant_coeff_flag` for each position in an 8x8 block.
 #[rustfmt::skip]
-const SIGNIFICANCE_8X8: [(usize, usize); 63] = [
+pub(crate) const SIGNIFICANCE_8X8: [(usize, usize); 63] = [
     (0, 0), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (5, 1), (4, 1), (4, 1),
     (3, 1), (3, 1), (4, 1), (4, 1), (4, 1), (5, 1), (5, 1), (4, 2), (4, 2),
     (4, 2), (4, 2), (3, 2), (3, 2), (6, 2), (7, 2), (7, 2), (7, 2), (8, 2),

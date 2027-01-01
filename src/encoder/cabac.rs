@@ -1,9 +1,13 @@
 //! The CABAC arithmetic encoder (clause 9.3.4).
 
-use crate::cabac::{CODED, Contexts, LAST, LEVEL, SIGNIFICANT, next_context, range_lps};
+use crate::cabac::{
+    CODED, Contexts, LAST, LEVEL, SIGNIFICANCE_8X8, SIGNIFICANT, next_context, range_lps,
+};
 
 /// `ctxBlockCat` of the chroma DC levels.
 const CHROMA_DC: usize = 3;
+/// That of 8x8 luma blocks.
+const LUMA_8X8: usize = 5;
 
 /// Writes symbols at the end of a byte vector.
 pub(super) struct CabacEncoder {
@@ -208,19 +212,25 @@ impl CabacEncoder {
         self.bypass(value < 0);
     }
 
-    /// `residual_block_cabac()` for blocks of up to 16 levels in frame
-    /// macroblocks. `category` is `ctxBlockCat` and `increment` belongs to
-    /// `coded_block_flag`.
-    pub fn residual_block(&mut self, category: usize, increment: usize, levels: &[i32]) {
+    /// `residual_block_cabac()` in frame macroblocks. `category` is `ctxBlockCat`
+    /// and `increment` belongs to `coded_block_flag`. 8x8 blocks have no such flag,
+    /// and need a level.
+    pub fn residual_block(&mut self, category: usize, increment: Option<usize>, levels: &[i32]) {
         let last = levels.iter().rposition(|&level| level != 0);
-        self.decision(CODED[0][category] + increment, last.is_some());
+        if let Some(increment) = increment {
+            self.decision(CODED[0][category] + increment, last.is_some());
+        }
         let Some(last) = last else { return };
         let end = levels.len() - 1;
         for (i, &level) in levels[..=last].iter().enumerate().take(end) {
-            let increment = if category == CHROMA_DC { i.min(2) } else { i };
-            self.decision(SIGNIFICANT[0][0][category] + increment, level != 0);
+            let increments = match category {
+                CHROMA_DC => (i.min(2), i.min(2)),
+                LUMA_8X8 => SIGNIFICANCE_8X8[i],
+                _ => (i, i),
+            };
+            self.decision(SIGNIFICANT[0][0][category] + increments.0, level != 0);
             if level != 0 {
-                self.decision(LAST[0][0][category] + increment, i == last);
+                self.decision(LAST[0][0][category] + increments.1, i == last);
             }
         }
 
@@ -306,21 +316,25 @@ mod tests {
         let mut encoder = CabacEncoder::new(Vec::new(), contexts);
         let mut blocks = Vec::new();
         for i in 0..2000 {
-            let category = i % 5;
-            let len = [16, 15, 16, 4, 15][category];
+            let category = i % 6;
+            let len = [16, 15, 16, 4, 15, 64][category];
             let largest = [1, 2, 20, 5000][next(4) as usize];
             let one_in = 1 + next(6);
             let mut level = || match next(one_in) {
                 0 => next(2 * largest + 1) as i32 - largest as i32,
                 _ => 0,
             };
-            let levels: Vec<i32> = (0..len).map(|_| level()).collect();
+            let mut levels: Vec<i32> = (0..len).map(|_| level()).collect();
+            let increment = (category != LUMA_8X8).then_some(1);
+            if increment.is_none() && levels.iter().all(|&level| level == 0) {
+                levels[63] = 1;
+            }
             let before = encoder.checkpoint();
             // What was taken back must not leave a trace.
-            encoder.residual_block(category, 1, &[3; 4]);
+            encoder.residual_block(0, Some(1), &[3; 4]);
             encoder.motion_vector_difference(40, 0, 77);
             encoder.go_back(before);
-            encoder.residual_block(category, 1, &levels);
+            encoder.residual_block(category, increment, &levels);
             encoder.motion_vector_difference(47, 2, levels[0]);
             blocks.push(levels);
         }
@@ -330,8 +344,9 @@ mod tests {
         for (i, block) in blocks.iter().enumerate() {
             let mut levels = vec![0; block.len()];
             let range = (0, block.len() - 1);
+            let increment = (i % 6 != LUMA_8X8).then_some(1);
             decoder
-                .residual_block(0, i % 5, Some(1), false, range, &mut levels)
+                .residual_block(0, i % 6, increment, false, range, &mut levels)
                 .unwrap();
             assert_eq!(levels, *block);
             assert_eq!(decoder.motion_vector_difference(47, 2), Ok(block[0]));

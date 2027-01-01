@@ -75,7 +75,7 @@ fn check(settings: &Settings, images: impl Iterator<Item = Vec<u8>>) -> usize {
         if expected.is_some() {
             compare(frame, &expected);
         }
-        expected = encoder.reference.clone();
+        expected = encoder.references.first().map(|r| r.view.clone());
     }
     decoder.flush();
     compare(decoder.next_frame(), &expected);
@@ -89,12 +89,47 @@ fn the_decoder_gets_the_same_pictures() {
             for noise in [0, 12, 255] {
                 let mut settings = Settings::new(width, height);
                 settings.quantizer = quantizer;
-                settings.key_frame_interval = 4;
-                let images = (0..6).map(|i| picture(width, height, i, noise));
+                settings.key_frame_interval = 5;
+                settings.reference_frames = 1 + quantizer % 4;
+                let images = (0..7).map(|i| picture(width, height, i, noise));
                 check(&settings, images);
             }
         }
     }
+}
+
+/// Without this, the other tests could pass because the encoder never chooses
+/// something.
+#[test]
+fn all_kinds_of_macroblocks_are_used() {
+    let mut found = [false; 8];
+    for noise in [0, 12] {
+        let mut encoder = Encoder::new(Settings::new(320, 176)).unwrap();
+        for number in 0..8 {
+            let image = picture(320, 176, number, noise);
+            let image = Image::from_i420(&image, 320, 176).unwrap();
+            encoder.encode(&image, 0).unwrap();
+            let view = &encoder.references[0].view;
+            for mb in (0..220).map(|i| view.picture.macroblock(i)) {
+                let is_inter = mb.kind == Kind::Inter;
+                let vectors = &mb.vectors[0];
+                let is_divided = |first: usize| vectors[first] != vectors[first + 5];
+                for (found, is_kind) in found.iter_mut().zip([
+                    mb.kind == Kind::Intra4x4,
+                    mb.kind == Kind::Intra8x8,
+                    mb.kind == Kind::Intra16x16,
+                    mb.kind == Kind::Skipped,
+                    is_inter && mb.transform_8x8,
+                    is_inter && !mb.transform_8x8 && mb.coded_block_pattern & 15 != 0,
+                    is_inter && mb.ref_idx[0].iter().any(|&index| index > 1),
+                    is_inter && [0, 2, 8, 10].into_iter().any(is_divided),
+                ]) {
+                    *found |= is_kind;
+                }
+            }
+        }
+    }
+    assert_eq!(found, [true; 8]);
 }
 
 #[test]
@@ -109,7 +144,7 @@ fn noise_does_not_get_larger() {
         let image = Image::from_i420(&image, 64, 64).unwrap();
         encoder.encode(&image, 0).unwrap();
         assert!(encoder.next_packet().unwrap().data.len() < 16 * 400 + 64);
-        let reference = encoder.reference.as_ref().unwrap();
+        let reference = &encoder.references[0].view;
         let is_pcm = |i| reference.picture.macroblock(i).kind == Kind::Pcm;
         assert!((0..16).any(is_pcm));
     }
@@ -175,6 +210,8 @@ fn wrong_settings_and_images() {
     for (change, name) in [
         ((|s| s.quantizer = 52) as fn(&mut Settings), "quantizer"),
         (|s| s.key_frame_interval = 0, "key_frame_interval"),
+        (|s| s.reference_frames = 0, "reference_frames"),
+        (|s| s.reference_frames = 17, "reference_frames"),
         (|s| s.frame_rate = Some((0, 1)), "frame_rate"),
         (|s| s.frame_rate = Some((30, 0)), "frame_rate"),
         (|s| s.frame_rate = Some((u32::MAX, 1)), "frame_rate"),

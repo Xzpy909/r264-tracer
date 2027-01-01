@@ -30,18 +30,24 @@ pub(super) struct Block<'a> {
     pub stride: usize,
 }
 
-/// Sum of absolute differences of a 16x16 block.
-pub(super) fn sad(a: Block, b: Block) -> u32 {
+/// Sum of absolute differences of a block that is 4, 8 or 16 samples wide.
+pub(super) fn sad(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
+    match width {
+        16 => sad_of_width::<16>(a, b, height),
+        8 => sad_of_width::<8>(a, b, height),
+        _ => sad_of_width::<4>(a, b, height),
+    }
+}
+
+fn sad_of_width<const W: usize>(a: Block, b: Block, height: usize) -> u32 {
     let mut sum = 0;
-    for (a, b) in (a.samples.chunks(a.stride))
-        .zip(b.samples.chunks(b.stride))
-        .take(16)
-    {
-        let (Some(a), Some(b)) = (a.first_chunk::<16>(), b.first_chunk::<16>()) else {
+    let rows = (a.samples.chunks(a.stride)).zip(b.samples.chunks(b.stride));
+    for (a, b) in rows.take(height) {
+        let (Some(a), Some(b)) = (a.first_chunk::<W>(), b.first_chunk::<W>()) else {
             unreachable!("blocks are complete");
         };
         let mut row = 0u16;
-        for i in 0..16 {
+        for i in 0..W {
             row += u16::from(a[i].abs_diff(b[i]));
         }
         sum += u32::from(row);
@@ -64,6 +70,45 @@ pub(super) fn satd(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
         }
     }
     sum
+}
+
+/// The same with a transform of each 8x8 block. This tells what the difference costs
+/// with the 8x8 transform.
+pub(super) fn satd_8x8(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
+    let mut sum = 0;
+    for y in (0..height).step_by(8) {
+        for x in (0..width).step_by(8) {
+            let mut rows = [[0i16; 8]; 8];
+            for (i, row) in rows.iter_mut().enumerate() {
+                let a = &a.samples[(y + i) * a.stride + x..][..8];
+                let b = &b.samples[(y + i) * b.stride + x..][..8];
+                for x in 0..8 {
+                    row[x] = i16::from(a[x]) - i16::from(b[x]);
+                }
+            }
+            sum += hadamard_8x8(rows);
+        }
+    }
+    sum
+}
+
+fn hadamard_8x8(mut rows: [[i16; 8]; 8]) -> u32 {
+    for _ in 0..2 {
+        for distance in [4, 2, 1] {
+            for i in (0..8).filter(|i| i & distance == 0) {
+                let (a, b) = (rows[i], rows[i + distance]);
+                for x in 0..8 {
+                    rows[i][x] = a[x] + b[x];
+                    rows[i + distance][x] = a[x] - b[x];
+                }
+            }
+        }
+        rows = std::array::from_fn(|y| std::array::from_fn(|x| rows[x][y]));
+    }
+    let sum: u32 = (rows.as_flattened().iter())
+        .map(|value| u32::from(value.unsigned_abs()))
+        .sum();
+    (sum + 2) / 4
 }
 
 fn satd_4x4(a: Block, b: Block) -> u32 {
@@ -105,13 +150,16 @@ mod tests {
     #[test]
     fn differences() {
         let (a, mut b) = ([10; 256], [13; 256]);
-        assert_eq!(sad(block(&a), block(&b)), 3 * 256);
+        assert_eq!(sad(block(&a), block(&b), (16, 16)), 3 * 256);
         // Flat differences only have one coefficient in each block.
         assert_eq!(satd(block(&a), block(&b), (16, 16)), 16 * 24);
         b = a;
         b[17] = 0;
-        assert_eq!(sad(block(&b), block(&a)), 10);
+        assert_eq!(sad(block(&b), block(&a), (16, 16)), 10);
+        assert_eq!(sad(block(&b), block(&a), (4, 2)), 10);
+        assert_eq!(sad(block(&b), block(&a), (8, 1)), 0);
         assert_eq!(satd(block(&b), block(&a), (16, 16)), 80);
+        assert_eq!(satd_8x8(block(&b), block(&a), (16, 16)), 160);
     }
 
     #[test]

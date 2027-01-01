@@ -1,7 +1,7 @@
 //! An H.264 encoder. **Unfinished**: only there with the Cargo feature
 //! `unstable-encoder`, and anything here can change in any release.
 //!
-//! It makes streams of the Main profile from progressive 8-bit 4:2:0 video: key
+//! It makes streams of the High profile from progressive 8-bit 4:2:0 video: key
 //! frames and P frames, each a single slice, with a fixed quantizer. Every key
 //! frame is an IDR picture with parameter sets before it, so that decoding can
 //! start there.
@@ -60,7 +60,7 @@ use crate::transform::chroma_qp;
 use bits::write_nal;
 use cabac::CabacEncoder;
 use headers::{Headers, SliceStart};
-use macroblock::PictureCoder;
+use macroblock::{PictureCoder, Reference};
 
 /// How much finer the quantizer of key frames is. All frames after them gain from
 /// their quality.
@@ -110,6 +110,10 @@ pub struct Settings {
     /// After how many frames the next key frame comes, which is where players can
     /// start. 1 makes every frame one.
     pub key_frame_interval: u32,
+    /// From how many of the last frames each one can be predicted, 1 to 16. More
+    /// take longer, and make files a bit smaller. Large pictures can have fewer than
+    /// asked for, because decoders do not have room for more.
+    pub reference_frames: u8,
 }
 
 impl Settings {
@@ -121,6 +125,7 @@ impl Settings {
             frame_rate: None,
             quantizer: 23,
             key_frame_interval: 250,
+            reference_frames: 3,
         }
     }
 
@@ -140,6 +145,9 @@ impl Settings {
         }
         if self.key_frame_interval == 0 {
             return Err(EncodeError::InvalidSetting("key_frame_interval"));
+        }
+        if !(1..=16).contains(&self.reference_frames) {
+            return Err(EncodeError::InvalidSetting("reference_frames"));
         }
         Ok(())
     }
@@ -225,8 +233,10 @@ pub struct Encoder {
     /// How many frames there are since the last key frame. 0 for a key frame next.
     frame_number: u32,
     is_odd_idr: bool,
-    /// The last picture as the decoder will have it.
-    reference: Option<View>,
+    /// The last pictures as the decoder will have them, the latest first.
+    references: Vec<Reference>,
+    /// For the next one.
+    next_id: u32,
     packets: VecDeque<Packet>,
 }
 
@@ -254,7 +264,8 @@ impl Encoder {
             scale: LevelScale::new(None, None, false),
             frame_number: 0,
             is_odd_idr: false,
-            reference: None,
+            references: Vec::new(),
+            next_id: 0,
             packets: VecDeque::new(),
         })
     }
@@ -290,6 +301,9 @@ impl Encoder {
     fn picture(&mut self, source: &[Vec<u8>; 3]) -> Vec<u8> {
         let is_key_frame = self.frame_number == 0;
         let quantizer = self.settings.quantizer;
+        if is_key_frame {
+            self.references.clear();
+        }
         let start = SliceStart {
             frame_number: self.frame_number,
             is_odd_idr: self.is_odd_idr,
@@ -297,6 +311,8 @@ impl Encoder {
                 true => quantizer.saturating_sub(KEY_FRAME_BONUS),
                 false => quantizer,
             },
+            references: self.references.len() as u32,
+            default_references: self.headers.references,
         };
         let mut data = Vec::new();
         if is_key_frame {
@@ -323,11 +339,11 @@ impl Encoder {
             source,
             planes,
             picture,
-            reference: self.reference.as_ref().filter(|_| !is_key_frame),
+            references: &self.references,
             cabac: CabacEncoder::new(bytes, slice_contexts(&header)),
             slice,
             qp: [start.qp, chroma_qp(start.qp as i8, 0, 8) as u8],
-            scale: &self.scale.scale_4x4[0],
+            scale: &self.scale,
             vertical_range: self.headers.level.vertical_range,
         };
         coder.run();
@@ -343,7 +359,14 @@ impl Encoder {
         let shared = picture.shared();
         // This deblocks it.
         picture.finish(&[]);
-        self.reference = Some(View::whole(shared));
+        let most = self.headers.references as usize;
+        self.references.truncate(most - 1);
+        let reference = Reference {
+            view: View::whole(shared),
+            id: self.next_id,
+        };
+        self.references.insert(0, reference);
+        self.next_id = self.next_id.wrapping_add(1);
         data
     }
 }

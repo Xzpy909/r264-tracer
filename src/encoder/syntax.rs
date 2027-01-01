@@ -3,21 +3,57 @@
 //! [`crate::syntax`].
 
 use super::cabac::CabacEncoder;
-use crate::inter::MotionVector;
 use crate::macroblock::{BLOCK_ORDER, Levels};
+use crate::motion::{LARGE_PARTITIONS, Partition, SMALL_PARTITIONS, Surroundings, mark_done};
 use crate::neighbours::Neighbours;
 use crate::picture::{Kind, Macroblock, Picture};
 
-/// A macroblock that is ready to be written.
-pub(super) struct Coded<'a> {
+/// How an inter macroblock is divided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shape {
+    /// Index into [`LARGE_PARTITIONS`].
+    Large(usize),
+    /// 8x8 blocks, with an index into [`SMALL_PARTITIONS`] for each.
+    Small([usize; 4]),
+}
+
+impl Shape {
+    /// The partitions in the order in which they are coded.
+    pub fn partitions(self) -> impl Iterator<Item = Partition> {
+        let (large, small) = match self {
+            Shape::Large(shape) => (LARGE_PARTITIONS[shape], None),
+            Shape::Small(shapes) => (&[][..], Some(shapes)),
+        };
+        let small = small.into_iter().flat_map(|shapes| {
+            (0..4).flat_map(move |i| {
+                let parts = SMALL_PARTITIONS[shapes[i]].iter();
+                parts.map(move |part| part.within(Partition::of_8x8(i)))
+            })
+        });
+        large.iter().copied().chain(small)
+    }
+
+    /// Whether the partitions have a preferred neighbour.
+    pub fn is_half(self) -> bool {
+        matches!(self, Shape::Large(1 | 2))
+    }
+
+    /// Whether the macroblock can have the 8x8 transform.
+    pub fn allows_8x8(self) -> bool {
+        matches!(self, Shape::Large(_) | Shape::Small([0, 0, 0, 0]))
+    }
+}
+
+/// What a macroblock is, besides what [`Macroblock`] tells.
+pub(super) struct Coded {
     /// With the number of levels in each block, which have to fit to its
     /// `coded_block_pattern`.
-    pub macroblock: &'a Macroblock,
-    pub levels: &'a Levels,
+    pub macroblock: Macroblock,
+    pub levels: Levels,
     /// `Intra16x16PredMode`, for macroblocks of that kind.
     pub mode_16x16: u8,
     /// Of inter macroblocks.
-    pub vector_difference: MotionVector,
+    pub shape: Shape,
 }
 
 /// Writes the macroblocks of a slice.
@@ -27,6 +63,8 @@ pub(super) struct MacroblockWriter<'a> {
     pub neighbours: &'a Neighbours,
     /// Whether it is a P slice and not an I slice.
     pub is_p: bool,
+    /// How many pictures it can be predicted from.
+    pub references: usize,
 }
 
 impl MacroblockWriter<'_> {
@@ -45,14 +83,17 @@ impl MacroblockWriter<'_> {
         self.intra_type(None);
     }
 
-    /// `macroblock_layer()` for the other kinds.
-    pub fn macroblock(&mut self, coded: &Coded) {
-        let mb = coded.macroblock;
+    /// `macroblock_layer()` for the other kinds. This also notes the differences of
+    /// motion vectors in the macroblock.
+    pub fn macroblock(&mut self, coded: &mut Coded) {
+        let mb = &mut coded.macroblock;
         match mb.kind {
-            Kind::Intra4x4 => {
+            Kind::Intra4x4 | Kind::Intra8x8 => {
                 self.intra_type(Some((0, mb)));
-                for block in BLOCK_ORDER {
-                    self.intra_4x4_mode(mb, block);
+                self.transform_8x8_flag(mb);
+                let step = if mb.transform_8x8 { 4 } else { 1 };
+                for block in BLOCK_ORDER.into_iter().step_by(step) {
+                    self.intra_mode(mb, block);
                 }
                 self.intra_chroma_mode(mb);
             }
@@ -60,30 +101,100 @@ impl MacroblockWriter<'_> {
                 self.intra_type(Some((coded.mode_16x16, mb)));
                 self.intra_chroma_mode(mb);
             }
-            Kind::Inter => {
-                // mb_type P_L0_16x16. There is only one reference picture, so
-                // ref_idx_l0 is left out.
-                for context in [14, 15, 16] {
-                    self.cabac.decision(context, false);
-                }
-                self.vector_difference(coded.vector_difference);
-            }
+            Kind::Inter => self.motion(mb, coded.shape),
             _ => unreachable!("the encoder does not choose these"),
         }
         if mb.kind != Kind::Intra16x16 {
             self.coded_block_pattern(mb);
         }
+        let has_luma = mb.coded_block_pattern & 15 != 0;
+        if mb.kind == Kind::Inter && has_luma && coded.shape.allows_8x8() {
+            self.transform_8x8_flag(mb);
+        }
         if mb.coded_block_pattern != 0 || mb.kind == Kind::Intra16x16 {
             // mb_qp_delta is always 0.
             self.cabac.decision(60, false);
-            self.residual(mb, coded.levels);
+            self.residual(mb, &coded.levels);
         }
+    }
+
+    /// `transform_size_8x8_flag`.
+    fn transform_8x8_flag(&mut self, mb: &Macroblock) {
+        let increment =
+            self.neighbours
+                .macroblocks_beside(self.picture)
+                .increment(false, 1, |mb| mb.transform_8x8);
+        self.cabac.decision(399 + increment, mb.transform_8x8);
+    }
+
+    /// `mb_type` of an inter macroblock, and `mb_pred()` or `sub_mb_pred()`.
+    fn motion(&mut self, mb: &mut Macroblock, shape: Shape) {
+        let bins: [(usize, bool); 3] = match shape {
+            Shape::Large(0) => [(14, false), (15, false), (16, false)],
+            Shape::Large(shape) => [(14, false), (15, true), (17, shape == 1)],
+            Shape::Small(_) => [(14, false), (15, false), (16, true)],
+        };
+        for (context, bin) in bins {
+            self.cabac.decision(context, bin);
+        }
+        if let Shape::Small(shapes) = shape {
+            for shape in shapes {
+                // sub_mb_type
+                self.cabac.decision(21, shape == 0);
+                if shape > 0 {
+                    self.cabac.decision(22, shape > 1);
+                }
+                if shape > 1 {
+                    self.cabac.decision(23, shape == 2);
+                }
+            }
+        }
+        // There is one reference index for each 8x8 block or larger partition.
+        let mut latest = None;
+        for part in shape.partitions() {
+            if latest.replace(part.block_8x8()) != Some(part.block_8x8()) {
+                self.reference_index(mb, part.block_8x8());
+            }
+        }
+        mb.vector_differences[0] = [[0; 2]; 16];
+        let mut done = 0;
+        for part in shape.partitions() {
+            let around = Surroundings::new(self.picture, self.neighbours, mb, done, part);
+            let index = mb.ref_idx[0][part.block_8x8()];
+            let predicted = around.prediction(part, index, shape.is_half());
+            let vector = mb.vectors[0][part.block()];
+            let difference = [vector.x - predicted.x, vector.y - predicted.y];
+            self.vector_difference(mb, part, difference);
+            let sizes = difference.map(|d| d.unsigned_abs().min(255) as u8);
+            part.fill(&mut mb.vector_differences[0], sizes);
+            mark_done(&mut done, part);
+        }
+    }
+
+    /// `ref_idx_l0` for an 8x8 block.
+    fn reference_index(&mut self, mb: &Macroblock, block: usize) {
+        if self.references == 1 {
+            return;
+        }
+        let increment = self
+            .neighbours
+            .beside(self.picture, mb, block, (2, 2), |mb, block| {
+                mb.ref_idx[0][block] > 0
+            })
+            .increment(false, 2, |above_zero| above_zero);
+        let mut context = 54 + increment;
+        for i in 1..=mb.ref_idx[0][block] {
+            self.cabac.decision(context, true);
+            context = if i == 1 { 58 } else { 59 };
+        }
+        self.cabac.decision(context, false);
     }
 
     /// `mb_type` of an intra macroblock, which includes the prediction mode and the
     /// pattern of Intra_16x16 macroblocks. `None` stands for I_PCM.
     fn intra_type(&mut self, mb: Option<(u8, &Macroblock)>) {
-        let is_4x4 = mb.is_some_and(|(_, mb)| mb.kind == Kind::Intra4x4);
+        let is_small = |mb: &Macroblock| matches!(mb.kind, Kind::Intra4x4 | Kind::Intra8x8);
+        let is_nxn = mb.is_some_and(|(_, mb)| is_small(mb));
         // For the first bin, the luma pattern, the two bins of the chroma pattern
         // and those of the prediction mode.
         let contexts = if self.is_p {
@@ -93,15 +204,15 @@ impl MacroblockWriter<'_> {
             let increment =
                 self.neighbours
                     .macroblocks_beside(self.picture)
-                    .increment(false, 1, |mb| mb.kind != Kind::Intra4x4);
+                    .increment(false, 1, |mb| !is_small(mb));
             [3 + increment, 6, 7, 8, 9, 10]
         };
-        self.cabac.decision(contexts[0], !is_4x4);
+        self.cabac.decision(contexts[0], !is_nxn);
         let Some((mode, mb)) = mb else {
             self.cabac.terminate(true);
             return;
         };
-        if is_4x4 {
+        if is_nxn {
             return;
         }
         self.cabac.terminate(false);
@@ -116,8 +227,9 @@ impl MacroblockWriter<'_> {
         self.cabac.decision(contexts[5], mode & 1 == 1);
     }
 
-    /// `prev_intra4x4_pred_mode_flag` and `rem_intra4x4_pred_mode`.
-    fn intra_4x4_mode(&mut self, mb: &Macroblock, block: usize) {
+    /// `prev_intra4x4_pred_mode_flag` and `rem_intra4x4_pred_mode`, or the same for
+    /// an 8x8 block, given its first 4x4 block.
+    fn intra_mode(&mut self, mb: &Macroblock, block: usize) {
         let predicted = predicted_mode(self.picture, self.neighbours, mb, block);
         let mode = mb.intra_modes[block];
         self.cabac.decision(68, mode == predicted);
@@ -140,16 +252,16 @@ impl MacroblockWriter<'_> {
         }
     }
 
-    /// `mvd_l0` for the whole macroblock.
-    fn vector_difference(&mut self, difference: MotionVector) {
+    /// `mvd_l0` for a partition.
+    fn vector_difference(&mut self, mb: &Macroblock, part: Partition, difference: [i16; 2]) {
         let beside = self
             .neighbours
-            .macroblocks_beside(self.picture)
-            .map(|mb| mb.vector_differences[0]);
-        for (component, value) in [difference.x, difference.y].into_iter().enumerate() {
-            // The blocks at the upper left corner of this macroblock.
-            let left = beside.left.map_or(0, |blocks| blocks[3][component]);
-            let above = beside.above.map_or(0, |blocks| blocks[12][component]);
+            .beside(self.picture, mb, part.block(), (4, 4), |mb, block| {
+                mb.vector_differences[0][block]
+            });
+        for (component, value) in difference.into_iter().enumerate() {
+            let left = beside.left.map_or(0, |sizes| sizes[component]);
+            let above = beside.above.map_or(0, |sizes| sizes[component]);
             let increment = match u32::from(left) + u32::from(above) {
                 0..3 => 0,
                 3..33 => 1,
@@ -188,8 +300,15 @@ impl MacroblockWriter<'_> {
         if has_dc {
             self.dc_block(mb, 0, 0, &levels.luma_dc);
         }
+        if mb.transform_8x8 {
+            for (i, levels) in levels.luma.chunks_exact(64).enumerate() {
+                if mb.coded_block_pattern >> i & 1 == 1 {
+                    self.cabac.residual_block(5, None, levels);
+                }
+            }
+        }
         for (i, levels) in levels.luma.chunks_exact(16).enumerate() {
-            if mb.coded_block_pattern >> (i / 4) & 1 == 0 {
+            if mb.transform_8x8 || mb.coded_block_pattern >> (i / 4) & 1 == 0 {
                 continue;
             }
             let (category, levels) = if has_dc {
@@ -219,7 +338,7 @@ impl MacroblockWriter<'_> {
             self.neighbours
                 .macroblocks_beside(self.picture)
                 .increment(mb.is_intra(), 2, |mb| mb.coded_dc >> plane & 1 == 1);
-        self.cabac.residual_block(category, increment, levels);
+        self.cabac.residual_block(category, Some(increment), levels);
     }
 
     /// Another block of a plane, given its raster position.
@@ -238,11 +357,12 @@ impl MacroblockWriter<'_> {
                 mb.total_coeff[16 * plane + block] > 0
             })
             .increment(mb.is_intra(), 2, |has_levels| has_levels);
-        self.cabac.residual_block(category, increment, levels);
+        self.cabac.residual_block(category, Some(increment), levels);
     }
 }
 
-/// The Intra_4x4 mode that is the cheapest to code for a block (clause 8.3.1.1).
+/// The Intra_4x4 or Intra_8x8 mode that is the cheapest to code for a block (clause
+/// 8.3.1.1 and 8.3.2.1), given its first 4x4 block.
 pub(super) fn predicted_mode(
     picture: &Picture,
     neighbours: &Neighbours,

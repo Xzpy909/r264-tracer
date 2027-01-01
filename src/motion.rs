@@ -12,11 +12,11 @@ use crate::slice_context::SliceContext;
 
 /// A partition of a macroblock, in units of 4x4 blocks.
 #[derive(Debug, Clone, Copy)]
-struct Partition {
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
+pub(crate) struct Partition {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
 }
 
 const fn partition(x: usize, y: usize, width: usize, height: usize) -> Partition {
@@ -29,25 +29,39 @@ const fn partition(x: usize, y: usize, width: usize, height: usize) -> Partition
 }
 
 impl Partition {
+    /// An 8x8 block, given its number.
+    pub fn of_8x8(i: usize) -> Partition {
+        partition(i % 2 * 2, i / 2 * 2, 2, 2)
+    }
+
+    /// The same partition with its place relative to an 8x8 block.
+    pub fn within(self, block: Partition) -> Partition {
+        Partition {
+            x: self.x + block.x,
+            y: self.y + block.y,
+            ..self
+        }
+    }
+
     /// Raster position of the first 4x4 block.
-    fn block(self) -> usize {
+    pub fn block(self) -> usize {
         self.y * 4 + self.x
     }
 
     /// The 8x8 block that contains it.
-    fn block_8x8(self) -> usize {
+    pub fn block_8x8(self) -> usize {
         self.y / 2 * 2 + self.x / 2
     }
 
     /// Fills the partition in an array with one entry for each 4x4 block.
-    fn fill<T: Copy>(self, blocks: &mut [T; 16], value: T) {
+    pub fn fill<T: Copy>(self, blocks: &mut [T; 16], value: T) {
         for y in self.y..self.y + self.height {
             blocks[y * 4 + self.x..][..self.width].fill(value);
         }
     }
 
     /// The same with one entry for each 8x8 block.
-    fn fill_8x8<T: Copy>(self, blocks: &mut [T; 4], value: T) {
+    pub fn fill_8x8<T: Copy>(self, blocks: &mut [T; 4], value: T) {
         for y in self.y / 2..(self.y + self.height).div_ceil(2) {
             for x in self.x / 2..(self.x + self.width).div_ceil(2) {
                 blocks[y * 2 + x] = value;
@@ -56,17 +70,17 @@ impl Partition {
     }
 }
 
-const WHOLE: Partition = partition(0, 0, 4, 4);
+pub(crate) const WHOLE: Partition = partition(0, 0, 4, 4);
 
 /// 16x16, 16x8 and 8x16.
-const LARGE_PARTITIONS: [&[Partition]; 3] = [
+pub(crate) const LARGE_PARTITIONS: [&[Partition]; 3] = [
     &[WHOLE],
     &[partition(0, 0, 4, 2), partition(0, 2, 4, 2)],
     &[partition(0, 0, 2, 4), partition(2, 0, 2, 4)],
 ];
 
 /// 8x8, 8x4, 4x8 and 4x4, relative to the 8x8 block.
-const SMALL_PARTITIONS: [&[Partition]; 4] = [
+pub(crate) const SMALL_PARTITIONS: [&[Partition]; 4] = [
     &[partition(0, 0, 2, 2)],
     &[partition(0, 0, 2, 1), partition(0, 1, 2, 1)],
     &[partition(0, 0, 1, 2), partition(1, 0, 1, 2)],
@@ -220,7 +234,7 @@ impl SliceDecoder<'_> {
             // This only depends on other macroblocks, so it can come first.
             self.direct_motion(address, neighbours, current, current.direct_blocks)?;
         }
-        let block = |i: usize| partition(i % 2 * 2, i / 2 * 2, 2, 2);
+        let block = Partition::of_8x8;
         for (list, inherited) in inherited.into_iter().enumerate() {
             for (i, (_, lists)) in types.into_iter().enumerate() {
                 if inherited >> i & 1 == 1 {
@@ -253,11 +267,7 @@ impl SliceDecoder<'_> {
                     continue;
                 }
                 for part in SMALL_PARTITIONS[shape] {
-                    let part = Partition {
-                        x: part.x + block(i).x,
-                        y: part.y + block(i).y,
-                        ..*part
-                    };
+                    let part = part.within(block(i));
                     self.vector(neighbours, current, list, &mut done, part, false)?;
                 }
             }
@@ -389,16 +399,9 @@ impl SliceDecoder<'_> {
         let wanted = current.ref_idx[list][part.block_8x8()];
         let is_inherited = current.inherited_blocks[list] >> part.block_8x8() & 1 == 1;
         let motions = self.neighbour_motions(neighbours, current, list, *done, part);
-        let preferred = match (part.width, part.x, part.y) {
-            _ if !is_half => None,
-            (4, _, 0) => motions[1],
-            (4, _, _) | (_, 0, _) => motions[0],
-            _ => motions[2],
-        };
-        let predicted = match (preferred, &self.layer) {
-            (_, Some(layer)) if is_inherited => layer.inherited.vectors[list][part.block()],
-            (Some((index, vector)), _) if index == wanted => vector,
-            _ => median_prediction(motions, wanted),
+        let predicted = match &self.layer {
+            Some(layer) if is_inherited => layer.inherited.vectors[list][part.block()],
+            _ => vector_prediction(motions, part, wanted, is_half),
         };
         let [x, y] = self.motion_vector_difference(neighbours, current, list, part.block())?;
         let vector = MotionVector {
@@ -719,7 +722,7 @@ impl SliceContext {
     }
 }
 
-fn mark_done(done: &mut u16, part: Partition) {
+pub(crate) fn mark_done(done: &mut u16, part: Partition) {
     for y in part.y..part.y + part.height {
         *done |= ((1 << part.width) - 1) << (y * 4 + part.x);
     }
@@ -788,26 +791,65 @@ fn skip_vector(motions: NeighbourMotions) -> MotionVector {
     }
 }
 
-/// What the encoder needs to know for a P macroblock with a single partition and
-/// reference index 0.
-#[cfg(feature = "unstable-encoder")]
-pub(crate) struct WholeMotion {
-    pub skip: MotionVector,
-    /// What the vector is coded relative to.
-    pub predicted: MotionVector,
-    /// Of the macroblocks around it.
-    pub nearby: [Option<MotionVector>; 3],
+/// What the vector of a partition is coded relative to. `is_half` is set for 16x8
+/// and 8x16 partitions, which have a preferred neighbour (clause 8.4.1.3).
+fn vector_prediction(
+    motions: NeighbourMotions,
+    part: Partition,
+    wanted: i8,
+    is_half: bool,
+) -> MotionVector {
+    let preferred = match (part.width, part.x, part.y) {
+        _ if !is_half => None,
+        (4, _, 0) => motions[1],
+        (4, _, _) | (_, 0, _) => motions[0],
+        _ => motions[2],
+    };
+    match preferred {
+        Some((index, vector)) if index == wanted => vector,
+        _ => median_prediction(motions, wanted),
+    }
 }
 
+/// What the encoder needs to know about the blocks around a partition of a P
+/// macroblock.
 #[cfg(feature = "unstable-encoder")]
-impl WholeMotion {
-    pub fn new(picture: &Picture, neighbours: &Neighbours) -> WholeMotion {
-        let motions = neighbour_motions(picture, neighbours, &Macroblock::new(None), 0, 0, WHOLE);
-        WholeMotion {
-            skip: skip_vector(motions),
-            predicted: median_prediction(motions, 0),
-            nearby: motions.map(|motion| motion.map(|(_, vector)| vector)),
-        }
+pub(crate) struct Surroundings(NeighbourMotions);
+
+#[cfg(feature = "unstable-encoder")]
+impl Surroundings {
+    /// `done` tells which blocks of the macroblock are there already, see
+    /// [`mark_done`].
+    pub fn new(
+        picture: &Picture,
+        neighbours: &Neighbours,
+        current: &Macroblock,
+        done: u16,
+        part: Partition,
+    ) -> Surroundings {
+        Surroundings(neighbour_motions(
+            picture, neighbours, current, 0, done, part,
+        ))
+    }
+
+    /// The vector of the macroblock if it is skipped.
+    pub fn skip_vector(&self) -> MotionVector {
+        skip_vector(self.0)
+    }
+
+    /// What the vector of the partition is coded relative to.
+    pub fn prediction(&self, part: Partition, index: i8, is_half: bool) -> MotionVector {
+        vector_prediction(self.0, part, index, is_half)
+    }
+
+    /// The vectors that are there, whatever picture they are for.
+    pub fn vectors(&self) -> impl Iterator<Item = MotionVector> {
+        let used = self
+            .0
+            .into_iter()
+            .flatten()
+            .filter(|(index, _)| *index >= 0);
+        used.map(|(_, vector)| vector)
     }
 }
 
