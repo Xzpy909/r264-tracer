@@ -17,9 +17,16 @@ pub(super) struct Quantizer {
     rounding: i32,
 }
 
+/// Those for each `QP`, for inter and intra macroblocks.
+pub(super) fn all_quantizers(scale: &LevelScale) -> Vec<[Quantizer; 2]> {
+    (0..52)
+        .map(|qp| [false, true].map(|is_intra| Quantizer::new(scale, qp, is_intra)))
+        .collect()
+}
+
 impl Quantizer {
     /// `scale` has the factors of the decoder without scaling lists.
-    pub fn new(scale: &LevelScale, qp: u8, is_intra: bool) -> Quantizer {
+    fn new(scale: &LevelScale, qp: u8, is_intra: bool) -> Quantizer {
         let remainder = usize::from(qp % 6);
         let scale_4x4: &Scale4x4 = &scale.scale_4x4[0];
         let scale_8x8: &Scale8x8 = &scale.scale_8x8[0];

@@ -230,8 +230,9 @@ promise not to break anything else.
 So far it makes streams of the High profile from progressive 8-bit 4:2:0 video, with
 key frames, P-frames and B-frames. It has all sizes of blocks for intra prediction and
 motion, several reference frames, weighted prediction for fades, both transforms,
-CABAC, motion vectors in quarters of a sample and deblocking. The quantizer is fixed,
-so there is no way to ask for a bit rate. Still missing are rate control and speed. The
+CABAC, motion vectors in quarters of a sample and deblocking. It can aim for a constant
+quality or an average bit rate, and keep to a maximum bit rate. For that it looks ahead
+to find new scenes and the parts that later frames reuse. Still missing is speed. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
 
 `examples/encode.rs` encodes `.y4m` files, or what FFmpeg sends it:
@@ -240,6 +241,9 @@ so there is no way to ask for a bit rate. Still missing are rate control and spe
 ffmpeg -i clip.mp4 -pix_fmt yuv420p clip.y4m
 cargo run --release --features unstable-encoder --example encode -- clip.y4m clip.h264
 ```
+
+Options such as `--quality 28` or `--bitrate 2000` can follow. The start of the file
+lists them.
 
 ## Tests
 

@@ -5,7 +5,7 @@ use super::cost::{Block, Lambda, satd, satd_8x8, vector_cost};
 use super::headers::Level;
 use super::quantize::{Quantizer, transform_4x4, transform_8x8};
 use super::search::Search;
-use super::syntax::{Coded, MacroblockWriter, Shape, predicted_mode};
+use super::syntax::{Coded, MacroblockWriter, Shape, has_levels, predicted_mode};
 use crate::dpb::Reference;
 use crate::inter::{self, Area, Lines, MotionVector, Weights};
 use crate::intra::{self, Available, Target};
@@ -19,7 +19,7 @@ use crate::scaling::LevelScale;
 use crate::slice::SliceType;
 use crate::slice_context::SliceContext;
 use crate::transform::{
-    Scan, add_residual_4x4, add_residual_8x8, chroma_dc, luma_dc, scale_4x4, scale_8x8,
+    Scan, add_residual_4x4, add_residual_8x8, chroma_dc, chroma_qp, luma_dc, scale_4x4, scale_8x8,
 };
 
 /// The most bits that a macroblock may have (clause A.3.1), with some room for the
@@ -57,8 +57,15 @@ pub(super) struct PictureCoder<'a> {
     pub references: &'a [Vec<Reference>; 2],
     pub cabac: CabacEncoder,
     pub slice: u32,
-    /// For luma and chroma.
+    /// The quantizer of each macroblock.
+    pub qps: &'a [u8],
+    /// Those of the current macroblock for luma and chroma.
     pub qp: [u8; 2],
+    /// See [`MacroblockWriter::last_qp`].
+    pub last_qp: i8,
+    pub last_qp_changed: bool,
+    /// See [`all_quantizers`](super::quantize::all_quantizers).
+    pub quantizers: &'a [[Quantizer; 2]],
     /// Without scaling lists, these are the same for all planes.
     pub scale: &'a LevelScale,
     pub level: Level,
@@ -101,26 +108,33 @@ fn copy_motion(from: &Macroblock, to: &mut Macroblock, part: Partition) {
 }
 
 /// The quantizers of a macroblock.
-struct Quantizers {
-    luma: Quantizer,
-    chroma: Quantizer,
+#[derive(Clone, Copy)]
+struct Quantizers<'a> {
+    luma: &'a Quantizer,
+    chroma: &'a Quantizer,
 }
 
 impl PictureCoder<'_> {
     /// Codes all macroblocks.
     pub fn run(&mut self) {
-        let quantizers = [false, true].map(|is_intra| Quantizers {
-            luma: Quantizer::new(self.scale, self.qp[0], is_intra),
-            chroma: Quantizer::new(self.scale, self.qp[1], is_intra),
-        });
         let count = self.picture.macroblocks.len();
         for address in 0..count {
-            self.macroblock(address, &quantizers);
+            let qp = self.qps[address];
+            self.qp = [qp, chroma_qp(qp as i8, 0, 8) as u8];
+            let quantizers = self.quantizers;
+            let [luma, chroma] = self.qp.map(|qp| &quantizers[usize::from(qp)]);
+            self.macroblock(
+                address,
+                [0, 1].map(|i| Quantizers {
+                    luma: &luma[i],
+                    chroma: &chroma[i],
+                }),
+            );
             self.cabac.terminate(address + 1 == count);
         }
     }
 
-    fn macroblock(&mut self, address: usize, [for_inter, for_intra]: &[Quantizers; 2]) {
+    fn macroblock(&mut self, address: usize, [for_inter, for_intra]: [Quantizers; 2]) {
         let neighbours = Neighbours::new(&self.picture, self.slice, address, false);
         let mut best = u32::MAX;
         let mut inter = None;
@@ -148,7 +162,7 @@ impl PictureCoder<'_> {
         let usable = Usable::new(&neighbours, |_| true);
         if let Some(mut coded) = self.choose_intra(address, &neighbours, &usable, for_intra, best) {
             coded.macroblock.intra_chroma_mode = self.predict_chroma(address, &usable);
-            self.chroma_residual(address, &mut coded, &for_intra.chroma);
+            self.chroma_residual(address, &mut coded, for_intra.chroma);
             return self.write(address, &neighbours, coded);
         }
         let Some((mb, shape)) = inter else {
@@ -398,7 +412,7 @@ impl PictureCoder<'_> {
                     search.weights = self.luma_weights([index as i8, -1]);
                 }
                 let starts = around[list].vectors().chain(candidates.starts[list]);
-                let (vector, cost) = search.run(starts);
+                let (vector, cost) = search.run(starts, &[2, 1]);
                 let cost = cost + lambda.cost(index_bits(list, index));
                 if cost < costs[list] {
                     (found[list], costs[list]) = (Some((index, vector)), cost);
@@ -552,7 +566,13 @@ impl PictureCoder<'_> {
             neighbours,
             slice_type: self.context.slice_type,
             references: [0, 1].map(|list| self.references[list].len()),
+            last_qp: self.last_qp,
+            last_qp_changed: self.last_qp_changed,
         };
+        let (mb, last_qp) = (&mut coded.macroblock, self.last_qp);
+        if !has_levels(mb) {
+            mb.qp = last_qp;
+        }
         if has_skip {
             writer.skip_flag(is_skipped);
         }
@@ -567,7 +587,13 @@ impl PictureCoder<'_> {
                 coded.macroblock = self.pcm(address);
             }
         }
-        self.picture.macroblocks[address] = coded.macroblock;
+        let mb = coded.macroblock;
+        // To the deblocking filter, I_PCM has a quantizer of 0.
+        if mb.kind != Kind::Pcm {
+            self.last_qp = mb.qp;
+        }
+        self.last_qp_changed = self.last_qp != last_qp;
+        self.picture.macroblocks[address] = mb;
     }
 
     /// Writes the samples of an I_PCM macroblock.
@@ -599,7 +625,7 @@ impl PictureCoder<'_> {
         mut mb: Macroblock,
         shape: Shape,
         allows_8x8: bool,
-        quantizers: &Quantizers,
+        quantizers: Quantizers,
     ) -> Coded {
         let lines = Lines {
             start: 0,
@@ -641,12 +667,12 @@ impl PictureCoder<'_> {
             shape,
         };
         for i in 0..4 {
-            self.luma_8x8(address, i, &mut coded, &quantizers.luma);
+            self.luma_8x8(address, i, &mut coded, quantizers.luma);
         }
         // The decoder does not hear of the transform without any levels.
         let mb = &mut coded.macroblock;
         mb.transform_8x8 &= mb.coded_block_pattern != 0;
-        self.chroma_residual(address, &mut coded, &quantizers.chroma);
+        self.chroma_residual(address, &mut coded, quantizers.chroma);
         coded
     }
 
@@ -777,7 +803,7 @@ impl PictureCoder<'_> {
         address: usize,
         neighbours: &Neighbours,
         usable: &Usable,
-        quantizers: &Quantizers,
+        quantizers: Quantizers,
         limit: u32,
     ) -> Option<Coded> {
         let (at, stride) = self.picture.origin(address, 0);
@@ -830,7 +856,7 @@ impl PictureCoder<'_> {
         address: usize,
         neighbours: &Neighbours,
         usable: &Usable,
-        quantizers: &Quantizers,
+        quantizers: Quantizers,
         kind: Kind,
         limit: u32,
     ) -> Option<(Coded, u32)> {
@@ -873,11 +899,11 @@ impl PictureCoder<'_> {
                 for &block in &BLOCK_ORDER[i..i + 4] {
                     mb.intra_modes[block] = best.0;
                 }
-                self.luma_8x8(address, i / 4, &mut coded, &quantizers.luma);
+                self.luma_8x8(address, i / 4, &mut coded, quantizers.luma);
             } else {
                 mb.intra_modes[block] = best.0;
                 let levels = &mut coded.levels.luma[i * 16..][..16];
-                let count = self.luma_block(address, block, levels, &quantizers.luma);
+                let count = self.luma_block(address, block, levels, quantizers.luma);
                 mb.total_coeff[block] = count;
                 mb.coded_block_pattern |= u8::from(count > 0) << (i / 4);
             }
@@ -915,7 +941,7 @@ impl PictureCoder<'_> {
         address: usize,
         usable: &Usable,
         mode: u8,
-        quantizers: &Quantizers,
+        quantizers: Quantizers,
     ) -> Coded {
         let (at, stride) = self.picture.origin(address, 0);
         let mut target = Target {

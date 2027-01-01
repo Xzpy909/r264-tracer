@@ -2,6 +2,7 @@
 //! fades (clause 8.4.2.3).
 
 use super::cost::{Block, sad};
+use crate::inter::Weights;
 use crate::shared::View;
 use crate::slice::PredWeightTable;
 
@@ -41,6 +42,15 @@ impl Brightness {
             _ => 1.0,
         }
     }
+
+    /// The weight and offset that make a plane of another picture as bright as this
+    /// one.
+    fn weight(&self, other: &Brightness, plane: usize, denominator: u8) -> (i16, i8) {
+        let one = f64::from(1 << denominator);
+        let weight = (self.contrast(other, plane) * one).round().min(127.0);
+        let offset = self.0[plane].0 - other.0[plane].0 * weight / one;
+        (weight as i16, offset.round().clamp(-128.0, 127.0) as i8)
+    }
 }
 
 /// Finds the weights for predicting a picture, which is given in whole macroblocks,
@@ -60,12 +70,8 @@ pub(super) fn choose_weights<'a>(
         (0..=LARGEST_DENOMINATOR).rev().find(fits).unwrap_or(0)
     });
     let weights = references.iter().map(|(view, other)| {
-        let mut weights = [0, 1, 2].map(|plane| {
-            let one = f64::from(1 << denominators[usize::from(plane > 0)]);
-            let weight = (brightness.contrast(other, plane) * one).round().min(127.0);
-            let offset = brightness.0[plane].0 - other.0[plane].0 * weight / one;
-            (weight as i16, offset.round().clamp(-128.0, 127.0) as i8)
-        });
+        let mut weights = [0, 1, 2]
+            .map(|plane| brightness.weight(other, plane, denominators[usize::from(plane > 0)]));
         let (luma, chroma) = weights.split_at_mut(1);
         for ((first, weights), denominator) in
             [(0, luma), (1, chroma)].into_iter().zip(denominators)
@@ -77,8 +83,7 @@ pub(super) fn choose_weights<'a>(
                 without += difference(&source[plane], view, plane, none, denominator);
                 with += difference(&source[plane], view, plane, weight, denominator);
             }
-            // A small gain can come from motion, which weights do not help with.
-            if with >= without / 32 * 31 {
+            if !helps(with, without) {
                 weights.fill(none);
             }
         }
@@ -89,6 +94,31 @@ pub(super) fn choose_weights<'a>(
         luma_log2_weight_denom: denominators[0],
         chroma_log2_weight_denom: denominators[1],
     }
+}
+
+/// The same for luma alone, and for a single picture.
+pub(super) fn fade(
+    (view, brightness): (&View, &Brightness),
+    (other, other_brightness): (&View, &Brightness),
+) -> Option<Weights> {
+    let contrast = brightness.contrast(other_brightness, 0);
+    let fits = |denominator: &u8| contrast * f64::from(1 << denominator) < 127.5;
+    let denominator = (0..=LARGEST_DENOMINATOR).rev().find(fits).unwrap_or(0);
+    let weight = brightness.weight(other_brightness, 0, denominator);
+    let none = (1 << denominator, 0);
+    let source = view.samples(0, 0);
+    let difference = |weight| difference(source, other, 0, weight, denominator);
+    let is_better = weight != none && helps(difference(weight), difference(none));
+    is_better.then(|| Weights {
+        log2_denominators: [denominator, 0],
+        factors: [[weight, (1, 0), (1, 0)], Default::default()],
+    })
+}
+
+/// Whether weights help enough. A small gain can come from motion, which weights do not
+/// help with.
+fn helps(with: u64, without: u64) -> bool {
+    with < without / 32 * 31
 }
 
 /// How far a plane is from the weighted one in a reference picture, in every fourth
