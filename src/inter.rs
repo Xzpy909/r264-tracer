@@ -65,7 +65,8 @@ pub(crate) fn predict(
     });
 }
 
-fn predict_planes<S: Sample>(
+/// The same for planes of a certain type.
+pub(crate) fn predict_planes<S: Sample>(
     planes: &mut [Vec<S>; 3],
     format: Format,
     lines: Lines,
@@ -126,6 +127,24 @@ fn predict_planes<S: Sample>(
             _ => predict_plane::<S, 2>(target, stride, area, sources, weights, chroma::<S, 2>),
         }
     }
+}
+
+/// Predicts luma alone into `out`, for the motion search of the encoder.
+#[cfg(feature = "unstable-encoder")]
+pub(crate) fn predict_luma<S: Sample, const W: usize>(
+    picture: &View,
+    depth: u8,
+    area: Area,
+    vector: MotionVector,
+    out: &mut [S],
+    stride: usize,
+) {
+    let plane = PlaneOf {
+        picture,
+        plane: 0,
+        depth,
+    };
+    luma::<S, W>(plane, area, (vector.x.into(), vector.y.into()), out, stride);
 }
 
 /// A plane of a reference picture.

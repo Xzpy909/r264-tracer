@@ -153,7 +153,7 @@ pub(crate) fn raster_luma_dc(mut c: [i32; 16], scale: &Scale4x4, qp: u8) -> [i32
 }
 
 /// Transforms four DC coefficients from index `at` on in place.
-fn hadamard(c: &mut [i32], at: usize, step: usize) {
+pub(crate) fn hadamard(c: &mut [i32], at: usize, step: usize) {
     let [a, b, d, e] = [0, 1, 2, 3].map(|i| c[at + i * step]);
     let (p, q, s, t) = (a + b, a - b, d + e, d - e);
     c[at] = p + s;

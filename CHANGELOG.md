@@ -8,6 +8,9 @@ The first release: a decoder for H.264 video from the Baseline to the High 4:4:4
 Predictive profile, with 3D video, scalable video and alpha planes on request. The README has
 the complete list.
 
+An encoder is under way. It is only there with the Cargo feature `unstable-encoder`, and
+its API can change in any release.
+
 For programs that used the repository before:
 
 - The parsers for NAL units, parameter sets and slice headers (`nal::NalUnit`, `sps`,
