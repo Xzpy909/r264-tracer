@@ -564,7 +564,7 @@ impl Encoder {
             headers.b_frames,
             headers.b_levels,
             settings.lookahead > 0,
-            effort.compares_groups,
+            effort.compares_groups && settings.key_frame_interval > 1,
         );
         let needed = usize::from(settings.lookahead).max(headers.b_frames);
         let cleans = match settings.denoise && settings.lookahead > 0 && !settings.is_even() {
