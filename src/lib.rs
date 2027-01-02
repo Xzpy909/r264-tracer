@@ -1,4 +1,4 @@
-//! An H.264/AVC (ITU-T H.264 | ISO/IEC 14496-10) video decoder in safe Rust,
+//! An H.264/AVC (ITU-T H.264 | ISO/IEC 14496-10) video decoder and encoder in safe Rust,
 //! with no dependencies.
 //!
 //! Section and table numbers in the source refer to ITU-T Rec. H.264.

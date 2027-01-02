@@ -3,6 +3,8 @@
 //! Each function predicts one block in place from the samples around it,
 //! which have been decoded but not deblocked yet.
 
+use std::hint::black_box;
+
 use crate::error::{Error, Result};
 use crate::sample::{Sample, grey};
 
@@ -87,10 +89,14 @@ impl<S: Sample> Target<'_, S> {
         let a = 16 * (self.left(height - 1) + self.top(W - 1));
         let [centre_x, centre_y] = [W, height].map(|size| size as i32 / 2 - 1);
         let depth = self.depth;
+        // The compiler should not know these numbers: Rust 1.101 makes invalid code from them for
+        // ARM and crashes. Without them, the code is also faster.
+        let columns: [i32; W] = black_box(std::array::from_fn(|x| x as i32 - centre_x));
+        let across = columns.map(|x| b * x);
         for y in 0..height {
-            let start = a + c * (y as i32 - centre_y) - b * centre_x + 16;
-            for (x, sample) in self.row::<W>(y).iter_mut().enumerate() {
-                *sample = S::clip((start + b * x as i32) >> 5, depth);
+            let start = a + c * (y as i32 - centre_y) + 16;
+            for (sample, across) in self.row::<W>(y).iter_mut().zip(&across) {
+                *sample = S::clip((start + across) >> 5, depth);
             }
         }
     }
@@ -547,6 +553,66 @@ mod tests {
             for top_right in [false, true] {
                 check(&edge_4x4(&target, ALL, top_right));
                 check(&edge_8x8(&target, ALL, top_right));
+            }
+        }
+    }
+
+    /// Compares plane prediction with its formulas in clauses 8.3.3.4 and 8.3.4.4. The samples
+    /// around the block rise by `right` and `down` from one to the next.
+    fn check_plane<S: Sample + std::fmt::Debug>(
+        (width, height): (usize, usize),
+        depth: u8,
+        (right, down): (i32, i32),
+    ) {
+        const STRIDE: usize = 19;
+        let sample = |x: i32, y: i32| {
+            let uneven = (7 * x + 5 * y) & 3;
+            (100 + right * x + down * y + uneven).clamp(0, (1 << depth) - 1)
+        };
+        let mut plane: Vec<S> = (0..STRIDE * 17)
+            .map(|i| S::truncate(sample((i % STRIDE) as i32 - 1, (i / STRIDE) as i32 - 1)))
+            .collect();
+        let slope = |size: usize, sample: &dyn Fn(i32) -> i32| {
+            let half = size as i32 / 2;
+            let sum: i32 = (0..half)
+                .map(|i| (i + 1) * (sample(half + i) - sample(half - 2 - i)))
+                .sum();
+            let factor = if size == 16 { 5 } else { 34 };
+            (factor * sum + 32) >> 6
+        };
+        let b = slope(width, &|x| sample(x, -1));
+        let c = slope(height, &|y| sample(-1, y));
+        let [last_x, last_y] = [width, height].map(|size| size as i32 - 1);
+        let a = 16 * (sample(-1, last_y) + sample(last_x, -1));
+
+        let mut target = Target {
+            plane: &mut plane,
+            at: STRIDE + 1,
+            stride: STRIDE,
+            depth,
+        };
+        match width {
+            16 => predict_16x16(&mut target, 3, ALL).unwrap(),
+            _ => predict_chroma(&mut target, height, 3, ALL, [true; 2]).unwrap(),
+        }
+        for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+            let (from_x, from_y) = (x as i32 - last_x / 2, y as i32 - last_y / 2);
+            let expected = (a + b * from_x + c * from_y + 16) >> 5;
+            assert_eq!(
+                plane[(y + 1) * STRIDE + x + 1],
+                S::clip(expected, depth),
+                "{width}x{height}, {depth} bits, {right} right, {down} down, at {x}, {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn planes() {
+        for size in [(16, 16), (8, 8), (8, 16)] {
+            for slopes in [(0, 0), (3, 1), (-2, 5), (13, -9), (-31, -40), (90, 70)] {
+                check_plane::<u8>(size, 8, slopes);
+                check_plane::<u16>(size, 10, slopes);
+                check_plane::<u16>(size, 14, (60 * slopes.0, 60 * slopes.1));
             }
         }
     }
