@@ -7,9 +7,16 @@
 
 # r264-tracer
 
-An H.264/AVC video decoder in safe Rust, with no dependencies. It is written
-from the public specification (ITU-T H.264). An encoder is under way, see
+An H.264/AVC video decoder and encoder in safe Rust, with no dependencies. Both are
+written from the public specification (ITU-T H.264). The encoder is not finished yet, see
 [Encoder](#encoder).
+
+To try them from the command line,
+[download](https://github.com/Xzpy909/r264-tracer/releases) the programs for Windows, Linux
+or macOS.
+
+[What changed in each version](CHANGELOG.md), and
+[what the numbers mean](docs/development.md#versions)
 
 ## What works
 
@@ -205,7 +212,7 @@ From the command line, to a raw file with the planes of each frame (I420 for mos
 video):
 
 ```sh
-cargo run --release --example decode -- clip.h264 clip.yuv
+cargo run --release --example r264dec -- clip.h264 clip.yuv
 ```
 
 With `--views` at the end, each other view goes into a file of its own, such as
@@ -263,15 +270,16 @@ It does not write MP4 or MKV files, but gives programs for them all they need: p
 with lengths in place of start codes, the contents of `avcC` or `CodecPrivate`, and when
 to show and to decode each frame. Streams tell their colours and the shape of pixels.
 
-`examples/encode.rs` encodes `.y4m` files, or what FFmpeg sends it:
+The program `r264enc` encodes `.y4m` files, or what FFmpeg sends it:
 
 ```sh
 ffmpeg -i clip.mp4 -pix_fmt yuv420p clip.y4m
-cargo run --release --features unstable-encoder --example encode -- clip.y4m clip.h264
+cargo run --release --features unstable-encoder --example r264enc -- clip.y4m clip.h264
 ```
 
-Options such as `--quality 28`, `--speed 4` or `--bitrate 2000 --passes 2` can follow. The
-start of the file lists them.
+Options such as `--quality 28`, `--speed 4` or `--bitrate 2000 --passes 2` can follow, and
+`--help` explains all of them. mkvmerge and MP4Box can put the stream into an MKV or MP4 file.
+FFmpeg cannot, because it does not find out when to show B-frames.
 
 ## Tests
 

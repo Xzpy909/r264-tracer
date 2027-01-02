@@ -1,5 +1,5 @@
 r264-tracer
 Copyright 2026 xzpy
 
-An H.264/AVC video decoder in safe Rust, written from the public specification
-(ITU-T H.264). https://github.com/Xzpy909/r264-tracer
+An H.264/AVC video decoder and encoder in safe Rust, written from the public
+specification (ITU-T H.264). https://github.com/Xzpy909/r264-tracer

@@ -1,15 +1,19 @@
 [package]
 name = "r264-tracer"
-version = "1.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "An H.264/AVC video decoder in safe Rust with no dependencies"
+description = "An H.264/AVC video decoder and encoder in safe Rust with no dependencies"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Xzpy909/r264-tracer"
 readme = "README.md"
-keywords = ["h264", "avc", "video", "decoder"]
+keywords = ["h264", "avc", "video", "decoder", "encoder"]
 categories = ["multimedia::video", "multimedia::encoding"]
-exclude = [".github", "CLAUDE.md", "assets"]
+exclude = [".github", "CLAUDE.md", "assets", "docs"]
+
+[package.metadata]
+# Each version has a new one, also if only the last number changes. The programs show it.
+codename = "Sunrise"
 
 [features]
 # The encoder. It is unfinished, so its API can change in any release. What
@@ -19,7 +23,12 @@ unstable-encoder = []
 [dependencies]
 
 [[example]]
-name = "encode"
+name = "r264dec"
+# It has the test for the number and the codename.
+test = true
+
+[[example]]
+name = "r264enc"
 required-features = ["unstable-encoder"]
 
 [[test]]
