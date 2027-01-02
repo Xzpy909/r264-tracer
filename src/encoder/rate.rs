@@ -2,14 +2,15 @@
 //! that was asked for and decoders with a limited buffer can keep up.
 
 use super::lookahead::Role;
-use super::{MaxBitrate, RateControl, Settings};
+use super::passes::{Analysis, Budget, Buffer};
+use super::{EncodeError, MaxBitrate, RateControl, Settings};
 
 /// How full the buffer of the decoder is when it starts (the rest arrives while it
 /// shows the first frames).
 const FULL_AT_START: f64 = 0.9;
 
 /// How full it should stay, so that there is room for mistakes.
-const RESERVE: f64 = 0.1;
+pub(super) const RESERVE: f64 = 0.1;
 
 /// How much the frames before count less with each new one.
 const MEMORY: f64 = 0.995;
@@ -29,25 +30,19 @@ pub(super) const LARGEST: f64 = 51.0;
 
 /// What bits are divided by with a quantizer, apart from a constant factor. They go down
 /// faster than levels, which halve every 6 steps.
-fn step(quantizer: f64) -> f64 {
+pub(super) fn step(quantizer: f64) -> f64 {
     (quantizer / 5.0).exp2()
 }
 
 /// A picture that is going to be encoded.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Expected {
+    /// The number of the image in the whole video.
+    pub number: usize,
     pub role: Role,
     /// How far its prediction is off, with less weight where the quantizer is
     /// going to be coarser.
     pub difference: f64,
-}
-
-struct Buffer {
-    size: f64,
-    /// Bits that are in it before the next picture is taken out.
-    fill: f64,
-    /// Bits that arrive during a frame.
-    per_frame: f64,
 }
 
 pub(super) struct Rate {
@@ -64,10 +59,12 @@ pub(super) struct Rate {
     /// The bits of all frames so far, and their number.
     spent: f64,
     frames: f64,
+    /// In the second of two passes.
+    budget: Option<Budget>,
 }
 
 /// Which of the factors is for a picture.
-fn kind(role: Role) -> usize {
+pub(super) fn kind(role: Role) -> usize {
     match role {
         Role::Key => 0,
         Role::P => 1,
@@ -107,17 +104,39 @@ impl Rate {
             history: (0.0, 0.0),
             spent: 0.0,
             frames: 0.0,
+            budget: None,
         }
+    }
+
+    /// The same for the second of two passes, which needs a bit rate.
+    pub fn with_analysis(settings: &Settings, analysis: &Analysis) -> Result<Rate, EncodeError> {
+        let mut rate = Rate::new(settings);
+        let Some((per_frame, _)) = rate.target else {
+            return Err(EncodeError::InvalidSetting("rate_control"));
+        };
+        rate.budget = Some(Budget::new(analysis, settings, per_frame, rate.buffer)?);
+        Ok(rate)
+    }
+
+    /// Whether the first pass had an image, if there was one.
+    pub fn knows(&self, number: usize) -> bool {
+        self.budget.as_ref().is_none_or(|budget| budget.has(number))
     }
 
     /// Bits that a picture is likely to have with a step of 1.
     fn bits(&self, picture: &Expected) -> f64 {
-        self.factors[kind(picture.role)] * picture.difference
+        let known = self.budget.as_ref();
+        let known = known.and_then(|budget| budget.bits(picture.number, picture.role));
+        known.unwrap_or(self.factors[kind(picture.role)] * picture.difference)
     }
 
     /// The quantizer for the first of these pictures, which are in decoding order.
     pub fn choose(&mut self, pictures: &[Expected]) -> f64 {
-        if let Some((per_frame, per_second)) = self.target {
+        let first = pictures[0].number;
+        let budget = self.budget.as_mut();
+        if let Some(quantizer) = budget.and_then(|b| b.choose(first, self.spent, self.buffer)) {
+            self.quantizer = quantizer;
+        } else if let Some((per_frame, per_second)) = self.target {
             // With this step, the frames of the recent past and the near future
             // together have the bit rate.
             let ahead: f64 = pictures.iter().map(|picture| self.bits(picture)).sum();
@@ -198,6 +217,9 @@ impl Rate {
             self.history.0 * MEMORY + with_step_1,
             self.history.1 * MEMORY + 1.0,
         );
+        if let Some(budget) = &mut self.budget {
+            budget.add(picture.number, picture.role, quantizer, bits);
+        }
         self.spent += bits;
         self.frames += 1.0;
         if let Some(buffer) = &mut self.buffer {

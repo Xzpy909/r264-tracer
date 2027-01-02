@@ -233,7 +233,8 @@ blocks for intra prediction and motion, several reference frames, weighted predi
 fades, both transforms, CABAC and CAVLC, motion vectors in quarters of a sample and
 deblocking. It can aim for a constant quality or an average bit rate, and keep to a
 maximum bit rate. For that it looks ahead to find new scenes and the parts that later
-frames reuse. Still missing is speed. The
+frames reuse. In two passes, it reaches a bit rate with about the same quality
+everywhere. Still missing is speed. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
 
 It does not write MP4 or MKV files, but gives programs for them all they need: packets
@@ -247,8 +248,8 @@ ffmpeg -i clip.mp4 -pix_fmt yuv420p clip.y4m
 cargo run --release --features unstable-encoder --example encode -- clip.y4m clip.h264
 ```
 
-Options such as `--quality 28` or `--bitrate 2000` can follow. The start of the file
-lists them.
+Options such as `--quality 28` or `--bitrate 2000 --passes 2` can follow. The start of
+the file lists them.
 
 ## Tests
 

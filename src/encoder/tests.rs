@@ -54,9 +54,15 @@ fn encode(encoder: &mut Encoder, images: impl Iterator<Item = Vec<u8>>) -> Vec<P
 /// Encodes some images and checks what comes out of the decoder. Returns how many
 /// bytes they have.
 fn check(settings: &Settings, images: impl Iterator<Item = Vec<u8>>) -> usize {
-    let Settings { width, height, .. } = *settings;
-    let mut encoder = Encoder::new(settings.clone()).unwrap();
+    let packets = checked(Encoder::new(settings.clone()).unwrap(), images);
+    packets.iter().map(|packet| packet.data.len()).sum()
+}
+
+/// The same with an encoder that is ready. Returns the packets.
+fn checked(mut encoder: Encoder, images: impl Iterator<Item = Vec<u8>>) -> Vec<Packet> {
     let packets = encode(&mut encoder, images);
+    let settings = &encoder.settings;
+    let Settings { width, height, .. } = *settings;
     let mut decoder = Decoder::new();
     let mut frames: Vec<Frame> = Vec::new();
     for packet in &packets {
@@ -87,7 +93,7 @@ fn check(settings: &Settings, images: impl Iterator<Item = Vec<u8>>) -> usize {
             }
         }
     }
-    packets.iter().map(|packet| packet.data.len()).sum()
+    packets
 }
 
 #[test]
@@ -701,5 +707,151 @@ fn the_buffer_never_runs_empty() {
                 fill = (fill + f64::from(max.bits_per_second) / 25.0).min(max.buffer.into());
             }
         }
+    }
+}
+
+fn first_pass(settings: &Settings, images: impl Iterator<Item = Vec<u8>>) -> Analysis {
+    let mut pass = FirstPass::new(settings.clone()).unwrap();
+    for image in images {
+        let image = Image::from_i420(&image, settings.width, settings.height).unwrap();
+        pass.add(&image).unwrap();
+    }
+    pass.finish()
+}
+
+fn with_bit_rate(bits_per_second: u32) -> Settings {
+    let mut settings = Settings::new(160, 96);
+    settings.frame_rate = Some((25, 1));
+    settings.rate_control = RateControl::Bitrate(bits_per_second);
+    settings
+}
+
+/// Simple scenes and complex ones in turns.
+fn mixed_scenes() -> impl Iterator<Item = Vec<u8>> {
+    let simple = (0..50).map(|i| picture(160, 96, i / 10, 0));
+    simple
+        .chain(scenes(20, 60))
+        .chain((0..40).map(|i| picture(160, 96, i, 1)))
+}
+
+#[test]
+fn two_passes_reach_a_bit_rate() {
+    for bits_per_second in [150_000, 1_000_000] {
+        for lookahead in [0, 20] {
+            let mut settings = with_bit_rate(bits_per_second);
+            settings.lookahead = lookahead;
+            let analysis = first_pass(&settings, mixed_scenes());
+            assert_eq!(analysis.frames(), 150);
+            let encoder = Encoder::with_analysis(settings, &analysis).unwrap();
+            let packets = checked(encoder, mixed_scenes());
+            let bits: usize = packets.iter().map(|packet| packet.data.len() * 8).sum();
+            let wanted = bits_per_second as usize * 6;
+            // The patterns of some scenes need far less than the first pass finds, which
+            // has larger blocks only. Real videos come much closer.
+            assert!(
+                bits.abs_diff(wanted) < wanted / 5,
+                "{lookahead}: {bits} instead of {wanted} bits"
+            );
+        }
+    }
+}
+
+#[test]
+fn two_passes_keep_to_the_buffer() {
+    let mut settings = with_bit_rate(300_000);
+    let max = limit(400_000, 300_000);
+    settings.max_bitrate = Some(max);
+    let analysis = first_pass(&settings, mixed_scenes());
+    let encoder = Encoder::with_analysis(settings, &analysis).unwrap();
+    let mut fill = 0.9 * f64::from(max.buffer);
+    let mut bits = 0;
+    for packet in checked(encoder, mixed_scenes()) {
+        bits += packet.data.len() * 8;
+        fill -= 8.0 * packet.data.len() as f64;
+        assert!(fill >= 0.0, "at {}", packet.timestamp);
+        fill = (fill + f64::from(max.bits_per_second) / 25.0).min(max.buffer.into());
+    }
+    assert!(bits.abs_diff(1_800_000) < 180_000, "{bits} bits");
+}
+
+#[test]
+fn other_settings_in_the_second_pass() {
+    let settings = with_bit_rate(200_000);
+    let analysis = first_pass(&settings, mixed_scenes());
+    let error = |change: &dyn Fn(&mut Settings)| {
+        let mut settings = settings.clone();
+        change(&mut settings);
+        Encoder::with_analysis(settings, &analysis).err()
+    };
+    for change in [
+        (|s| s.width = 162) as fn(&mut Settings),
+        (|s| s.lookahead = 39),
+        (|s| s.b_frames = 2),
+        (|s| s.key_frame_interval = 249),
+    ] {
+        assert_eq!(error(&change), Some(EncodeError::OtherVideo));
+    }
+    let constant = RateControl::Quality(20.0);
+    let expected = Some(EncodeError::InvalidSetting("rate_control"));
+    assert_eq!(error(&|s| s.rate_control = constant), expected);
+    let mut wrong = settings.clone();
+    wrong.rate_control = constant;
+    assert_eq!(FirstPass::new(wrong).err(), expected);
+    // These may differ.
+    let mut settings = settings;
+    settings.rate_control = RateControl::Bitrate(400_000);
+    settings.profile = Profile::Main;
+    settings.reference_frames = 1;
+    let encoder = || Encoder::with_analysis(settings.clone(), &analysis).unwrap();
+    let packets = checked(encoder(), mixed_scenes());
+    let bits: usize = packets.iter().map(|packet| packet.data.len() * 8).sum();
+    assert!(bits.abs_diff(2_400_000) < 600_000, "{bits} bits");
+
+    // Another video, and a flush where the first pass had none, do no harm.
+    let mut other = encoder();
+    encode(&mut other, scenes(9, 70));
+    encode(&mut other, scenes(3, 80));
+    // But it must not be longer.
+    let image = picture(160, 96, 0, 0);
+    let image = Image::from_i420(&image, 160, 96).unwrap();
+    assert_eq!(other.encode(&image, 0), Err(EncodeError::OtherVideo));
+    let nothing = first_pass(&settings, std::iter::empty());
+    let mut encoder = Encoder::with_analysis(settings, &nothing).unwrap();
+    encoder.flush();
+    assert_eq!(encoder.encode(&image, 0), Err(EncodeError::OtherVideo));
+}
+
+#[test]
+fn an_analysis_can_be_stored() {
+    let settings = with_bit_rate(200_000);
+    let analysis = first_pass(&settings, mixed_scenes().take(30));
+    let text = analysis.to_string();
+    assert_eq!(text.parse(), Ok(analysis));
+    assert_eq!(
+        text.replace('\n', "\r\n")
+            .parse::<Analysis>()
+            .unwrap()
+            .frames(),
+        30
+    );
+    let lines: Vec<_> = text.lines().collect();
+    for missing in 0..lines.len() {
+        let mut lines = lines.clone();
+        lines.remove(missing);
+        let result = lines.join("\n").parse::<Analysis>();
+        assert_eq!(result, Err(EncodeError::InvalidAnalysis), "{missing}");
+    }
+    let changed = |from: &str, to: &str| text.replacen(from, to, 1).parse::<Analysis>();
+    for (from, to) in [
+        ("pass 1", "pass 2"),
+        ("key 0 ", "key 1 "),
+        ("key 0 ", "key 30 "),
+        ("key 0 ", "key -1 "),
+        ("key 0 ", "key 0 NaN "),
+        ("key 0 ", "key 0 52 "),
+        ("key", "i"),
+        ("size 160", "size"),
+    ] {
+        assert!(changed(from, to).is_err(), "{from} {to}");
     }
 }

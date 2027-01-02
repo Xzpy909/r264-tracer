@@ -11,6 +11,11 @@
 //!
 //! - `--quality 30` for smaller files than with the usual 23
 //! - `--bitrate 2000` for an average of 2000 kbit/s instead
+//! - `--passes 2` to go through the file twice for that, with about the same quality
+//!   everywhere
+//! - `--pass 1` and then `--pass 2` for the same with two calls, which also works with the
+//!   standard input. `--stats clip.txt` is the file that the first one writes instead of
+//!   the output
 //! - `--max-bitrate 4000:8000` for at most 4000 kbit/s with a buffer of 8000 kbit
 //! - `--quantizer 30` for the same quantizer everywhere
 //! - `--masking false` to treat smooth and noisy areas alike
@@ -31,14 +36,16 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use r264_tracer::ColourDescription;
-use r264_tracer::encoder::{Encoder, Image, MaxBitrate, Profile, RateControl, Settings};
+use r264_tracer::encoder::{
+    Analysis, Encoder, FirstPass, Image, MaxBitrate, Profile, RateControl, Settings,
+};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [input, output, options @ ..] = args.as_slice() else {
         eprintln!(
             "usage: encode <input.y4m> <output.h264> [--quality <0 to 51>] \
-             [--bitrate <kbit/s>] [--max-bitrate <kbit/s>[:<kbit>]] [--quantizer <0 to 51>] \
+             [--bitrate <kbit/s>] [--passes <1 or 2>] [--pass <1 or 2> --stats <file>] [--max-bitrate <kbit/s>[:<kbit>]] [--quantizer <0 to 51>] \
              [--masking <true or false>] [--lookahead <frames>] [--key-frames <interval>] \
              [--profile <baseline, main or high>] [--cabac <true or false>] \
              [--colours <n:n:n>] [--full-range <true or false>] [--sample-size <w:h>] \
@@ -55,12 +62,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn Error>> {
-    let mut input: Box<dyn BufRead> = match input {
+/// What to do in which pass.
+enum Passes {
+    One,
+    Both,
+    First,
+    Second,
+}
+
+fn open(input: &str) -> io::Result<Box<dyn BufRead>> {
+    Ok(match input {
         "-" => Box::new(io::stdin().lock()),
         path => Box::new(BufReader::new(File::open(path)?)),
-    };
+    })
+}
+
+fn encode(name: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut input = open(name)?;
     let mut settings = read_header(&mut input)?;
+    let mut passes = Passes::One;
+    let mut stats = None;
     for option in options.chunks(2) {
         match option {
             [name, value] if name == "--quantizer" => {
@@ -72,6 +93,11 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
             [name, value] if name == "--bitrate" => {
                 settings.rate_control = RateControl::Bitrate(kilobits(value)?);
             }
+            [name, value] if name == "--passes" && value == "1" => passes = Passes::One,
+            [name, value] if name == "--passes" && value == "2" => passes = Passes::Both,
+            [name, value] if name == "--pass" && value == "1" => passes = Passes::First,
+            [name, value] if name == "--pass" && value == "2" => passes = Passes::Second,
+            [name, value] if name == "--stats" => stats = Some(value),
             [name, value] if name == "--max-bitrate" => {
                 let (rate, buffer) = value.split_once(':').unwrap_or((value, value));
                 settings.max_bitrate = Some(MaxBitrate {
@@ -117,7 +143,27 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
     }
 
     let (width, height) = (settings.width, settings.height);
-    let mut encoder = Encoder::new(settings)?;
+    let stats = || stats.ok_or("--pass needs --stats");
+    let analysis = match passes {
+        Passes::One => None,
+        Passes::Both if name == "-" => return Err("--passes 2 needs a file".into()),
+        Passes::Both => {
+            let analysis = first_pass(&mut input, settings.clone())?;
+            input = open(name)?;
+            read_header(&mut input)?;
+            Some(analysis)
+        }
+        Passes::First => {
+            let path = stats()?;
+            let analysis = first_pass(&mut input, settings)?;
+            return Ok(std::fs::write(path, analysis.to_string())?);
+        }
+        Passes::Second => Some(std::fs::read_to_string(stats()?)?.parse()?),
+    };
+    let mut encoder = match &analysis {
+        None => Encoder::new(settings)?,
+        Some(analysis) => Encoder::with_analysis(settings, analysis)?,
+    };
     let mut out = BufWriter::new(File::create(output)?);
     let mut image = vec![0; width * height * 3 / 2];
     let (mut frames, mut size, mut time) = (0, 0, Duration::ZERO);
@@ -146,6 +192,29 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
         time.as_secs_f64() * 1000.0 / frames.max(1) as f64
     );
     Ok(())
+}
+
+/// Finds out how many bits the frames need.
+fn first_pass(input: &mut dyn BufRead, settings: Settings) -> Result<Analysis, Box<dyn Error>> {
+    let (width, height) = (settings.width, settings.height);
+    let mut pass = FirstPass::new(settings)?;
+    let mut image = vec![0; width * height * 3 / 2];
+    let mut time = Duration::ZERO;
+    while !read_line(input)?.is_empty() {
+        input.read_exact(&mut image)?;
+        let start = Instant::now();
+        pass.add(&Image::from_i420(&image, width, height)?)?;
+        time += start.elapsed();
+    }
+    let start = Instant::now();
+    let analysis = pass.finish();
+    time += start.elapsed();
+    eprintln!(
+        "first pass: {} frames, {:.1} ms per frame",
+        analysis.frames(),
+        time.as_secs_f64() * 1000.0 / analysis.frames().max(1) as f64
+    );
+    Ok(analysis)
 }
 
 /// Reads a number of kilobits.

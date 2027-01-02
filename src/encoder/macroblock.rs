@@ -70,6 +70,8 @@ pub(super) struct PictureCoder<'a> {
     pub level: Level,
     /// Whether the profile has the 8x8 transform.
     pub has_8x8: bool,
+    /// Whether only the size matters, and that only roughly.
+    pub is_fast: bool,
     /// How many motion vectors the last macroblock of a P slice has.
     pub vectors_before: usize,
 }
@@ -273,7 +275,8 @@ impl PictureCoder<'_> {
             (costs.map(|cost| cost + bits), whole)
         });
 
-        for shape in [3, 1, 2] {
+        let shapes: &[usize] = if self.is_fast { &[] } else { &[3, 1, 2] };
+        for &shape in shapes {
             let (parts, shape_of) = match shape {
                 3 => (
                     [0, 1, 2, 3].map(Partition::of_8x8).to_vec(),
