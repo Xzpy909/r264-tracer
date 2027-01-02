@@ -39,7 +39,10 @@ pub(super) enum Method {
     /// Only tries the four nearest places each time, and compares samples without a
     /// transform until the end.
     Quick,
-    /// The same for the small images of the lookahead, where motion is found first. It
+    /// The same, but the transform is missing at the end as well. The cost is then only
+    /// good for comparisons.
+    Simple,
+    /// Like the quick one for the small images of the lookahead, where motion is found first. It
     /// goes further, but not to quarters of a sample.
     Preview,
 }
@@ -124,7 +127,7 @@ impl<'a> Search<'a> {
         }
         // The others were near the last place as well.
         let is_new = |i: usize, last: usize| [0, 1, 5].contains(&((i + 6 - last) % 6));
-        if method != Method::Quick {
+        if !matches!(method, Method::Quick | Method::Simple) {
             self.walk(&HEXAGON, is_new, &mut best);
         }
         if method == Method::Thorough {
@@ -139,7 +142,11 @@ impl<'a> Search<'a> {
             _ => &[2, 1],
         };
         let ((x, y), cost) = best;
-        self.refine_quickly(((x * 4, y * 4), cost), distances)
+        let best = self.refine_quickly(((x * 4, y * 4), cost), distances);
+        match method {
+            Method::Simple => (vector(best.0), best.1),
+            _ => (vector(best.0), self.exact_cost(best.0)),
+        }
     }
 
     /// Tries the places around a vector at some distances in quarters of a sample,
@@ -154,11 +161,11 @@ impl<'a> Search<'a> {
     }
 
     /// The same in less time.
-    fn refine_quickly(&self, mut best: Best, distances: &[i32]) -> (MotionVector, u32) {
+    fn refine_quickly(&self, mut best: Best, distances: &[i32]) -> Best {
         for &distance in distances {
             self.try_around(&DIAMOND, distance, |place| self.cost(place), &mut best);
         }
-        (vector(best.0), self.exact_cost(best.0))
+        best
     }
 
     fn try_around(

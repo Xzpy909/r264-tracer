@@ -46,11 +46,14 @@ Quality and size
   --quantizer 0-51    The same quantizer everywhere, in place of a quality
   --masking true|false
                       Whether noisy areas may lose more. Default: true
+  --denoise true|false
+                      Whether frames that others depend on lose noise, which
+                      makes noisy videos smaller. Default: true
 
 Frames
   --key-frames NUMBER The most frames from one key frame to the next. Players can
                       start at these. Default: 250
-  --b-frames 0-16     The most B-frames in a row. Default: 3
+  --b-frames 0-16     The most B-frames in a row. Default: 7
   --references 1-16   How many other frames one can be predicted from. Default: 3
   --lookahead 0-250   How many frames it looks ahead. Default: 40
   --threads NUMBER    Default: one for each core
@@ -216,6 +219,7 @@ fn set(settings: &mut Settings, option: &str, value: &str) -> Result<(), Box<dyn
         }
         "--lookahead" => settings.lookahead = value.parse()?,
         "--masking" => settings.masking = value.parse()?,
+        "--denoise" => settings.denoise = value.parse()?,
         "--key-frames" => settings.key_frame_interval = value.parse()?,
         "--references" => settings.reference_frames = value.parse()?,
         "--b-frames" => settings.b_frames = value.parse()?,

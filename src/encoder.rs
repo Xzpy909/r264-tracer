@@ -39,6 +39,7 @@ mod approximate;
 mod bits;
 mod cabac;
 mod cavlc;
+mod clean;
 mod cost;
 mod count;
 mod effort;
@@ -47,6 +48,7 @@ mod headers;
 mod in_order;
 mod interpolated;
 mod job;
+mod keep;
 mod lookahead;
 mod passes;
 mod planner;
@@ -78,13 +80,15 @@ use crate::shared::{SharedPicture, View};
 use crate::slice::SliceHeader;
 use crate::slice_context::SliceContext;
 use crate::sps::{ColourDescription, Sps};
+use approximate::exp2;
 use bits::write_nal;
 use cabac::CabacEncoder;
 use cavlc::CavlcEncoder;
+use clean::clean;
 use effort::{EFFORTS, Effort};
 use finish::{Finisher, Margins};
 use headers::{Headers, PPS_HEADER, SPS_HEADER, SliceKind, SliceStart};
-use lookahead::{Lookahead, Role};
+use lookahead::{Hints, Lookahead, Role};
 use passes::Measured;
 pub use passes::{Analysis, FirstPass};
 use planner::{Arrived, Background, Planned, Planner};
@@ -252,6 +256,11 @@ pub struct Settings {
     /// Whether smooth areas get more bits and noisy ones fewer, because errors are
     /// harder to see there. [`RateControl::Quantizer`] does without.
     pub masking: bool,
+    /// Whether to take noise out of frames that others are predicted from. Each of those has
+    /// other noise, so this makes files smaller that are noisy. What does not look like noise
+    /// stays, but film grain gets weaker. It needs a [`Settings::lookahead`] to know where
+    /// things move, and [`RateControl::Quantizer`] does without.
+    pub denoise: bool,
     /// After how many frames at most the next key frame comes, which is where players
     /// can start. 1 makes every frame one.
     pub key_frame_interval: u32,
@@ -261,12 +270,13 @@ pub struct Settings {
     pub reference_frames: u8,
     /// How many B-frames there are at most between two other frames, 0 to 16. They can be
     /// predicted from both sides, which makes files smaller, but the encoder has to
-    /// wait for the frame after them. Very large pictures have none, because decoders
-    /// do not have room for two references.
+    /// wait for the frame after them. With a [`Settings::lookahead`], there are fewer where
+    /// that is better. Very large pictures have none, because decoders do not have room for
+    /// two references.
     pub b_frames: u8,
     /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. The
     /// usual 2 takes less than half as long as 0, and makes files 4% larger at the same
-    /// quality. The fastest takes about a third of that, and files are another 23% larger.
+    /// quality. The fastest takes about a third of that, and files are another 22% larger.
     pub speed: u8,
     /// How many threads to use at most, by default one for each core of the processor. With
     /// 1, only the one that calls does all the work. The stream does not depend on this, but
@@ -294,9 +304,10 @@ impl Settings {
             max_bitrate: None,
             lookahead: 40,
             masking: true,
+            denoise: true,
             key_frame_interval: 250,
             reference_frames: 3,
-            b_frames: 3,
+            b_frames: 7,
             speed: 2,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
         }
@@ -556,7 +567,11 @@ impl Encoder {
             effort.compares_groups,
         );
         let needed = usize::from(settings.lookahead).max(headers.b_frames);
-        let planner = Planner::new(lookahead, needed, settings.key_frame_interval);
+        let cleans = match settings.denoise && settings.lookahead > 0 && !settings.is_even() {
+            true => effort.cleans,
+            false => &[],
+        };
+        let planner = Planner::new(lookahead, needed, settings.key_frame_interval, cleans);
         // The next group of pictures is planned while the last one is encoded.
         let delay = match threads > 1 && settings.lookahead > 0 {
             true => headers.b_frames + 1,
@@ -664,6 +679,17 @@ impl Encoder {
         })
     }
 
+    /// The samples of a picture, with less noise if others are predicted from it.
+    fn clean(&self, planned: &Planned, quantizer: f64) -> Arc<[Vec<u8>; 3]> {
+        if planned.others.is_empty() {
+            return planned.planes.clone();
+        }
+        let size = [self.settings.width, self.settings.height].map(|size| size.div_ceil(16));
+        let step = 0.625 * exp2(quantizer as f32 / 6.0);
+        let pool = self.pool.as_ref();
+        clean(&planned.planes, &planned.others, size.into(), step, pool)
+    }
+
     /// Encodes a picture and adds its packet.
     fn picture(&mut self, planned: &Planned) {
         let &Planned {
@@ -677,6 +703,8 @@ impl Encoder {
             self.kept.clear();
             self.frame_number = 0;
         }
+        let mut quantizer = self.rate.choose(expected);
+        let source = self.clean(planned, quantizer);
         let sides = self.sides(order);
         let kind = match role {
             Role::Key => SliceKind::Key {
@@ -690,8 +718,7 @@ impl Encoder {
                 SliceKind::P {
                     references: sides[0].len() as u32,
                     first: self.changed_order(&sides[0]),
-                    weights: has_weights
-                        .then(|| choose_weights(&planned.planes, &brightness, references)),
+                    weights: has_weights.then(|| choose_weights(&source, &brightness, references)),
                 }
             }
             Role::B | Role::BReference => SliceKind::B {
@@ -720,7 +747,6 @@ impl Encoder {
             has_cabac: self.headers.has_cabac,
         };
 
-        let mut quantizer = self.rate.choose(expected);
         let mut tries = 0;
         let (data, (shared, margins)) = loop {
             let base = quantizer as f32 + role_offset(role);
@@ -738,7 +764,8 @@ impl Encoder {
                 write_nal(&mut data, format, SPS_HEADER, &self.headers.sps);
                 write_nal(&mut data, format, PPS_HEADER, &self.headers.pps);
             }
-            let result = self.slice(planned, &start, &qps, &lists, &mut data);
+            let hints = &planned.hints;
+            let result = self.slice((&source, hints), &start, &qps, &lists, &mut data);
             let bits = data.len() * 8;
             match self.rate.retry(expected, quantizer, bits, tries) {
                 Some(coarser) => quantizer = coarser,
@@ -815,7 +842,7 @@ impl Encoder {
     /// the decoder will make of it, with margins if others can be predicted from it.
     fn slice(
         &self,
-        planned: &Planned,
+        (source, hints): (&Arc<[Vec<u8>; 3]>, &Hints),
         start: &SliceStart,
         qps: &Arc<[u8]>,
         lists: &[Vec<Origin>; 2],
@@ -852,7 +879,7 @@ impl Encoder {
                 sps: self.sps_of_two_rows.clone(),
                 header: header.clone(),
                 started,
-                source: planned.planes.clone(),
+                source: source.clone(),
                 context: context.clone(),
                 references: lists.clone(),
                 qps: qps.clone(),
@@ -862,7 +889,7 @@ impl Encoder {
                 has_8x8,
                 has_cabac: self.headers.has_cabac,
                 effort: self.effort,
-                hints: planned.hints.clone(),
+                hints: hints.clone(),
                 raw: raw.clone(),
             });
             let writer = start.write();

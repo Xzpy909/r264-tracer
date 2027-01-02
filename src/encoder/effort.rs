@@ -1,5 +1,7 @@
 //! How much time the encoder takes to make streams small.
 
+use super::lookahead::Role;
+
 /// What the search for the best way to code a picture looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Effort {
@@ -18,6 +20,9 @@ pub(super) struct Effort {
     pub has_intra_4x4: bool,
     /// Whether the places of P-frames come from a comparison of all possible ones.
     pub compares_groups: bool,
+    /// The pictures that lose their noise. Not those with [`Role::BReference`] that only have
+    /// B-frames next to them, because that does not help.
+    pub cleans: &'static [Role],
     /// If this is there, levels and macroblocks are chosen by what they really cost, and not
     /// by estimates.
     pub exact: Option<Exact>,
@@ -62,6 +67,7 @@ pub(super) const EFFORTS: [Effort; 6] = {
         divides: true,
         has_intra_4x4: true,
         compares_groups: true,
+        cleans: &[Role::Key, Role::P, Role::BReference],
         exact: Some(Exact {
             within: 125,
             intra_within: 250,
@@ -109,6 +115,7 @@ pub(super) const EFFORTS: [Effort; 6] = {
     let faster = Effort {
         shapes: &[],
         compares_groups: false,
+        cleans: &[Role::Key, Role::P],
         ..fast
     };
     let fastest = Effort {

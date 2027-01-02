@@ -6,7 +6,8 @@
 //! not need each other, and any thread can go on with them. What comes out does not depend
 //! on the number of threads.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::finish::Finisher;
@@ -105,4 +106,38 @@ pub(super) fn run(
     // bug, this fails as well.
     let results = written.recv().ok().zip(finished.recv().ok());
     results.expect("a thread of the encoder has failed")
+}
+
+/// Does something for each number below `count`. Returns the results in order.
+pub(super) fn for_each<T: Send + 'static>(
+    count: usize,
+    pool: Option<&Pool<Task>>,
+    work: impl Fn(usize) -> T + Send + Sync + 'static,
+) -> Vec<T> {
+    let (sender, receiver) = mpsc::channel();
+    let shared = Arc::new((AtomicUsize::new(0), work));
+    let run = move |sender: Sender<(usize, T)>| {
+        let (next, work) = &*shared;
+        loop {
+            let number = next.fetch_add(1, Ordering::Relaxed);
+            if number >= count {
+                return;
+            }
+            // Nobody needs it if another thread has failed.
+            let _ = sender.send((number, work(number)));
+        }
+    };
+    if let Some(pool) = pool {
+        for _ in 1..count.min(pool.size() + 1) {
+            let (run, sender) = (run.clone(), sender.clone());
+            pool.submit(Box::new(move || run(sender)));
+        }
+    }
+    run(sender);
+    let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    for _ in 0..count {
+        let (number, result) = receiver.recv().expect("a thread of the encoder has failed");
+        results[number] = Some(result);
+    }
+    results.into_iter().flatten().collect()
 }

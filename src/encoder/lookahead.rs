@@ -56,15 +56,31 @@ pub(super) struct Step {
     sides: [usize; 2],
 }
 
-/// What the cost of a picture counts for choosing the places of P-frames. B-frames get a
-/// coarser quantizer, and with fewer P-frames more bits are left for each. Without this
-/// there are too few of them.
-fn favour(role: Role) -> f64 {
-    match role {
-        Role::Key | Role::P => 1.0,
-        Role::BReference => 0.2,
-        Role::B => 0.1,
+impl Step {
+    /// How far away those are at most.
+    pub fn reach(&self) -> usize {
+        let [before, after] = self.sides.map(|side| side.abs_diff(self.index));
+        before.max(after)
     }
+}
+
+/// What the cost of a picture counts for choosing the places of P-frames, in a group between
+/// two of them. B-frames get a coarser quantizer, and with fewer P-frames more bits are left for
+/// each. Without this there are too few of them.
+fn favour(step: &Step, group: [usize; 2]) -> f64 {
+    match step.role {
+        Role::Key | Role::P => 1.0,
+        // Far from both of them, it has nearly as many bits as a P-frame.
+        Role::BReference if step.sides == group && group[1] - group[0] > 4 => 0.8,
+        Role::BReference => 0.5,
+        Role::B => 0.2,
+    }
+}
+
+/// Whether all B-frames in a group of this length are close to what they are predicted from.
+/// Others are only good for what is left at the end.
+fn is_regular(length: usize) -> bool {
+    length.is_power_of_two() || length == 3
 }
 
 /// If a P-frame has this much left of the cost of intra prediction, the picture before may
@@ -287,7 +303,7 @@ impl Lookahead {
     }
 
     /// How each block of an image moved from another one.
-    fn motions(&mut self, index: usize, other: usize) -> Arc<Motions> {
+    pub fn motions(&mut self, index: usize, other: usize) -> Arc<Motions> {
         let distance = other as isize - index as isize;
         if let Some(motions) = self.previews[index].motions.get(&distance) {
             return motions.clone();
@@ -300,11 +316,13 @@ impl Lookahead {
         // Everything can move at once, and further than the search would find.
         let [x, y] = [0, 1].map(|i| shift(&preview.profiles[i], &from.profiles[i]));
         let whole = MotionVector { x: 4 * x, y: 4 * y };
-        // Most things go on in the same direction.
-        let nearer = preview.motions.get(&(distance - distance.signum()));
-        let opposite = preview.motions.get(&-distance);
+        // The motion to the last image on the way for which it is known.
         let steps = distance.abs() as i32;
-        let longer = |value: i16| (i32::from(value) * steps / (steps - 1).max(1)) as i16;
+        let nearer = (1..steps).rev().find_map(|nearer| {
+            let motions = preview.motions.get(&(nearer as isize * distance.signum()));
+            Some((motions?, nearer))
+        });
+        let opposite = preview.motions.get(&-distance);
         let mut motions: Motions = Vec::with_capacity(self.width * self.height);
         for (i, (x, y)) in self.blocks().enumerate() {
             let left = (x > 0).then(|| motions[i - 1].0);
@@ -325,9 +343,14 @@ impl Lookahead {
                 },
             );
             search.weights = weights.as_ref();
-            let nearer = nearer.map(|motions| MotionVector {
-                x: longer(motions[i].0.x),
-                y: longer(motions[i].0.y),
+            // Most things go on in the same direction.
+            let nearer = nearer.map(|(motions, nearer)| {
+                let longer = |value: i16| (i32::from(value) * steps / nearer) as i16;
+                let MotionVector { x, y } = motions[i].0;
+                MotionVector {
+                    x: longer(x),
+                    y: longer(y),
+                }
             });
             let opposite = opposite.map(|motions| MotionVector {
                 x: -motions[i].0.x,
@@ -542,7 +565,7 @@ impl Lookahead {
         let steps = steps(before, after, self.levels).into_iter();
         let costs = steps.map(|step| {
             let costs = self.costs(step.index, step.sides);
-            costs.sum as f64 * favour(step.role)
+            costs.sum as f64 * favour(&step, [before, after])
         });
         costs.sum()
     }
@@ -572,11 +595,14 @@ impl Lookahead {
         let mut best = vec![(0.0, 0)];
         for last in 1..end {
             let mut lowest = (f64::MAX, 0);
-            let first = last.saturating_sub(self.b_frames + 1);
-            for (before, &(cost_before, _)) in best.iter().enumerate().skip(first) {
-                let cost = cost_before + self.group_cost(before, last);
-                if cost <= lowest.0 {
-                    lowest = (cost, before);
+            // The motion since images further away is easier to find after that since the others.
+            for length in 1..=last.min(self.b_frames + 1) {
+                if is_regular(length) || last + 1 == end {
+                    let before = last - length;
+                    let cost = best[before].0 + self.group_cost(before, last);
+                    if cost < lowest.0 {
+                        lowest = (cost, before);
+                    }
                 }
             }
             best.push(lowest);
