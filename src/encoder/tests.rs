@@ -106,6 +106,7 @@ fn the_decoder_gets_the_same_pictures() {
                 settings.key_frame_interval = 5;
                 settings.reference_frames = 1 + quantizer % 4;
                 settings.b_frames = quantizer % 5;
+                settings.speed = (quantizer + noise as u8 / 12) % (Settings::MAX_SPEED + 1);
                 let images = (0..8).map(|i| picture(width, height, i, noise));
                 check(&settings, images);
             }
@@ -132,6 +133,7 @@ fn b_frames_in_all_numbers() {
             settings.reference_frames = reference_frames;
             settings.key_frame_interval = 41;
             settings.lookahead = [0, 7, 30][b_frames as usize % 3];
+            settings.speed = (b_frames + reference_frames) % (Settings::MAX_SPEED + 1);
             check(&settings, (0..60).map(|i| picture(48, 32, i, 3)));
         }
     }
@@ -176,6 +178,7 @@ fn all_kinds_of_macroblocks_are_used() {
         let mut settings = Settings::new(320, 176);
         settings.b_frames = b_frames;
         settings.lookahead = 0;
+        settings.speed = 0;
         let mut encoder = Encoder::new(settings).unwrap();
         encode(&mut encoder, (0..9).map(|i| picture(320, 176, i, noise)));
         for (number, view) in &encoder.results {
@@ -561,6 +564,7 @@ fn wrong_settings_and_images() {
         (|s| s.reference_frames = 0, "reference_frames"),
         (|s| s.reference_frames = 17, "reference_frames"),
         (|s| s.b_frames = 17, "b_frames"),
+        (|s| s.speed = Settings::MAX_SPEED + 1, "speed"),
         (
             |s| s.sample_aspect_ratio = Some((1, 0)),
             "sample_aspect_ratio",
@@ -624,6 +628,32 @@ fn padding_is_left_out() {
         encoder.next_packet().unwrap()
     });
     assert_eq!(packets[0], packets[1]);
+}
+
+#[test]
+fn fast_motion_of_everything_is_found() {
+    let (width, height) = (320, 176);
+    // Squares of random brightness.
+    let sample = |x: usize, y: usize| {
+        let random = (x / 9 * 1_664_525 + y / 7 * 91).wrapping_mul(1_013_904_223) >> 7;
+        random as u8 / 2 + 60
+    };
+    for (x, y) in [(50, 0), (0, 30), (44, 20)] {
+        let size = |frames: usize| {
+            let images = (0..frames).map(|i| {
+                let luma = (0..width * height).map(|at| {
+                    let (column, row) = (at % width, at / width);
+                    sample(column + i * x, row + i * y)
+                });
+                luma.chain(std::iter::repeat_n(128, width * height / 2))
+                    .collect()
+            });
+            check(&Settings::new(width, height), images)
+        };
+        let (one, all) = (size(1), size(9));
+        // A part of each image is new.
+        assert!(all < 3 * one, "{x}, {y}: {all} and {one} bytes");
+    }
 }
 
 /// Scenes of some frames that have little in common.
@@ -726,12 +756,12 @@ fn with_bit_rate(bits_per_second: u32) -> Settings {
     settings
 }
 
-/// Simple scenes and complex ones in turns.
+/// Simple scenes and complex ones in turns. Without noise, the patterns would need far less
+/// than the first pass finds, which does not divide macroblocks.
 fn mixed_scenes() -> impl Iterator<Item = Vec<u8>> {
-    let simple = (0..50).map(|i| picture(160, 96, i / 10, 0));
-    simple
-        .chain(scenes(20, 60))
-        .chain((0..40).map(|i| picture(160, 96, i, 1)))
+    let simple = (0..50).map(|i| picture(160, 96, i / 10, 1));
+    let complex = (0..40).map(|i| picture(160, 96, i, 3));
+    simple.chain(scenes(20, 60)).chain(complex)
 }
 
 #[test]
@@ -746,8 +776,7 @@ fn two_passes_reach_a_bit_rate() {
             let packets = checked(encoder, mixed_scenes());
             let bits: usize = packets.iter().map(|packet| packet.data.len() * 8).sum();
             let wanted = bits_per_second as usize * 6;
-            // The patterns of some scenes need far less than the first pass finds, which
-            // has larger blocks only. Real videos come much closer.
+            // Real videos come much closer.
             assert!(
                 bits.abs_diff(wanted) < wanted / 5,
                 "{lookahead}: {bits} instead of {wanted} bits"
@@ -802,8 +831,16 @@ fn other_settings_in_the_second_pass() {
     settings.rate_control = RateControl::Bitrate(400_000);
     settings.profile = Profile::Main;
     settings.reference_frames = 1;
+    settings.speed = 0;
     let encoder = || Encoder::with_analysis(settings.clone(), &analysis).unwrap();
     let packets = checked(encoder(), mixed_scenes());
+    // The frames still have the same roles.
+    let roles = analysis.roles();
+    for packet in &packets {
+        let role = roles[packet.timestamp as usize];
+        assert_eq!(packet.is_key_frame, role == Role::Key);
+        assert_eq!(packet.is_discardable, role == Role::B);
+    }
     let bits: usize = packets.iter().map(|packet| packet.data.len() * 8).sum();
     assert!(bits.abs_diff(2_400_000) < 600_000, "{bits} bits");
 

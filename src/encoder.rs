@@ -35,11 +35,14 @@
 //! # }
 //! ```
 
+mod approximate;
 mod bits;
 mod cabac;
 mod cavlc;
 mod cost;
+mod effort;
 mod headers;
+mod interpolated;
 mod lookahead;
 mod macroblock;
 mod passes;
@@ -49,6 +52,7 @@ mod search;
 mod syntax;
 #[cfg(test)]
 mod tests;
+mod transform;
 mod weights;
 
 use std::collections::VecDeque;
@@ -70,9 +74,11 @@ use crate::sps::{ColourDescription, Sps};
 use bits::write_nal;
 use cabac::CabacEncoder;
 use cavlc::CavlcEncoder;
+use effort::{EFFORTS, Effort};
 use headers::{Headers, PPS_HEADER, SPS_HEADER, SliceKind, SliceStart};
-use lookahead::{Lookahead, Plan, Role};
-use macroblock::PictureCoder;
+use interpolated::{Chroma, Interpolated};
+use lookahead::{Hints, Lookahead, Plan, Role};
+use macroblock::{Origin, PictureCoder};
 use passes::Measured;
 pub use passes::{Analysis, FirstPass};
 use quantize::{Quantizer, all_quantizers};
@@ -249,9 +255,16 @@ pub struct Settings {
     /// wait for the frame after them. Very large pictures have none, because decoders
     /// do not have room for two references.
     pub b_frames: u8,
+    /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. That
+    /// takes a quarter to a half of the time, and makes files about 3% larger at the same
+    /// quality.
+    pub speed: u8,
 }
 
 impl Settings {
+    /// The fastest [`Settings::speed`].
+    pub const MAX_SPEED: u8 = EFFORTS.len() as u8 - 1;
+
     /// The usual settings for a size in luma samples.
     pub fn new(width: usize, height: usize) -> Settings {
         Settings {
@@ -271,6 +284,7 @@ impl Settings {
             key_frame_interval: 250,
             reference_frames: 3,
             b_frames: 3,
+            speed: 2,
         }
     }
 
@@ -319,6 +333,9 @@ impl Settings {
         }
         if self.b_frames > 16 {
             return Err(EncodeError::InvalidSetting("b_frames"));
+        }
+        if self.speed > Settings::MAX_SPEED {
+            return Err(EncodeError::InvalidSetting("speed"));
         }
         Ok(())
     }
@@ -450,8 +467,7 @@ struct Waiting {
 
 /// A picture that later ones can be predicted from.
 struct Kept {
-    /// As the decoder will have it.
-    reference: Reference,
+    origin: Origin,
     /// See [`SliceStart::frame_number`].
     frame_number: u32,
     /// Of the image it was made from.
@@ -493,8 +509,11 @@ pub struct Encoder {
     next_id: u32,
     packets: VecDeque<Packet>,
     decoding_times: DecodingTimes,
+    effort: Effort,
     /// What a first pass has found out so far.
     measured: Option<Vec<Measured>>,
+    /// For the second pass.
+    roles: Option<Vec<Role>>,
     /// All pictures as they should come out of the decoder, by their timestamps.
     #[cfg(test)]
     results: std::collections::HashMap<i64, View>,
@@ -517,15 +536,16 @@ impl Encoder {
         let sps = Sps::parse(&headers.sps).expect("the encoder writes valid headers");
         let pps = Pps::parse(&headers.pps, |_| 1).expect("the encoder writes valid headers");
         let scale = LevelScale::new(None, None, false);
+        let effort = EFFORTS[usize::from(settings.speed)];
         Ok(Encoder {
             quantizers: all_quantizers(&scale),
             rate: Rate::new(&settings),
             lookahead: Lookahead::new(
                 (settings.width.div_ceil(16), settings.height.div_ceil(16)),
-                sps.format(),
                 headers.b_frames,
                 headers.b_levels,
                 settings.lookahead > 0,
+                effort.compares_groups,
             ),
             settings,
             headers,
@@ -543,7 +563,9 @@ impl Encoder {
             next_id: 0,
             packets: VecDeque::new(),
             decoding_times: DecodingTimes::default(),
+            effort,
             measured: None,
+            roles: None,
             #[cfg(test)]
             results: Default::default(),
         })
@@ -558,6 +580,7 @@ impl Encoder {
         let rate = Rate::with_analysis(&settings, analysis)?;
         let mut encoder = Encoder::new(settings)?;
         encoder.rate = rate;
+        encoder.roles = Some(analysis.roles());
         Ok(encoder)
     }
 
@@ -579,7 +602,8 @@ impl Encoder {
         let planes = image.to_macroblocks(width, height)?;
         let brightness = Brightness::of(&planes);
         let masks = self.settings.masking && !self.is_even();
-        self.lookahead.push(&planes, brightness, masks);
+        let role = self.roles.as_ref().map(|roles| roles[self.total]);
+        self.lookahead.push(&planes, brightness, masks, role);
         self.waiting.push_back(Waiting {
             planes,
             brightness,
@@ -675,9 +699,9 @@ impl Encoder {
         [false, true].map(|is_after| {
             let kept = self.kept.iter();
             let mut side: Vec<&Kept> = kept
-                .filter(|kept| (kept.reference.poc > order) == is_after)
+                .filter(|kept| (kept.origin.reference.poc > order) == is_after)
                 .collect();
-            side.sort_by_key(|kept| kept.reference.poc.abs_diff(order));
+            side.sort_by_key(|kept| kept.origin.reference.poc.abs_diff(order));
             side.truncate(most);
             side
         })
@@ -702,7 +726,8 @@ impl Encoder {
             },
             Role::P => {
                 let references = sides[0].iter();
-                let references = references.map(|kept| (&kept.reference.view, &kept.brightness));
+                let references =
+                    references.map(|kept| (&kept.origin.reference.view, &kept.brightness));
                 let has_weights = self.settings.profile != Profile::Baseline;
                 SliceKind::P {
                     references: sides[0].len() as u32,
@@ -717,14 +742,14 @@ impl Encoder {
         };
         let lists = match role {
             Role::Key => Default::default(),
-            _ => sides.map(|side| side.iter().map(|kept| kept.reference.clone()).collect()),
+            _ => sides.map(|side| side.iter().map(|kept| kept.origin.clone()).collect()),
         };
         // Decoders make room by dropping the picture that they decoded first. It is
         // better to drop the one that was shown first.
         let mut dropped = None;
         if role != Role::B && self.kept.len() == self.headers.kept as usize {
             let places = 0..self.kept.len();
-            dropped = places.min_by_key(|&place| self.kept[place].reference.poc);
+            dropped = places.min_by_key(|&place| self.kept[place].origin.reference.poc);
         }
         let mut start = SliceStart {
             kind,
@@ -765,7 +790,8 @@ impl Encoder {
                 write_nal(&mut data, format, SPS_HEADER, &self.headers.sps);
                 write_nal(&mut data, format, PPS_HEADER, &self.headers.pps);
             }
-            let shared = self.slice(&image.planes, &start, &qps, &lists, &mut data);
+            let hints = &plan.hints[step];
+            let shared = self.slice(&image.planes, &start, &qps, &lists, hints, &mut data);
             let bits = data.len() * 8;
             match self.rate.retry(&expected, quantizer, bits, tries) {
                 Some(coarser) => quantizer = coarser,
@@ -801,17 +827,25 @@ impl Encoder {
         if let Some(place) = dropped {
             self.kept.remove(place);
         }
+        let (width, height) = (shared.width, shared.height);
+        let luma = Interpolated::new(shared.samples(0, 0), width, height);
+        let chroma =
+            [1, 2].map(|plane| Chroma::new(shared.samples(plane, 0), width / 2, height / 2));
         self.kept.push(Kept {
-            reference: Reference {
-                id: self.next_id,
-                view: View::whole(shared),
-                parity: None,
-                fields: None,
-                poc: order,
-                field_pocs: [order; 2],
-                is_long_term: false,
-                is_other_view: false,
-                damage: Damage::NONE,
+            origin: Origin {
+                reference: Reference {
+                    id: self.next_id,
+                    view: View::whole(shared),
+                    parity: None,
+                    fields: None,
+                    poc: order,
+                    field_pocs: [order; 2],
+                    is_long_term: false,
+                    is_other_view: false,
+                    damage: Damage::NONE,
+                },
+                luma: Arc::new(luma),
+                chroma: Arc::new(chroma),
             },
             frame_number: self.frame_number,
             brightness,
@@ -842,7 +876,8 @@ impl Encoder {
         source: &[Vec<u8>; 3],
         start: &SliceStart,
         qps: &[u8],
-        lists: &[Vec<Reference>; 2],
+        lists: &[Vec<Origin>; 2],
+        hints: &Hints,
         data: &mut Vec<u8>,
     ) -> Arc<SharedPicture> {
         // The decoder's view of the picture, which deblocking needs.
@@ -856,7 +891,12 @@ impl Encoder {
             top: order,
             bottom: order,
         };
-        let references = [0, 1].map(|list: usize| lists[list].iter().cloned().map(Some).collect());
+        let references = [0, 1].map(|list: usize| {
+            let origins = lists[list].iter();
+            origins
+                .map(|origin| Some(origin.reference.clone()))
+                .collect()
+        });
         let context = SliceContext::new(&self.sps, &self.pps, &header, references, order_count);
         let started = (order_count, trust);
         let mut picture = Picture::new(self.sps.clone(), header.clone(), started, false);
@@ -891,7 +931,8 @@ impl Encoder {
             scale: &self.scale,
             level: self.headers.level,
             has_8x8,
-            is_fast: self.measured.is_some(),
+            effort: self.effort,
+            hints,
             vectors_before: 0,
         };
         coder.run();

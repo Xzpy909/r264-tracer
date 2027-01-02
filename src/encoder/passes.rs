@@ -9,6 +9,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use super::effort::Effort;
 use super::lookahead::Role;
 use super::rate::{LARGEST, RESERVE, kind, step};
 use super::{EncodeError, Encoder, Image, RateControl, Settings};
@@ -79,6 +80,15 @@ impl Analysis {
     /// How many frames the video has.
     pub fn frames(&self) -> usize {
         self.frames.len()
+    }
+
+    /// The role of each image.
+    pub(super) fn roles(&self) -> Vec<Role> {
+        let mut roles = vec![Role::P; self.frames.len()];
+        for frame in &self.frames {
+            roles[frame.number] = frame.role;
+        }
+        roles
     }
 }
 
@@ -215,6 +225,7 @@ pub struct FirstPass {
 impl FirstPass {
     /// Prepares for a video. The settings need [`RateControl::Bitrate`], and should be those
     /// of the second pass. The result is best if the bit rate is about the same.
+    /// [`Settings::speed`] hardly matters here.
     pub fn new(settings: Settings) -> Result<FirstPass, EncodeError> {
         // Mistakes should not show up only in the second pass.
         settings.check()?;
@@ -223,10 +234,10 @@ impl FirstPass {
         }
         let structure = Structure::of(&settings);
         let mut encoder = Encoder::new(Settings {
-            reference_frames: 1,
             max_bitrate: None,
             ..settings
         })?;
+        encoder.effort = Effort::ROUGH;
         encoder.measured = Some(Vec::new());
         Ok(FirstPass { encoder, structure })
     }

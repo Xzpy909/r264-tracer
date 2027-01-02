@@ -60,7 +60,7 @@ fn ffmpeg_decodes_the_same() {
         let video = ffmpeg(&["-f", "lavfi", "-i", source, "-frames:v", &frames], &dir);
         let size = width * height * 3 / 2;
         assert_eq!(video.len(), FRAMES * size);
-        for quantizer in QUANTIZERS {
+        for (i, quantizer) in QUANTIZERS.into_iter().enumerate() {
             let mut settings = Settings::new(width, height);
             // All the same in every third stream.
             settings.rate_control = match quantizer % 3 {
@@ -69,6 +69,8 @@ fn ffmpeg_decodes_the_same() {
             };
             settings.lookahead = quantizer.into();
             settings.key_frame_interval = 14;
+            // All of them, and in another order for each source.
+            settings.speed = ((i + height / 16) % (usize::from(Settings::MAX_SPEED) + 1)) as u8;
             // 0 to 7, and different ones for each source.
             settings.b_frames = ((usize::from(quantizer) + width / 16) % 8) as u8;
             // Each source has all of these.

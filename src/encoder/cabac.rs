@@ -215,7 +215,7 @@ impl CabacEncoder {
     /// `residual_block_cabac()` in frame macroblocks. `category` is `ctxBlockCat`
     /// and `increment` belongs to `coded_block_flag`. 8x8 blocks have no such flag,
     /// and need a level.
-    pub fn residual_block(&mut self, category: usize, increment: Option<usize>, levels: &[i32]) {
+    pub fn residual_block(&mut self, category: usize, increment: Option<usize>, levels: &[i16]) {
         let last = levels.iter().rposition(|&level| level != 0);
         if let Some(increment) = increment {
             self.decision(CODED[0][category] + increment, last.is_some());
@@ -238,7 +238,7 @@ impl CabacEncoder {
         let max_above_one = if category == CHROMA_DC { 3 } else { 4 };
         let (mut ones, mut above_one) = (0, 0);
         for &level in levels[..=last].iter().rev().filter(|&&level| level != 0) {
-            let magnitude = level.unsigned_abs();
+            let magnitude = u32::from(level.unsigned_abs());
             let increment = if above_one > 0 { 0 } else { (1 + ones).min(4) };
             self.decision(first + increment, magnitude > 1);
             if magnitude > 1 {
@@ -321,10 +321,10 @@ mod tests {
             let largest = [1, 2, 20, 5000][next(4) as usize];
             let one_in = 1 + next(6);
             let mut level = || match next(one_in) {
-                0 => next(2 * largest + 1) as i32 - largest as i32,
+                0 => next(2 * largest + 1) as i16 - largest as i16,
                 _ => 0,
             };
-            let mut levels: Vec<i32> = (0..len).map(|_| level()).collect();
+            let mut levels: Vec<i16> = (0..len).map(|_| level()).collect();
             let increment = (category != LUMA_8X8).then_some(1);
             if increment.is_none() && levels.iter().all(|&level| level == 0) {
                 levels[63] = 1;
@@ -335,7 +335,7 @@ mod tests {
             encoder.motion_vector_difference(40, 0, 77);
             encoder.go_back(before);
             encoder.residual_block(category, increment, &levels);
-            encoder.motion_vector_difference(47, 2, levels[0]);
+            encoder.motion_vector_difference(47, 2, levels[0].into());
             blocks.push(levels);
         }
         encoder.terminate(true);
@@ -348,7 +348,8 @@ mod tests {
             decoder
                 .residual_block(0, i % 6, increment, false, range, &mut levels)
                 .unwrap();
-            assert_eq!(levels, *block);
+            let block: Vec<i32> = block.iter().copied().map(i32::from).collect();
+            assert_eq!(levels, block);
             assert_eq!(decoder.motion_vector_difference(47, 2), Ok(block[0]));
         }
         assert!(decoder.terminate());

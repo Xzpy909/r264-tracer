@@ -10,6 +10,7 @@
 //! More options can follow:
 //!
 //! - `--quality 30` for smaller files than with the usual 23
+//! - `--speed 4` for the fastest settings, or 0 for the smallest files
 //! - `--bitrate 2000` for an average of 2000 kbit/s instead
 //! - `--passes 2` to go through the file twice for that, with about the same quality
 //!   everywhere
@@ -26,7 +27,7 @@
 //! - `--colours 1:1:1` to tell primaries, transfer function and matrix, here BT.709
 //! - `--full-range true` if black is 0 and white is 255
 //! - `--sample-size 64:45` for pixels that are wider than high, unless the file tells
-//! - `--references 1` and `--b-frames 0`, which are faster than the usual 3
+//! - `--references 1` and `--b-frames 0`, which are simpler than the usual 3
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -45,11 +46,13 @@ fn main() -> ExitCode {
     let [input, output, options @ ..] = args.as_slice() else {
         eprintln!(
             "usage: encode <input.y4m> <output.h264> [--quality <0 to 51>] \
-             [--bitrate <kbit/s>] [--passes <1 or 2>] [--pass <1 or 2> --stats <file>] [--max-bitrate <kbit/s>[:<kbit>]] [--quantizer <0 to 51>] \
-             [--masking <true or false>] [--lookahead <frames>] [--key-frames <interval>] \
-             [--profile <baseline, main or high>] [--cabac <true or false>] \
-             [--colours <n:n:n>] [--full-range <true or false>] [--sample-size <w:h>] \
-             [--references <1 to 16>] [--b-frames <0 to 16>]"
+             [--speed <0 to {}>] [--bitrate <kbit/s>] [--passes <1 or 2>] \
+             [--pass <1 or 2> --stats <file>] [--max-bitrate <kbit/s>[:<kbit>]] \
+             [--quantizer <0 to 51>] [--masking <true or false>] [--lookahead <frames>] \
+             [--key-frames <interval>] [--profile <baseline, main or high>] \
+             [--cabac <true or false>] [--colours <n:n:n>] [--full-range <true or false>] \
+             [--sample-size <w:h>] [--references <1 to 16>] [--b-frames <0 to 16>]",
+            Settings::MAX_SPEED
         );
         return ExitCode::FAILURE;
     };
@@ -90,6 +93,7 @@ fn encode(name: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn 
             [name, value] if name == "--quality" => {
                 settings.rate_control = RateControl::Quality(value.parse()?);
             }
+            [name, value] if name == "--speed" => settings.speed = value.parse()?,
             [name, value] if name == "--bitrate" => {
                 settings.rate_control = RateControl::Bitrate(kilobits(value)?);
             }

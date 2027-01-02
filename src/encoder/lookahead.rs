@@ -8,14 +8,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use super::approximate::{exp2, log2};
 use super::cost::{Block, Lambda, satd};
-use super::search::Search;
+use super::interpolated::Interpolated;
+use super::search::{Method, Search};
 use super::weights::{Brightness, fade};
 use crate::inter::{self, Area, MotionVector};
-use crate::intra::{self, Available, Target};
-use crate::recovery::Damage;
-use crate::sample::{Format, Planes};
-use crate::shared::{Outcome, Publisher, SharedPicture, View};
 
 /// The quantizer that costs are for. Only the relations between them matter.
 const QUANTIZER: u8 = 12;
@@ -64,10 +62,14 @@ pub(super) struct Step {
 fn favour(role: Role) -> f64 {
     match role {
         Role::Key | Role::P => 1.0,
-        Role::BReference => 0.3,
-        Role::B => 0.2,
+        Role::BReference => 0.2,
+        Role::B => 0.1,
     }
 }
+
+/// If a P-frame has this much left of the cost of intra prediction, the picture before may
+/// be too far away.
+const MUCH: f64 = 0.5;
 
 /// The pictures after the one at `before`, up to a P-frame at `end`.
 pub(super) fn steps(before: usize, end: usize, levels: u32) -> Vec<Step> {
@@ -104,30 +106,42 @@ fn add_b_frames(steps: &mut Vec<Step>, sides: [usize; 2], levels: u32) {
 
 /// How a block is best predicted.
 #[derive(Debug, Clone, Copy)]
-struct Choice {
-    cost: u32,
+pub(super) struct Choice {
+    pub cost: u32,
     /// Bit 0 for the picture before, bit 1 for the one after. None for intra.
-    sides: u8,
+    pub sides: u8,
 }
 
 /// The cost of each block, and the sum.
-struct Costs {
-    blocks: Vec<Choice>,
+pub(super) struct Costs {
+    pub blocks: Vec<Choice>,
     sum: u64,
 }
 
 /// A vector for each block, in quarters of a sample of the small image, and its cost.
-type Motions = Vec<(MotionVector, u32)>;
+pub(super) type Motions = Vec<(MotionVector, u32)>;
+
+/// How the blocks of a picture moved from the one before and from the one after it.
+pub(super) type Hints = [Option<Arc<Motions>>; 2];
 
 /// What is known about an image.
 struct Preview {
-    small: View,
+    /// What it is going to be, if a first pass has decided about that.
+    role: Option<Role>,
+    small: Interpolated,
+    /// The average of each column and of each row, in units of 1/32.
+    profiles: [Vec<i16>; 2],
     brightness: Brightness,
     /// The cost of each block with intra prediction.
     intra: Vec<u32>,
     intra_sum: u64,
+    /// See [`Lookahead::novelty_without_motion`].
+    novelty_without_motion: Option<f64>,
     /// How much coarser the quantizer should be because of what hides errors.
     masking: Vec<f32>,
+    /// What each block has to pass on to others: the cost of intra prediction, or more
+    /// where the quantizer is finer.
+    worth: Vec<f32>,
     /// By how far away the other image is.
     motions: HashMap<isize, Arc<Motions>>,
     costs: HashMap<[isize; 2], Arc<Costs>>,
@@ -141,6 +155,8 @@ pub(super) struct Plan {
     pub offsets: Vec<Vec<f32>>,
     /// For each step how much its prediction is off. See [`super::rate::Expected`].
     pub differences: Vec<f64>,
+    /// For each step.
+    pub hints: Vec<Hints>,
 }
 
 /// The images that wait to be encoded, after the last one that is not a B-frame.
@@ -149,45 +165,63 @@ pub(super) struct Lookahead {
     /// In macroblocks. Each is a block of 8x8 samples in the small image.
     width: usize,
     height: usize,
-    format: Format,
     b_frames: usize,
     levels: u32,
     /// Whether to look further ahead than for the next picture.
     is_far: bool,
+    /// Whether the places of P-frames come from a comparison of all possible ones.
+    compares_groups: bool,
 }
 
 impl Lookahead {
     pub fn new(
         (width, height): (usize, usize),
-        format: Format,
         b_frames: usize,
         levels: u32,
         is_far: bool,
+        compares_groups: bool,
     ) -> Lookahead {
         Lookahead {
             previews: VecDeque::new(),
             width,
             height,
-            format,
             b_frames,
             levels,
             is_far,
+            compares_groups,
         }
     }
 
-    /// Adds the next image, which is given in whole macroblocks.
-    pub fn push(&mut self, planes: &[Vec<u8>; 3], brightness: Brightness, masks: bool) {
-        let small = self.shrink(&planes[0]);
+    /// Adds the next image, which is given in whole macroblocks. Its role is known in the
+    /// second of two passes.
+    pub fn push(
+        &mut self,
+        planes: &[Vec<u8>; 3],
+        brightness: Brightness,
+        masks: bool,
+        role: Option<Role>,
+    ) {
+        let samples = self.shrink(&planes[0]);
+        let profiles = profiles(&samples, self.width * 8);
+        let small = Interpolated::new(&samples, self.width * 8, self.height * 8);
         let intra = self.intra_costs(&small);
+        let masking = match masks {
+            true => self.masking(planes),
+            false => vec![0.0; self.width * self.height],
+        };
+        let worth = intra.iter().zip(&masking);
         self.previews.push_back(Preview {
+            role,
             small,
+            profiles,
             brightness,
             intra_sum: intra.iter().map(|&cost| u64::from(cost)).sum(),
+            worth: worth
+                .map(|(&intra, masking)| intra.max(1) as i32 as f32 * exp2(-masking / 6.0))
+                .collect(),
             intra,
-            masking: match masks {
-                true => self.masking(planes),
-                false => vec![0.0; self.width * self.height],
-            },
+            novelty_without_motion: None,
+            masking,
             motions: HashMap::new(),
             costs: HashMap::new(),
         });
@@ -199,27 +233,15 @@ impl Lookahead {
     }
 
     /// Averages each four samples of an image.
-    fn shrink(&self, luma: &[u8]) -> View {
+    fn shrink(&self, luma: &[u8]) -> Vec<u8> {
         let stride = self.width * 16;
-        let mut small = Vec::with_capacity(luma.len() / 4);
-        for rows in luma.chunks_exact(2 * stride) {
+        let mut small = vec![0; luma.len() / 4];
+        let rows = small.chunks_exact_mut(stride / 2);
+        for (out, rows) in rows.zip(luma.chunks_exact(2 * stride)) {
             let (above, below) = rows.split_at(stride);
-            let pairs = above.chunks_exact(2).zip(below.chunks_exact(2));
-            small.extend(pairs.map(|(above, below)| {
-                let sum = [above[0], above[1], below[0], below[1]].map(u16::from);
-                ((sum.iter().sum::<u16>() + 2) >> 2) as u8
-            }));
+            average_pairs(above, below, out);
         }
-        let size = (self.width * 8, self.height * 8);
-        let picture = Arc::new(SharedPicture::new(size, self.format, false, false));
-        let mut publisher = Publisher::new(picture.clone(), Damage::NONE);
-        let planes = Planes::Eight([small, Vec::new(), Vec::new()]);
-        publisher.publish_rest(planes, Vec::new());
-        publisher.finish(Outcome {
-            missing_macroblocks: 0,
-            damage: Damage::NONE,
-        });
-        View::whole(picture)
+        small
     }
 
     fn blocks(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
@@ -227,47 +249,12 @@ impl Lookahead {
         (0..height).flat_map(move |y| (0..width).map(move |x| (x, y)))
     }
 
-    fn block_of<'a>(&self, small: &'a View, (x, y): (usize, usize)) -> Block<'a> {
-        Block {
-            samples: &small.samples(0, y * 8)[x * 8..],
-            stride: self.width * 8,
-        }
-    }
-
     /// Tries a few modes with the samples of the image itself around each block.
-    fn intra_costs(&self, small: &View) -> Vec<u32> {
-        let stride = self.width * 8;
-        let samples: &[u8] = small.samples(0, 0);
+    fn intra_costs(&self, small: &Interpolated) -> Vec<u32> {
         let bits = Lambda::new(QUANTIZER).cost(MODE_BITS[0]);
         let costs = self.blocks().map(|(x, y)| {
-            let available = Available {
-                left: x > 0,
-                top: y > 0,
-                top_left: x > 0 && y > 0,
-            };
-            // The block with a row above it and a column on its left.
-            let mut buffer = [0; 9 * 16];
-            let (first_row, first_column) = (usize::from(y == 0), usize::from(x == 0));
-            for (row, out) in buffer.chunks_exact_mut(16).enumerate().skip(first_row) {
-                let at = (y * 8 + row - 1) * stride + x * 8 + first_column;
-                out[first_column..9].copy_from_slice(&samples[at - 1..][..9 - first_column]);
-            }
-            let source = self.block_of(small, (x, y));
-            let best = (0..4).filter_map(|mode| {
-                let mut target = Target {
-                    plane: &mut buffer,
-                    at: 17,
-                    stride: 16,
-                    depth: 8,
-                };
-                intra::predict_chroma(&mut target, 8, mode, available, [x > 0; 2]).ok()?;
-                let prediction = Block {
-                    samples: &buffer[17..],
-                    stride: 16,
-                };
-                Some(satd(source, prediction, (8, 8)))
-            });
-            best.min().unwrap_or(0) + bits
+            let place = (x as i32 * 8, y as i32 * 8);
+            best_intra(small, place) + bits
         });
         costs.collect()
     }
@@ -275,24 +262,23 @@ impl Lookahead {
     /// Errors are harder to see where there is much variance, and easier where
     /// everything is smooth.
     fn masking(&self, planes: &[Vec<u8>; 3]) -> Vec<f32> {
-        let offsets = self.blocks().map(|(x, y)| {
-            let variance: f32 = (planes.iter().enumerate())
-                .map(|(plane, samples)| {
-                    let size = if plane == 0 { 16 } else { 8 };
-                    let stride = self.width * size;
-                    let rows = samples[(y * stride + x) * size..].chunks(stride);
-                    let (mut sum, mut squares) = (0, 0);
-                    for &sample in rows.take(size).flat_map(|row| &row[..size]) {
-                        sum += u32::from(sample);
-                        squares += u32::from(sample).pow(2);
-                    }
-                    let count = (size * size) as u32;
-                    (squares - (u64::from(sum).pow(2) / u64::from(count)) as u32) as f32 / 256.0
-                })
-                .sum();
-            MASKING_STRENGTH * ((variance + 1.0).log2() - MEDIUM_VARIANCE)
-        });
-        offsets.collect()
+        let mut offsets = vec![0.0; self.width * self.height];
+        let [luma, chroma @ ..] = planes;
+        for ((x, y), sum) in self.blocks().zip(&mut offsets) {
+            let samples = &luma[(y * self.width * 16 + x) * 16..];
+            let stride = self.width * 16;
+            let mut variance = variance::<16>(Block { samples, stride });
+            for plane in chroma {
+                let samples = &plane[(y * self.width * 8 + x) * 8..];
+                let stride = self.width * 8;
+                variance += self::variance::<8>(Block { samples, stride });
+            }
+            *sum = variance as i32 as f32 / 256.0;
+        }
+        for offset in &mut offsets {
+            *offset = MASKING_STRENGTH * (log2(*offset + 1.0) - MEDIUM_VARIANCE);
+        }
+        offsets
     }
 
     /// How each block of an image moved from another one.
@@ -306,40 +292,44 @@ impl Lookahead {
             (&preview.small, &preview.brightness),
             (&from.small, &from.brightness),
         );
+        // Everything can move at once, and further than the search would find.
+        let [x, y] = [0, 1].map(|i| shift(&preview.profiles[i], &from.profiles[i]));
+        let whole = MotionVector { x: 4 * x, y: 4 * y };
         // Most things go on in the same direction.
         let nearer = preview.motions.get(&(distance - distance.signum()));
+        let opposite = preview.motions.get(&-distance);
         let steps = distance.abs() as i32;
         let longer = |value: i16| (i32::from(value) * steps / (steps - 1).max(1)) as i16;
         let mut motions: Motions = Vec::with_capacity(self.width * self.height);
-        for (x, y) in self.blocks() {
-            let at = |x: usize, y: usize| motions[y * self.width + x].0;
-            let left = (x > 0).then(|| at(x - 1, y));
-            let above = (y > 0).then(|| at(x, y - 1));
-            let right = (y > 0 && x + 1 < self.width).then(|| at(x + 1, y - 1));
+        for (i, (x, y)) in self.blocks().enumerate() {
+            let left = (x > 0).then(|| motions[i - 1].0);
+            let above = (y > 0).then(|| motions[i - self.width].0);
+            let right = (y > 0 && x + 1 < self.width).then(|| motions[i + 1 - self.width].0);
             let around = [left, above, right].map(Option::unwrap_or_default);
             let median = |[a, b, c]: [i16; 3]| a.min(b).max(a.max(b).min(c));
-            let search = Search {
-                source: self.block_of(&preview.small, (x, y)),
-                reference: &from.small,
-                area: self.area((x, y)),
-                lambda: Lambda::new(QUANTIZER),
-                vertical_range: VERTICAL_RANGE,
-                predicted: MotionVector {
+            let area = self.area((x, y));
+            let mut search = Search::new(
+                preview.small.whole((area.x as i32, area.y as i32)),
+                &from.small,
+                area,
+                Lambda::new(QUANTIZER),
+                VERTICAL_RANGE,
+                MotionVector {
                     x: median(around.map(|vector| vector.x)),
                     y: median(around.map(|vector| vector.y)),
                 },
-                list: 0,
-                weights: weights.clone(),
-                other: None,
-            };
-            let nearer = nearer.map(|motions| {
-                let (vector, _) = motions[y * self.width + x];
-                MotionVector {
-                    x: longer(vector.x),
-                    y: longer(vector.y),
-                }
+            );
+            search.weights = weights.as_ref();
+            let nearer = nearer.map(|motions| MotionVector {
+                x: longer(motions[i].0.x),
+                y: longer(motions[i].0.y),
             });
-            motions.push(search.run(around.into_iter().chain(nearer), &[2]));
+            let opposite = opposite.map(|motions| MotionVector {
+                x: -motions[i].0.x,
+                y: -motions[i].0.y,
+            });
+            let starts = [Some(whole), nearer, opposite].into_iter().flatten();
+            motions.push(search.run(around.into_iter().chain(starts), Method::Preview));
         }
         let motions = Arc::new(motions);
         let cache = &mut self.previews[index].motions;
@@ -386,18 +376,20 @@ impl Lookahead {
             }
             if let [Some((a, _)), Some((b, _))] = motions {
                 let area = self.area(place);
-                let mut predictions = [[0; 256]; 2];
-                for ((prediction, vector), side) in predictions.iter_mut().zip([a, b]).zip(sides) {
-                    let small = &self.previews[side].small;
-                    inter::predict_luma(small, area, vector, None, 0, prediction);
-                }
-                let [mut first, second] = predictions;
-                inter::combine_luma(&mut first, &second, (8, 8), None);
+                let mut buffers = [[0; 256]; 2];
+                let [first, second] = &mut buffers;
+                let sources = [(a, first, sides[0]), (b, second, sides[1])];
+                let sources = sources.map(|(vector, buffer, side)| {
+                    let block = self.previews[side].small.block(area, vector, buffer);
+                    (block.samples, block.stride)
+                });
+                let mut both = [0; 256];
+                inter::combine_blocks(sources, (8, 8), None, 0, &mut both);
                 let prediction = Block {
-                    samples: &first,
+                    samples: &both,
                     stride: 16,
                 };
-                let source = self.block_of(&preview.small, place);
+                let source = preview.small.whole((area.x as i32, area.y as i32));
                 consider(satd(source, prediction, (8, 8)) + bits[2], 3);
             }
             best
@@ -410,6 +402,22 @@ impl Lookahead {
         costs
     }
 
+    /// What is left at most of [`Self::novelty`], which takes a motion search.
+    fn novelty_without_motion(&mut self, index: usize) -> f64 {
+        if let Some(novelty) = self.previews[index].novelty_without_motion {
+            return novelty;
+        }
+        let (preview, before) = (&self.previews[index], &self.previews[index - 1]);
+        let costs = self.blocks().zip(&preview.intra).map(|((x, y), &intra)| {
+            let place = (x as i32 * 8, y as i32 * 8);
+            let [a, b] = [preview, before].map(|preview| preview.small.whole(place));
+            u64::from(satd(a, b, (8, 8)).min(intra))
+        });
+        let novelty = costs.sum::<u64>() as f64 / preview.intra_sum.max(1) as f64;
+        self.previews[index].novelty_without_motion = Some(novelty);
+        novelty
+    }
+
     /// How much of the cost of intra prediction is left with prediction from the
     /// image before.
     fn novelty(&mut self, index: usize) -> f64 {
@@ -420,13 +428,20 @@ impl Lookahead {
     /// Whether an image other than the first starts a new scene. `age` is how long
     /// ago the last key frame was, from 0 to 1 for the longest time there can be.
     pub fn is_new_scene(&mut self, index: usize, age: f64) -> bool {
+        if let Some(role) = self.previews[index].role {
+            return role == Role::Key;
+        }
         // Whether there is more of it only shows with the next image.
         if !self.is_far || index + 1 == self.previews.len() {
             return false;
         }
         // With usual motion it is below 0.4, and with a new scene close to 1.
+        let limit = 0.8 - 0.25 * age;
+        if self.novelty_without_motion(index) < limit {
+            return false;
+        }
         let novelty = self.novelty(index);
-        if novelty < 0.8 - 0.25 * age {
+        if novelty < limit {
             return false;
         }
         // If the next one does not belong to it, this may be only a flash or very fast
@@ -460,41 +475,101 @@ impl Lookahead {
         }
 
         let offsets = self.offsets(&steps_of_all);
-        let differences = steps_of_all.iter().map(|step| {
+        let mut differences = Vec::with_capacity(steps_of_all.len());
+        let mut hints = Vec::with_capacity(steps_of_all.len());
+        for step in &steps_of_all {
             let costs = self.costs(step.index, step.sides);
             let blocks = costs.blocks.iter().zip(&offsets[step.index]);
-            let parts = blocks.map(|(choice, offset)| choice.cost as f32 * (-offset / 6.0).exp2());
-            parts.map(f64::from).sum()
-        });
+            let parts = blocks.map(|(choice, offset)| choice.cost as f32 * exp2(-offset / 6.0));
+            differences.push(parts.map(f64::from).sum());
+            hints.push(self.sides(step));
+        }
         Plan {
-            differences: differences.collect(),
             steps: steps_of_all,
             offsets,
+            differences,
+            hints,
         }
     }
 
-    /// Finds the best places for P-frames after the first image.
+    /// The motion from the pictures that one can be predicted from.
+    fn sides(&mut self, step: &Step) -> Hints {
+        [0, 1].map(|side| {
+            let other = step.sides[side];
+            let is_used = other != step.index && (side == 0 || step.role != Role::P);
+            is_used.then(|| self.motions(step.index, other))
+        })
+    }
+
+    /// Finds good places for P-frames after the first image. The last one is one of them.
     fn ends(&mut self, end: usize) -> Vec<usize> {
         let longest = self.b_frames + 1;
-        if !self.is_far || longest == 1 {
-            let mut ends: Vec<usize> = (0..end).step_by(longest).skip(1).collect();
-            if end > 1 && ends.last() != Some(&(end - 1)) {
-                ends.push(end - 1);
-            }
-            return ends;
+        let is_known = self.previews[0].role.is_some();
+        if self.is_far && self.compares_groups && !is_known {
+            return self.best_ends(end);
         }
+        // Before a key frame, all groups but the first one are complete. That is better than a
+        // short one at the end.
+        let first = match end < self.previews.len() {
+            true => (end - 1) % longest,
+            false => 0,
+        };
+        let mut ends = Vec::new();
+        let mut before = 0;
+        for place in 1..end {
+            let is_end = match self.previews[place].role {
+                Some(role) => role == Role::P || place - before == longest,
+                None => place % longest == first,
+            };
+            if is_end || place == end - 1 {
+                match self.is_far && !is_known {
+                    true => ends.extend(self.divide(before, place).1),
+                    false => ends.push(place),
+                }
+                before = place;
+            }
+        }
+        ends
+    }
+
+    /// The costs of the pictures in a group with one P-frame.
+    fn group_cost(&mut self, before: usize, after: usize) -> f64 {
+        let steps = steps(before, after, self.levels).into_iter();
+        let costs = steps.map(|step| {
+            let costs = self.costs(step.index, step.sides);
+            costs.sum as f64 * favour(step.role)
+        });
+        costs.sum()
+    }
+
+    /// Divides a group into smaller ones where it is hard to predict and that helps. Returns
+    /// the cost and the places of the P-frames.
+    fn divide(&mut self, before: usize, after: usize) -> (f64, Vec<usize>) {
+        let cost = self.group_cost(before, after);
+        let of_last = self.costs(after, [before; 2]).sum as f64;
+        if after - before == 1 || of_last < MUCH * self.previews[after].intra_sum as f64 {
+            return (cost, vec![after]);
+        }
+        let middle = before + (after - before).div_ceil(2);
+        let (first_cost, mut ends) = self.divide(before, middle);
+        let (second_cost, second) = self.divide(middle, after);
+        if cost <= first_cost + second_cost {
+            return (cost, vec![after]);
+        }
+        ends.extend(second);
+        (first_cost + second_cost, ends)
+    }
+
+    /// Finds the best places for P-frames among all that are possible.
+    fn best_ends(&mut self, end: usize) -> Vec<usize> {
         // For each image the lowest cost of all up to there if it is a P-frame, and
         // the P-frame before it.
         let mut best = vec![(0.0, 0)];
         for last in 1..end {
             let mut lowest = (f64::MAX, 0);
-            let first = last.saturating_sub(longest);
+            let first = last.saturating_sub(self.b_frames + 1);
             for (before, &(cost_before, _)) in best.iter().enumerate().skip(first) {
-                let mut cost = cost_before;
-                for step in steps(before, last, self.levels) {
-                    let sum = self.costs(step.index, step.sides).sum as f64;
-                    cost += sum * favour(step.role);
-                }
+                let cost = cost_before + self.group_cost(before, last);
                 if cost <= lowest.0 {
                     lowest = (cost, before);
                 }
@@ -524,23 +599,22 @@ impl Lookahead {
         let mut reused = vec![vec![0.0f32; count]; self.previews.len()];
         for step in steps.iter().rev() {
             let costs = self.costs(step.index, step.sides);
-            let uses = [0, 1].map(|side| {
-                let is_used = step.sides[side] != step.index && (side == 0 || step.role != Role::P);
-                is_used.then(|| self.motions(step.index, step.sides[side]))
-            });
+            let uses = self.sides(step);
             let preview = &self.previews[step.index];
             let own = std::mem::take(&mut reused[step.index]);
+            // With a finer quantizer, a block has more to pass on.
+            let values = own.iter().zip(&preview.worth);
+            for (offset, (own, worth)) in offsets[step.index].iter_mut().zip(values) {
+                *offset -= REUSE_STRENGTH * log2(1.0 + own / worth);
+            }
             for (i, (x, y)) in self.blocks().enumerate() {
                 let choice = costs.blocks[i];
-                // With a finer quantizer, a block has more to pass on.
-                let intra = preview.intra[i].max(1) as f32;
-                let worth = intra * (-preview.masking[i] / 6.0).exp2();
-                offsets[step.index][i] -= REUSE_STRENGTH * (1.0 + own[i] / worth).log2();
-                let share = 1.0 - choice.cost as f32 / intra;
+                let share = 1.0 - choice.cost as f32 / preview.intra[i].max(1) as f32;
                 if choice.sides == 0 || share <= 0.0 {
                     continue;
                 }
-                let amount = (own[i] + worth) * share / choice.sides.count_ones() as f32;
+                let parts = choice.sides.count_ones() as f32;
+                let amount = (own[i] + preview.worth[i]) * share / parts;
                 for (side, motions) in uses.iter().enumerate() {
                     if let (Some(motions), 1) = (motions, choice.sides >> side & 1) {
                         let target = &mut reused[step.sides[side]];
@@ -576,6 +650,137 @@ impl Lookahead {
             if is_inside(x, self.width) && is_inside(y, self.height) {
                 target[y as usize * self.width + x as usize] += amount * part;
             }
+        }
+    }
+}
+
+/// The averages of each column and of each row of an image, in units of 1/32.
+fn profiles(samples: &[u8], width: usize) -> [Vec<i16>; 2] {
+    let height = samples.len() / width;
+    let mut columns = vec![0u32; width];
+    let mut rows = Vec::with_capacity(height);
+    // As many rows as the sums of 16 bits have room for.
+    for samples in samples.chunks(256 * width) {
+        let mut sums = vec![0u16; width];
+        for row in samples.chunks_exact(width) {
+            for (sum, &sample) in sums.iter_mut().zip(row) {
+                *sum += u16::from(sample);
+            }
+            let sum: u32 = row.iter().map(|&sample| u32::from(sample)).sum();
+            rows.push((32 * sum / width as u32) as i16);
+        }
+        for (column, sum) in columns.iter_mut().zip(sums) {
+            *column += u32::from(sum);
+        }
+    }
+    let columns = columns.iter().map(|sum| (32 * sum / height as u32) as i16);
+    [columns.collect(), rows]
+}
+
+/// How far something has moved along a profile since another image.
+fn shift(profile: &[i16], other: &[i16]) -> i16 {
+    let len = profile.len();
+    let cost = |by: i16| {
+        let (skipped, skipped_of_other) = ((-by).max(0) as usize, by.max(0) as usize);
+        let count = len - skipped.max(skipped_of_other);
+        let (a, b) = (&profile[skipped..], &other[skipped_of_other..]);
+        difference(&a[..count], &b[..count]) as f32 / count as f32
+    };
+    let farthest = (len / 3).min(200) as i16;
+    // It has to be clearly better than none.
+    let mut best = (0, 0.8 * cost(0));
+    for by in -farthest..=farthest {
+        let cost = cost(by);
+        if cost < best.1 {
+            best = (by, cost);
+        }
+    }
+    best.0
+}
+
+#[inline(never)]
+fn difference(a: &[i16], b: &[i16]) -> u32 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| u32::from(a.abs_diff(*b)))
+        .sum()
+}
+
+/// The average of each two samples in a row and the two below them.
+#[inline(never)]
+fn average_pairs(above: &[u8], below: &[u8], out: &mut [u8]) {
+    let rows = above.chunks_exact(2).zip(below.chunks_exact(2));
+    for (out, (above, below)) in out.iter_mut().zip(rows) {
+        // The compiler knows how to do this with many samples at once.
+        let [a, b] = [above, below].map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        let sum = (a & 0xff) + (a >> 8) + (b & 0xff) + (b >> 8);
+        *out = ((sum + 2) >> 2) as u8;
+    }
+}
+
+/// The squares of how far the samples of a block are from their average.
+#[inline(never)]
+fn variance<const W: usize>(block: Block) -> u32 {
+    let mut sum = 0;
+    // The lower and the upper bytes of the squares are added up on their own, because then
+    // 16 bits are enough for a row, which is faster.
+    let (mut low, mut high) = (0, 0);
+    for y in 0..W {
+        let (mut row_sum, mut row_low, mut row_high) = (0, 0, 0);
+        for &sample in block.row::<W>(y) {
+            let sample = u16::from(sample);
+            row_sum += sample;
+            row_low += (sample * sample) & 0xff;
+            row_high += (sample * sample) >> 8;
+        }
+        sum += u32::from(row_sum);
+        low += u32::from(row_low);
+        high += u32::from(row_high);
+    }
+    low + (high << 8) - sum.pow(2) / (W * W) as u32
+}
+
+/// The lowest cost of an 8x8 block with intra prediction. At the edges of the image, it is
+/// predicted from its own samples.
+fn best_intra(image: &Interpolated, (x, y): (i32, i32)) -> u32 {
+    let source = image.whole((x, y));
+    let corner = image.whole((x - 1, y - 1));
+    let above: &[u8; 9] = corner.row(0);
+    let left: [u8; 8] = std::array::from_fn(|y| corner.row::<1>(y + 1)[0]);
+    let cost = |samples: &[u8], stride: usize| satd(source, Block { samples, stride }, (8, 8));
+
+    // With a stride of 0, all rows are the same.
+    let vertical = cost(&above[1..], 0);
+    let sum: u32 = (left.iter().chain(&above[1..]))
+        .map(|&sample| u32::from(sample))
+        .sum();
+    let even = cost(&[((sum + 8) >> 4) as u8; 8], 0);
+    let mut rows = [[0; 8]; 8];
+    for (row, left) in rows.iter_mut().zip(left) {
+        row.fill(left);
+    }
+    let horizontal = cost(rows.as_flattened(), 8);
+    plane(above, &left, &mut rows);
+    let plane = cost(rows.as_flattened(), 8);
+    vertical.min(horizontal).min(even).min(plane)
+}
+
+/// Plane prediction as for chroma (clause 8.3.4.4).
+fn plane(above: &[u8; 9], left: &[u8; 8], rows: &mut [[u8; 8]; 8]) {
+    let above = above.map(i16::from);
+    let left = left.map(i16::from);
+    let [mut b, mut c] = [0; 2];
+    for i in 1..=4 {
+        b += i as i16 * (above[4 + i] - above[4 - i]);
+        let before = if i == 4 { above[0] } else { left[3 - i] };
+        c += i as i16 * (left[3 + i] - before);
+    }
+    let [b, c] = [b, c].map(|slope| ((34 * i32::from(slope) + 32) >> 6) as i16);
+    let a = 16 * (left[7] + above[8]);
+    for (y, row) in rows.iter_mut().enumerate() {
+        let start = a + c * (y as i16 - 3) - 3 * b + 16;
+        for (x, sample) in row.iter_mut().enumerate() {
+            *sample = ((start + b * x as i16) >> 5).clamp(0, 255) as u8;
         }
     }
 }

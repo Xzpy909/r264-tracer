@@ -135,60 +135,59 @@ pub(crate) fn predict_planes<S: Sample>(
     }
 }
 
-/// Predicts a block of 8-bit luma alone in rows of 16, for the motion search of the
-/// encoder. `weights` are only those for a single prediction from `list`.
+/// Weights a block of 8-bit samples in rows of 16 that is predicted from `list` alone, for
+/// the encoder. `size` is that in the plane.
 #[cfg(feature = "unstable-encoder")]
-pub(crate) fn predict_luma(
-    picture: &View,
-    area: Area,
-    vector: MotionVector,
-    weights: Option<&Weights>,
+pub(crate) fn weight_block(
+    samples: &mut [u8; 256],
+    (width, height): (usize, usize),
+    weights: &Weights,
+    plane: usize,
     list: usize,
-    out: &mut [u8; 256],
 ) {
-    let predict = match area.width {
-        16 => predict_luma_of_width::<16>,
-        8 => predict_luma_of_width::<8>,
-        _ => predict_luma_of_width::<4>,
-    };
-    predict(picture, area, vector, weights, list, out);
-}
-
-#[cfg(feature = "unstable-encoder")]
-fn predict_luma_of_width<const W: usize>(
-    picture: &View,
-    area: Area,
-    vector: MotionVector,
-    weights: Option<&Weights>,
-    list: usize,
-    out: &mut [u8; 256],
-) {
-    let plane = PlaneOf {
-        picture,
-        plane: 0,
-        depth: 8,
-    };
-    luma::<u8, W>(plane, area, (vector.x.into(), vector.y.into()), out, 16);
-    if let Some(weights) = weights {
-        let rows = out.chunks_mut(16).take(area.height);
-        weight_rows::<u8, W>(rows, &weights.of_plane(0, 8), list, 8);
+    let weights = weights.of_plane(plane, 8);
+    let rows = samples.chunks_mut(16).take(height);
+    match width {
+        16 => weight_rows::<u8, 16>(rows, &weights, list, 8),
+        8 => weight_rows::<u8, 8>(rows, &weights, list, 8),
+        4 => weight_rows::<u8, 4>(rows, &weights, list, 8),
+        _ => weight_rows::<u8, 2>(rows, &weights, list, 8),
     }
 }
 
-/// Combines such a block from list 0 with one from list 1.
+/// Combines such blocks from list 0 and from list 1, which are given with the distance
+/// between their rows.
 #[cfg(feature = "unstable-encoder")]
-pub(crate) fn combine_luma(
-    first: &mut [u8; 256],
-    second: &[u8; 256],
+pub(crate) fn combine_blocks(
+    sources: [(&[u8], usize); 2],
     (width, height): (usize, usize),
     weights: Option<&Weights>,
+    plane: usize,
+    out: &mut [u8; 256],
 ) {
-    let weights = weights.map(|weights| weights.of_plane(0, 8));
-    let rows = first.chunks_mut(16).take(height);
-    match width {
-        16 => combine::<u8, 16>(rows, second, weights.as_ref(), 8),
-        8 => combine::<u8, 8>(rows, second, weights.as_ref(), 8),
-        _ => combine::<u8, 4>(rows, second, weights.as_ref(), 8),
+    let weights = weights.map(|weights| weights.of_plane(plane, 8));
+    let combine = match width {
+        16 => combine_blocks_of_width::<16>,
+        8 => combine_blocks_of_width::<8>,
+        4 => combine_blocks_of_width::<4>,
+        _ => combine_blocks_of_width::<2>,
+    };
+    combine(sources, height, weights, out);
+}
+
+#[cfg(feature = "unstable-encoder")]
+fn combine_blocks_of_width<const W: usize>(
+    sources: [(&[u8], usize); 2],
+    height: usize,
+    weights: Option<PlaneWeights>,
+    out: &mut [u8; 256],
+) {
+    for (y, out) in out.chunks_exact_mut(16).take(height).enumerate() {
+        let [a, b] = sources.map(|(samples, stride)| row_of::<u8, W>(&samples[y * stride..]));
+        *row_mut::<u8, W>(out) = match &weights {
+            None => average(a, b),
+            Some(weights) => weight_two(a, b, weights, 8),
+        };
     }
 }
 
