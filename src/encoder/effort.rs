@@ -126,12 +126,16 @@ pub(super) const EFFORTS: [Effort; 6] = {
 };
 
 impl Effort {
-    /// For the first of two passes, in which only the sizes of pictures matter, and those
-    /// only roughly.
-    pub const ROUGH: Effort = Effort {
-        references: [1; 2],
-        ..EFFORTS[EFFORTS.len() - 1]
-    };
+    /// For the first of two passes before one with this effort. In that, only the sizes of
+    /// pictures matter, and those only roughly. But both have the same groups of pictures.
+    pub fn rough(&self) -> Effort {
+        Effort {
+            references: [1; 2],
+            compares_groups: self.compares_groups,
+            cleans: self.cleans,
+            ..EFFORTS[EFFORTS.len() - 1]
+        }
+    }
 
     /// The highest estimate at which a way to predict a macroblock from other pictures is still
     /// tried, given the lowest one.

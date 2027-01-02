@@ -1,20 +1,29 @@
 //! Samples of pictures that others are predicted from, with margins around them. Luma has
 //! the samples at half positions as well (clause 8.4.2.2.1). So the motion search finds all
 //! of them ready, or takes the average of two.
+//!
+//! The planes can come in parts, so that other threads can read from the first ones while the
+//! picture is still being encoded. Reading from a later one waits until it is there.
+
+use std::sync::Arc;
 
 use super::cost::Block;
 use crate::inter::{Area, MotionVector};
+use crate::parts::Parts;
 use crate::sample::Sample;
 
-/// How many samples there are around a plane on each side. They are the same as those at
-/// its edge.
-const MARGIN: usize = 32;
+/// How many lines each part of luma has of its own, as a power of two. Threads that follow
+/// each other through a picture stay about that far apart.
+const PART_SHIFT: u32 = 6;
 
-/// How far before the first row or column of a plane a block can start, and how far after
-/// the last one. All blocks that are further out look the same as there.
-const OUTSIDE: [i32; 2] = [24, 8];
+/// How many lines of the next part each one has as well, so that any block of luma with the
+/// samples next to it lies within a single part.
+const OVERLAP: usize = 18;
 
-/// The planes, by the places of their samples.
+/// For planes in a single part. No plane has so many lines.
+const WHOLE_SHIFT: u32 = 31;
+
+/// The planes of luma, by the places of their samples.
 const WHOLE: usize = 0;
 const RIGHT: usize = 1;
 const BELOW: usize = 2;
@@ -42,94 +51,270 @@ const NEAREST: [[(usize, usize, usize); 2]; 16] = [
     [(BELOW, 1, 0), (RIGHT, 0, 1)],
 ];
 
-/// Where the samples of a plane with margins are.
-#[derive(Clone, Copy)]
-struct Layout {
+/// One or more planes of the same size with margins around them.
+pub(super) struct Expanded<const N: usize> {
+    /// Those of the picture, without the margins.
     width: usize,
     height: usize,
     stride: usize,
-}
-
-impl Layout {
-    fn new(width: usize, height: usize) -> Layout {
-        Layout {
-            width,
-            height,
-            stride: width + 2 * MARGIN,
-        }
-    }
-
-    /// How many lines there are with the margins.
-    fn lines(self) -> usize {
-        self.height + 2 * MARGIN
-    }
-
-    /// Index of a sample, or of one that is the start of a block that looks the same.
-    #[inline]
-    fn index(self, x: i32, y: i32) -> usize {
-        let limit = |at: i32, size: usize| {
-            let at = at.clamp(-OUTSIDE[0], size as i32 + OUTSIDE[1]);
-            (at + MARGIN as i32) as usize
-        };
-        limit(y, self.height) * self.stride + limit(x, self.width)
-    }
-
-    /// Adds lines to a plane with margins, as soon as the first `count` of the picture are
-    /// complete. `samples` are those of the picture without any padding.
-    fn extend(self, plane: &mut Vec<u8>, samples: &[u8], count: usize) {
-        let Layout {
-            width,
-            height,
-            stride,
-        } = self;
-        let end = match count == height {
-            true => self.lines(),
-            false => MARGIN + count,
-        };
-        for line in plane.len() / stride..end {
-            let y = line.saturating_sub(MARGIN).min(height - 1);
-            let row = &samples[y * width..][..width];
-            plane.resize(line * stride + MARGIN, row[0]);
-            plane.extend_from_slice(row);
-            plane.resize((line + 1) * stride, row[width - 1]);
-        }
-    }
-
-    /// An empty plane with room for all lines.
-    fn plane(self) -> Vec<u8> {
-        Vec::with_capacity(self.stride * self.lines())
-    }
+    /// Each part starts two to this power lines after the one before.
+    shift: u32,
+    parts: Parts<[Vec<u8>; N]>,
 }
 
 /// Cb or Cr of a picture.
-pub(super) struct Chroma {
-    layout: Layout,
-    samples: Vec<u8>,
+pub(super) type Chroma = Expanded<1>;
+
+/// Luma of a picture: the samples themselves, those half a sample to the right of them, those
+/// half a sample below, and those with both.
+pub(super) type Interpolated = Expanded<4>;
+
+/// The part of some planes that does not have all of its lines yet.
+struct Growing<const N: usize> {
+    number: usize,
+    planes: [Vec<u8>; N],
+    /// How many lines of the picture there are so far.
+    lines: usize,
+    /// Space for the filter.
+    sums: Vec<i16>,
 }
 
-impl Chroma {
-    /// One without any samples yet.
-    pub fn empty(width: usize, height: usize) -> Chroma {
-        let layout = Layout::new(width, height);
-        Chroma {
-            layout,
-            samples: layout.plane(),
+impl<const N: usize> Growing<N> {
+    fn new() -> Growing<N> {
+        Growing {
+            number: 0,
+            planes: [const { Vec::new() }; N],
+            lines: 0,
+            sums: Vec::new(),
+        }
+    }
+}
+
+impl<const N: usize> Expanded<N> {
+    /// How many samples there are around a plane on each side. They are the same as those at
+    /// its edge.
+    const MARGIN: usize = if N == 1 { 16 } else { 32 };
+
+    /// How far before the first row or column of a plane a block can start, and how far after
+    /// the last one. All blocks that are further out look the same as there.
+    const OUTSIDE: [i32; 2] = [Self::MARGIN as i32 / 4 * 3, Self::MARGIN as i32 / 4];
+
+    /// See [`OVERLAP`].
+    const OVERLAP: usize = if N == 1 { OVERLAP / 2 } else { OVERLAP };
+
+    /// How many lines after the current one the filter for half positions needs.
+    const AFTER: usize = if N == 1 { 0 } else { 3 };
+
+    /// `samples` are those of a picture without any padding.
+    pub fn new(samples: &[u8], width: usize, height: usize) -> Expanded<N> {
+        let planes = Expanded::empty(width, height, WHOLE_SHIFT);
+        planes.add(&mut Growing::new(), samples);
+        planes
+    }
+
+    /// Planes without any samples so far.
+    fn empty(width: usize, height: usize, shift: u32) -> Expanded<N> {
+        let last = height + Self::MARGIN + Self::OUTSIDE[1] as usize;
+        Expanded {
+            width,
+            height,
+            stride: width + 2 * Self::MARGIN,
+            shift,
+            parts: Parts::new((last >> shift) + 1),
         }
     }
 
-    /// See [`Interpolated::extend`].
-    pub fn extend(&mut self, samples: &[u8], count: usize) {
-        self.layout.extend(&mut self.samples, samples, count);
+    /// The same for planes that come in parts.
+    fn in_parts(width: usize, height: usize) -> Expanded<N> {
+        let shift = if N == 1 { PART_SHIFT - 1 } else { PART_SHIFT };
+        Expanded::empty(width, height, shift)
     }
 
+    /// Adds the next rows of the picture, and publishes the parts that are complete then.
+    fn add(&self, growing: &mut Growing<N>, samples: &[u8]) {
+        for row in samples.chunks_exact(self.width) {
+            let is_first = growing.lines == 0;
+            if is_first {
+                self.make_room(growing);
+            }
+            growing.lines += 1;
+            let is_last = growing.lines == self.height;
+            let margins = usize::from(is_first) + usize::from(is_last);
+            for _ in 0..1 + margins * Self::MARGIN {
+                self.push(growing, row);
+            }
+            if is_last {
+                self.finish(growing);
+            }
+        }
+    }
+
+    /// Adds a line with its margins.
+    fn push(&self, growing: &mut Growing<N>, row: &[u8]) {
+        let stride = self.stride;
+        let whole = &mut growing.planes[WHOLE];
+        whole.resize(whole.len() + Self::MARGIN, row[0]);
+        whole.extend_from_slice(row);
+        whole.resize(whole.len() + Self::MARGIN, row[row.len() - 1]);
+        let lines = whole.len() / stride;
+        if let [whole, right, below, centre] = &mut growing.planes[..] {
+            // No block gets so far out that the first two lines would matter.
+            let line = right.len() / stride;
+            if line + Self::AFTER >= lines {
+                return;
+            }
+            for plane in [&mut *right, &mut *below, &mut *centre] {
+                plane.resize((line + 1) * stride, 0);
+            }
+            if line >= 2 {
+                let row = |y: usize| &whole[y * stride..][..stride];
+                let out = line * stride..;
+                let sums = &mut growing.sums;
+                sums.resize(stride, 0);
+                filter_row(row(line), &mut right[out.clone()]);
+                let rows = [-2, -1, 0, 1, 2, 3].map(|y| row(line.wrapping_add_signed(y)));
+                filter_column(rows, sums, &mut below[out.clone()]);
+                filter_sums(sums, &mut centre[out]);
+            }
+        }
+        // The last part has to wait for the last line.
+        let is_complete = lines == (1 << self.shift) + Self::OVERLAP + Self::AFTER;
+        if is_complete && growing.number + 1 < self.parts.len() {
+            self.publish(growing);
+        }
+    }
+
+    /// Makes room for all lines of a part.
+    fn make_room(&self, growing: &mut Growing<N>) {
+        let all = self.height + 2 * Self::MARGIN;
+        let left = all - (growing.number << self.shift);
+        let lines = left.min((1 << self.shift) + Self::OVERLAP + Self::AFTER);
+        for plane in &mut growing.planes {
+            plane.reserve_exact(lines * self.stride);
+        }
+    }
+
+    /// Lets others read from a part, and starts with the next one.
+    fn publish(&self, growing: &mut Growing<N>) {
+        let planes = std::mem::replace(&mut growing.planes, [const { Vec::new() }; N]);
+        let number = growing.number;
+        growing.number += 1;
+        if growing.number < self.parts.len() {
+            self.make_room(growing);
+            for (plane, next) in planes.iter().zip(&mut growing.planes) {
+                next.extend_from_slice(&plane[self.stride << self.shift..]);
+            }
+        }
+        self.parts.set(number, planes);
+    }
+
+    /// Publishes what is left after the last line.
+    fn finish(&self, growing: &mut Growing<N>) {
+        while growing.number < self.parts.len() {
+            // No block starts that far down either.
+            let size = growing.planes[WHOLE].len();
+            for plane in &mut growing.planes {
+                plane.resize(size, 0);
+            }
+            self.publish(growing);
+        }
+    }
+
+    /// Publishes parts without an image in place of all that are left.
+    fn give_up(&self, growing: &mut Growing<N>) {
+        for number in growing.number..self.parts.len() {
+            let lines = (self.height + 2 * Self::MARGIN) - (number << self.shift);
+            let lines = lines.min((1 << self.shift) + Self::OVERLAP);
+            let planes = [(); N].map(|()| vec![128; lines * self.stride]);
+            self.parts.set(number, planes);
+        }
+        growing.number = self.parts.len();
+    }
+
+    /// The part with a sample and the index that it has there. If that is far outside, it is
+    /// one that is the start of a block that looks the same.
+    #[inline]
+    fn place(&self, x: i32, y: i32) -> (&[Vec<u8>; N], usize) {
+        let limit = |at: i32, size: usize| {
+            let at = at.clamp(-Self::OUTSIDE[0], size as i32 + Self::OUTSIDE[1]);
+            (at + Self::MARGIN as i32) as usize
+        };
+        let line = limit(y, self.height);
+        let part = self.parts.get(line >> self.shift);
+        let line = line & ((1 << self.shift) - 1);
+        (part, line * self.stride + limit(x, self.width))
+    }
+
+    /// The rows of the picture itself.
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.height).map(|y| {
+            let (part, at) = self.place(0, y as i32);
+            &part[WHOLE][at..][..self.width]
+        })
+    }
+}
+
+/// A picture that others can be predicted from.
+pub(super) struct Margins {
+    pub luma: Interpolated,
+    pub chroma: [Chroma; 2],
+}
+
+impl Margins {
+    /// One without any samples so far. `width` and `height` are those of luma.
+    pub fn in_parts(width: usize, height: usize) -> Margins {
+        Margins {
+            luma: Expanded::in_parts(width, height),
+            chroma: [(); 2].map(|()| Expanded::in_parts(width / 2, height / 2)),
+        }
+    }
+}
+
+/// Completes [`Margins`] from top to bottom. If this goes away early, the rest gets grey, so
+/// that no thread waits for it forever.
+pub(super) struct Filler {
+    margins: Arc<Margins>,
+    luma: Growing<4>,
+    chroma: [Growing<1>; 2],
+}
+
+impl Filler {
+    pub fn new(margins: Arc<Margins>) -> Filler {
+        Filler {
+            margins,
+            luma: Growing::new(),
+            chroma: [(); 2].map(|()| Growing::new()),
+        }
+    }
+
+    /// Adds the next rows of each plane. They do not change any more.
+    pub fn add(&mut self, samples: [&[u8]; 3]) {
+        self.margins.luma.add(&mut self.luma, samples[0]);
+        for (i, growing) in self.chroma.iter_mut().enumerate() {
+            self.margins.chroma[i].add(growing, samples[1 + i]);
+        }
+    }
+}
+
+impl Drop for Filler {
+    fn drop(&mut self) {
+        self.margins.luma.give_up(&mut self.luma);
+        for (chroma, growing) in self.margins.chroma.iter().zip(&mut self.chroma) {
+            chroma.give_up(growing);
+        }
+    }
+}
+
+impl Chroma {
     /// Puts what a vector leads to from a block into rows of 16 samples. `area` is that of
     /// luma.
     pub fn predict(&self, area: Area, vector: MotionVector, out: &mut [u8; 256]) {
         let (x, y) = (i32::from(vector.x), i32::from(vector.y));
-        let at = (area.x as i32 / 2 + (x >> 3), area.y as i32 / 2 + (y >> 3));
+        let ([samples], at) =
+            self.place(area.x as i32 / 2 + (x >> 3), area.y as i32 / 2 + (y >> 3));
         let samples = Block {
-            samples: &self.samples[self.layout.index(at.0, at.1)..],
-            stride: self.layout.stride,
+            samples: &samples[at..],
+            stride: self.stride,
         };
         let fraction = ((x & 7) as u16, (y & 7) as u16);
         match area.width {
@@ -172,83 +357,19 @@ fn interpolate<const W: usize>(
     }
 }
 
-/// Luma of a picture.
-pub(super) struct Interpolated {
-    layout: Layout,
-    /// The samples themselves, those half a sample to the right of them, those half a
-    /// sample below, and those with both.
-    planes: [Vec<u8>; 4],
-}
-
 impl Interpolated {
-    /// `samples` are those of a picture without any padding.
-    pub fn new(samples: &[u8], width: usize, height: usize) -> Interpolated {
-        let mut interpolated = Interpolated::empty(width, height);
-        interpolated.extend(samples, height);
-        interpolated
-    }
-
-    /// One without any samples yet.
-    pub fn empty(width: usize, height: usize) -> Interpolated {
-        let layout = Layout::new(width, height);
-        Interpolated {
-            layout,
-            planes: [(); 4].map(|()| layout.plane()),
-        }
-    }
-
-    /// Takes over what is new since the last time. The first `count` lines of the picture
-    /// are complete, and do not change any more. All of them have to come in the end.
-    pub fn extend(&mut self, samples: &[u8], count: usize) {
-        let Layout { stride, .. } = self.layout;
-        let [whole, right, below, centre] = &mut self.planes;
-        self.layout.extend(whole, samples, count);
-        // The filter needs two rows before and three after each. No block gets so far out
-        // that it would matter at the edges.
-        let lines = whole.len() / stride;
-        let end = match lines == self.layout.lines() {
-            true => lines,
-            false => lines - 3,
-        };
-        let mut sums = vec![0; stride];
-        for line in right.len() / stride..end {
-            for plane in [&mut *right, &mut *below, &mut *centre] {
-                plane.resize((line + 1) * stride, 0);
-            }
-            if line < 2 || line + 3 >= lines {
-                continue;
-            }
-            let row = |y: usize| &whole[y * stride..][..stride];
-            let out = line * stride..(line + 1) * stride;
-            filter_row(row(line), &mut right[out.clone()]);
-            let rows = [-2, -1, 0, 1, 2, 3].map(|y| row(line.wrapping_add_signed(y)));
-            filter_column(rows, &mut sums, &mut below[out.clone()]);
-            filter_sums(&sums, &mut centre[out]);
-        }
-    }
-
     /// Width and height of the picture.
     pub fn size(&self) -> (usize, usize) {
-        (self.layout.width, self.layout.height)
-    }
-
-    /// The rows of the picture itself.
-    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
-        let Layout {
-            width,
-            height,
-            stride,
-        } = self.layout;
-        let lines = self.planes[WHOLE].chunks_exact(stride).skip(MARGIN);
-        lines.take(height).map(move |line| &line[MARGIN..][..width])
+        (self.width, self.height)
     }
 
     /// A block that starts at a whole sample, which can be outside the picture.
     #[inline]
     pub fn whole(&self, (x, y): (i32, i32)) -> Block<'_> {
+        let (part, at) = self.place(x, y);
         Block {
-            samples: &self.planes[WHOLE][self.layout.index(x, y)..],
-            stride: self.layout.stride,
+            samples: &part[WHOLE][at..],
+            stride: self.stride,
         }
     }
 
@@ -257,13 +378,11 @@ impl Interpolated {
     #[inline]
     pub fn nearest(&self, area: Area, vector: MotionVector) -> (Block<'_>, Option<Block<'_>>) {
         let (x, y) = (i32::from(vector.x), i32::from(vector.y));
-        let stride = self.layout.stride;
-        let at = self
-            .layout
-            .index(area.x as i32 + (x >> 2), area.y as i32 + (y >> 2));
+        let stride = self.stride;
+        let (part, at) = self.place(area.x as i32 + (x >> 2), area.y as i32 + (y >> 2));
         let [first, second] = NEAREST[((y & 3) * 4 + (x & 3)) as usize];
         let samples = |(plane, right, below): (usize, usize, usize)| Block {
-            samples: &self.planes[plane][at + below * stride + right..],
+            samples: &part[plane][at + below * stride + right..],
             stride,
         };
         let is_single = first == second;
@@ -353,12 +472,16 @@ mod tests {
     use crate::recovery::Damage;
     use crate::sample::{Format, Planes};
     use crate::shared::{Publisher, SharedPicture, View};
-    use std::sync::Arc;
 
     /// Compares with the prediction of the decoder, also far outside the picture.
     #[test]
     fn blocks_are_those_of_the_decoder() {
-        let (width, height) = (48, 32);
+        for height in [16, 32, 48, 64, 80, 192] {
+            check_blocks(48, height);
+        }
+    }
+
+    fn check_blocks(width: usize, height: usize) {
         let mut seed = 1u32;
         let mut random = || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -366,7 +489,7 @@ mod tests {
         };
         let mut samples: Vec<u8> = (0..width * height).map(|_| random() as u8).collect();
         // Only black and white, for sums at the limits.
-        for sample in &mut samples[..width * 16] {
+        for sample in &mut samples[..width * 8] {
             *sample = if *sample < 128 { 0 } else { 255 };
         }
         let format = Format {
@@ -375,16 +498,22 @@ mod tests {
             ..Format::default()
         };
         let chroma: Vec<u8> = (0..width * height / 4).map(|_| random() as u8).collect();
-        let interpolated = Interpolated::new(&samples, width, height);
-        let mut bilinear = Chroma::empty(width / 2, height / 2);
-        bilinear.extend(&chroma, height / 2);
+        let whole = Interpolated::new(&samples, width, height);
+        let in_parts = Arc::new(Margins::in_parts(width, height));
+        let mut filler = Filler::new(in_parts.clone());
+        let lines = [0, height / 2 - 6, height / 2 + 2, height];
+        for lines in lines.windows(2) {
+            let luma = &samples[lines[0] * width..lines[1] * width];
+            let chroma = &chroma[lines[0] * width / 4..lines[1] * width / 4];
+            filler.add([luma, chroma, chroma]);
+        }
         let picture = SharedPicture::new((width, height), format, false, false);
         let mut publisher = Publisher::new(Arc::new(picture), Damage::NONE);
         let view = View::whole(publisher.picture().clone());
         publisher.publish_rest(Planes::Eight([samples, chroma.clone(), chroma]), Vec::new());
 
         let sizes = [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)];
-        for i in 0..20_000 {
+        for i in 0..4_000 {
             let (block_width, block_height) = sizes[i % sizes.len()];
             let area = Area {
                 x: random() as usize % (width - block_width + 1) / 4 * 4,
@@ -396,7 +525,10 @@ mod tests {
             let [x, y] = [0; 2].map(|_| (random() % (2 * range)) as i16 - range as i16);
             let vector = MotionVector { x, y };
             let mut out = [0; 256];
-            interpolated.copy(area, vector, &mut out);
+            let mut same = [0; 256];
+            whole.copy(area, vector, &mut same);
+            in_parts.luma.copy(area, vector, &mut out);
+            assert_eq!(out, same);
             let mut planes = [const { Vec::new() }; 3].map(|_: Vec<u8>| vec![0; width * height]);
             let lines = Lines {
                 start: 0,
@@ -414,7 +546,7 @@ mod tests {
                 }
             };
             check(&out, 0, 0);
-            bilinear.predict(area, vector, &mut out);
+            in_parts.chroma[0].predict(area, vector, &mut out);
             check(&out, 1, 1);
         }
     }

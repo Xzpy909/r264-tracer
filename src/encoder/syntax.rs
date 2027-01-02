@@ -2,8 +2,8 @@
 //! contexts from clause 9.3.2 and 9.3.3.1). This is the reverse of
 //! [`crate::syntax`].
 
-use super::cabac::{CabacEncoder, Symbols};
-use super::cavlc::CavlcEncoder;
+use super::cabac::{self, CabacEncoder, Symbols};
+use super::cavlc::{self, CavlcEncoder};
 use super::quantize::Levels;
 use crate::cavlc::Context;
 use crate::macroblock::BLOCK_ORDER;
@@ -113,7 +113,31 @@ pub(super) enum Entropy<C = CabacEncoder> {
     Cabac(C),
 }
 
+/// A place in a slice to go back to.
+#[allow(clippy::large_enum_variant)] // There is only one at a time.
+pub(super) enum Mark {
+    Cavlc(cavlc::Mark),
+    Cabac(cabac::Mark),
+}
+
 impl Entropy {
+    /// Takes note of the current place.
+    pub fn mark(&self) -> Mark {
+        match self {
+            Entropy::Cavlc(cavlc) => Mark::Cavlc(cavlc.mark()),
+            Entropy::Cabac(cabac) => Mark::Cabac(cabac.mark()),
+        }
+    }
+
+    /// Drops everything after a place.
+    pub fn go_back(&mut self, mark: Mark) {
+        match (self, mark) {
+            (Entropy::Cavlc(cavlc), Mark::Cavlc(mark)) => cavlc.go_back(mark),
+            (Entropy::Cabac(cabac), Mark::Cabac(mark)) => cabac.go_back(mark),
+            _ => unreachable!("the mark comes from the same slice"),
+        }
+    }
+
     /// How many bits there are so far, give or take a few.
     pub fn bit_count(&self) -> usize {
         match self {
@@ -122,10 +146,10 @@ impl Entropy {
         }
     }
 
-    /// Whether there was something that the profile does not allow since the last call.
-    pub fn is_impossible(&mut self) -> bool {
+    /// Whether there was something that the profile does not allow.
+    pub fn is_impossible(&self) -> bool {
         match self {
-            Entropy::Cavlc(cavlc) => std::mem::take(&mut cavlc.is_impossible),
+            Entropy::Cavlc(cavlc) => cavlc.is_impossible,
             Entropy::Cabac(_) => false,
         }
     }

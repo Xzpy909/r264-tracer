@@ -12,12 +12,10 @@ use std::sync::Arc;
 
 use super::cost::{Block, Lambda, squares};
 use super::interpolated::{Chroma, Interpolated};
-use super::job::{self, Task};
 use super::keep::{Areas, PRECISION, compare, nearest};
 use super::lookahead::Motions;
 use super::search::{Method, Search};
 use crate::inter::{Area, MotionVector};
-use crate::pool::Pool;
 
 /// The limit for the vertical part of vectors, in samples.
 const VERTICAL_RANGE: i16 = 512;
@@ -63,11 +61,7 @@ impl Source {
         let [luma, chroma @ ..] = &*other.planes;
         Source {
             luma: Interpolated::new(luma, width * 16, height * 16),
-            chroma: chroma.each_ref().map(|samples| {
-                let mut chroma = Chroma::empty(width * 8, height * 8);
-                chroma.extend(samples, height * 8);
-                chroma
-            }),
+            chroma: (chroma.each_ref()).map(|samples| Chroma::new(samples, width * 8, height * 8)),
             motions: other.motions.clone(),
             weight: other.weight,
         }
@@ -82,64 +76,47 @@ struct Found {
     errors: [f32; 4],
 }
 
-/// An image with those near it. It has rows of macroblocks that can be cleaned on their own.
-struct Cleaner {
-    planes: Arc<[Vec<u8>; 3]>,
+/// An image with those near it.
+struct Cleaner<'a> {
+    planes: &'a [Vec<u8>; 3],
     /// In macroblocks.
     size: (usize, usize),
     sources: Vec<Source>,
 }
 
 /// Averages an image with others. `size` is in macroblocks, and `step` is that of the quantizer.
+/// Returns nothing if there is no noise.
 pub(super) fn clean(
-    planes: &Arc<[Vec<u8>; 3]>,
-    others: &Arc<[Other]>,
+    planes: &[Vec<u8>; 3],
+    others: &[Other],
     size: (usize, usize),
     step: f32,
-    pool: Option<&Pool<Task>>,
-) -> Arc<[Vec<u8>; 3]> {
-    let sources = {
-        let others = others.clone();
-        job::for_each(others.len(), pool, move |i| Source::new(&others[i], size))
-    };
-    let cleaner = Arc::new(Cleaner {
-        planes: planes.clone(),
+) -> Option<[Vec<u8>; 3]> {
+    let cleaner = Cleaner {
+        planes,
         size,
-        sources,
-    });
-    let found: Arc<Vec<Vec<Found>>> = {
-        let cleaner = cleaner.clone();
-        Arc::new(job::for_each(size.1, pool, move |y| cleaner.follow(y)))
+        sources: others
+            .iter()
+            .map(|other| Source::new(other, size))
+            .collect(),
     };
+    let found: Vec<_> = (0..size.1).map(|y| cleaner.follow(y)).collect();
     let noise = cleaner.noise(&found);
     if noise == 0.0 {
-        return planes.clone();
+        return None;
     }
     let [lowest, highest] = LIMITS.map(|limit| limit * step * step);
     let tolerance = Tolerance::new((ABOVE_NOISE * noise).clamp(lowest, highest));
-    let averages: Arc<Vec<Averages>> = {
-        let cleaner = cleaner.clone();
-        Arc::new(job::for_each(size.1, pool, move |y| {
-            cleaner.average(y, &found[y], &tolerance)
-        }))
-    };
-    let changes = {
-        let averages = averages.clone();
-        job::for_each(3, pool, move |plane| {
-            let differences = averages.iter().flat_map(|row| &row.differences[plane]);
-            let width = if plane == 0 { size.0 * 16 } else { size.0 * 8 };
-            Areas::new(differences.copied().collect(), width).choose(step)
-        })
-    };
-    let rows = job::for_each(size.1, pool, move |y| {
-        [0, 1, 2].map(|plane| {
-            let size = if plane == 0 { 16 } else { 8 };
-            changes[plane].add_to(&averages[y].samples[plane], y * size)
-        })
-    });
-    Arc::new([0, 1, 2].map(|plane| {
-        let rows: Vec<&[u8]> = rows.iter().map(|row| &*row[plane]).collect();
-        rows.concat()
+    let averages: Vec<_> = (found.iter().enumerate())
+        .map(|(y, found)| cleaner.average(y, found, &tolerance))
+        .collect();
+    Some([0, 1, 2].map(|plane| {
+        let differences = averages.iter().flat_map(|row| &row.differences[plane]);
+        let size_of_mb = if plane == 0 { 16 } else { 8 };
+        let changes = Areas::new(differences.copied().collect(), size.0 * size_of_mb).choose(step);
+        let rows = averages.iter().enumerate();
+        let rows = rows.map(|(y, row)| changes.add_to(&row.samples[plane], y * size_of_mb));
+        rows.collect::<Vec<_>>().concat()
     }))
 }
 
@@ -151,7 +128,7 @@ struct Averages {
     differences: [Vec<f32>; 3],
 }
 
-impl Cleaner {
+impl Cleaner<'_> {
     /// The samples of a plane from a macroblock on.
     fn block(&self, plane: usize, (x, y): (usize, usize)) -> Block<'_> {
         let size = if plane == 0 { 16 } else { 8 };
@@ -419,7 +396,8 @@ mod tests {
                 weight: 0.8,
             }
         });
-        clean(planes, &others.collect(), SIZE, 8.0, None)
+        let others: Vec<Other> = others.collect();
+        clean(planes, &others, SIZE, 8.0).map_or(planes.clone(), Arc::new)
     }
 
     /// The average of the squares of the differences, without the parts that move in and out.

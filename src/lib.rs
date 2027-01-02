@@ -62,6 +62,7 @@ mod motion;
 pub mod nal;
 mod neighbours;
 mod partitions;
+mod parts;
 mod picture;
 mod pool;
 mod pps;

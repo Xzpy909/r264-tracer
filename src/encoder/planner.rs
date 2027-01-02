@@ -259,7 +259,7 @@ impl Background {
         let (sender, results) = mpsc::channel();
         Background {
             recent: planner.lookahead.clone(),
-            planner: Arc::new(InOrder::endless((planner, sender))),
+            planner: Arc::new(InOrder::new((planner, sender))),
             results,
             events: 0,
             open: 0,
@@ -284,7 +284,7 @@ impl Background {
             happen(&planner, number, Event::Image(image, preview));
         };
         match pool.filter(|_| self.delay > 0) {
-            Some(pool) => pool.submit(Box::new(task)),
+            Some(pool) => pool.submit(Task::planning(task)),
             None => task(),
         }
         self.events += 1;
@@ -333,7 +333,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a thread of the encoder has failed")]
     fn a_failure_is_noticed() {
-        let lookahead = Lookahead::new((1, 1), 3, 1, true, false);
+        let lookahead = Lookahead::new((1, 1), 3, 1, true, false, None);
         let mut background = Background::new(Planner::new(lookahead, 4, 250, &[]), 4, (1, 1), true);
         // There cannot be an image without samples.
         let planes: Arc<[Vec<u8>; 3]> = Default::default();

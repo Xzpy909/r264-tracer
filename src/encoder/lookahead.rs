@@ -6,11 +6,13 @@
 //! it, so it is worth more bits the more there are.
 
 use std::collections::HashMap;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::approximate::{exp2, log2};
 use super::cost::{Block, Lambda, satd};
 use super::interpolated::Interpolated;
+use super::job::{Task, for_each};
 use super::search::{Method, Search};
 use super::weights::{Brightness, fade};
 use crate::inter::{self, Area, MotionVector};
@@ -309,6 +311,8 @@ pub(super) struct Lookahead {
     is_far: bool,
     /// Whether the places of P-frames come from a comparison of all possible ones.
     compares_groups: bool,
+    /// Leads to other threads that can help.
+    others: Option<Sender<Task>>,
 }
 
 impl Lookahead {
@@ -318,6 +322,7 @@ impl Lookahead {
         levels: u32,
         is_far: bool,
         compares_groups: bool,
+        others: Option<Sender<Task>>,
     ) -> Lookahead {
         Lookahead {
             previews: Vec::new(),
@@ -327,6 +332,7 @@ impl Lookahead {
             levels,
             is_far,
             compares_groups,
+            others,
         }
     }
 
@@ -356,6 +362,9 @@ impl Lookahead {
     pub fn prepare(&self) {
         let last = self.previews.len() - 1;
         self.previews[last].content();
+        if self.is_far && last > 0 && self.previews[last].role.is_none() {
+            self.novelty_without_motion(last);
+        }
         let steps =
             || (1..=last.min(self.b_frames + 1)).map(|steps| (last - steps, steps as isize));
         for (before, _) in steps().filter(|&(_, steps)| self.is_certain(-steps)) {
@@ -666,12 +675,16 @@ impl Lookahead {
 
     /// The costs of the pictures in a group with one P-frame.
     fn group_cost(&self, before: usize, after: usize) -> f64 {
-        let steps = steps(before, after, self.levels).into_iter();
-        let costs = steps.map(|step| {
-            let costs = self.costs(step.index, step.sides);
-            costs.sum as f64 * favour(&step, [before, after])
+        let steps = steps(before, after, self.levels);
+        // Most of them are known if all groups are compared.
+        let others = self.others.as_ref().filter(|_| !self.compares_groups());
+        let this = self.clone();
+        let costs = for_each(steps.len(), others, move |i| {
+            let step = &steps[i];
+            let sum = this.costs(step.index, step.sides).sum;
+            sum as f64 * favour(step, [before, after])
         });
-        costs.sum()
+        costs.iter().sum()
     }
 
     /// Divides a group into smaller ones where it is hard to predict and that helps. Returns
