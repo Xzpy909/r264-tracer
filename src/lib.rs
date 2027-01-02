@@ -63,6 +63,7 @@ pub mod nal;
 mod neighbours;
 mod partitions;
 mod picture;
+mod pool;
 mod pps;
 #[cfg(test)]
 mod random_syntax;

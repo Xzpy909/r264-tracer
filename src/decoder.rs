@@ -5,11 +5,12 @@ use std::sync::Arc;
 use crate::dpb::{Base, Decoded, Dpb, OrderCount, OtherViews, Quality};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
-use crate::job::{HalfFrame, Job, Pool, Slice, Task};
+use crate::job::{HalfFrame, Job, Slice, Task};
 use crate::layers::{LayerSlice, Layers, Pending, pair_fields};
 use crate::nal::{self, AvcConfig, NalType, NalUnit, ViewHeader};
 use crate::partitions::{Part, Partitions};
 use crate::picture::Picture;
+use crate::pool::{Pool, Work};
 use crate::pps::Pps;
 use crate::sei::{self, PictureTiming, RecoveryPoint, SeiMessage};
 use crate::shared::SharedPicture;
@@ -56,7 +57,7 @@ pub struct Decoder {
     messages: Vec<SeiMessage>,
     /// Bytes of the length before each NAL unit of a sample.
     length_size: usize,
-    pool: Option<Pool>,
+    pool: Option<Pool<Task>>,
     /// The latest pictures that went to the pool.
     in_progress: VecDeque<Arc<SharedPicture>>,
 }

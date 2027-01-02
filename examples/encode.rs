@@ -11,6 +11,7 @@
 //!
 //! - `--quality 30` for smaller files than with the usual 23
 //! - `--speed 4` for the fastest settings, or 0 for the smallest files
+//! - `--threads 1` to use a single thread instead of one for each core
 //! - `--bitrate 2000` for an average of 2000 kbit/s instead
 //! - `--passes 2` to go through the file twice for that, with about the same quality
 //!   everywhere
@@ -46,7 +47,7 @@ fn main() -> ExitCode {
     let [input, output, options @ ..] = args.as_slice() else {
         eprintln!(
             "usage: encode <input.y4m> <output.h264> [--quality <0 to 51>] \
-             [--speed <0 to {}>] [--bitrate <kbit/s>] [--passes <1 or 2>] \
+             [--speed <0 to {}>] [--threads <count>] [--bitrate <kbit/s>] [--passes <1 or 2>] \
              [--pass <1 or 2> --stats <file>] [--max-bitrate <kbit/s>[:<kbit>]] \
              [--quantizer <0 to 51>] [--masking <true or false>] [--lookahead <frames>] \
              [--key-frames <interval>] [--profile <baseline, main or high>] \
@@ -94,6 +95,7 @@ fn encode(name: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn 
                 settings.rate_control = RateControl::Quality(value.parse()?);
             }
             [name, value] if name == "--speed" => settings.speed = value.parse()?,
+            [name, value] if name == "--threads" => settings.threads = value.parse()?,
             [name, value] if name == "--bitrate" => {
                 settings.rate_control = RateControl::Bitrate(kilobits(value)?);
             }

@@ -41,19 +41,24 @@ mod cabac;
 mod cavlc;
 mod cost;
 mod effort;
+mod finish;
 mod headers;
+mod in_order;
 mod interpolated;
+mod job;
 mod lookahead;
-mod macroblock;
 mod passes;
+mod planner;
 mod quantize;
 mod rate;
+mod row;
 mod search;
 mod syntax;
 #[cfg(test)]
 mod tests;
 mod transform;
 mod weights;
+mod write;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -63,9 +68,9 @@ use crate::dpb::{Dpb, OrderCount, Reference};
 use crate::macroblock::slice_contexts;
 use crate::nal::NalUnit;
 use crate::picture::Picture;
+use crate::pool::Pool;
 use crate::pps::Pps;
 use crate::recovery::Damage;
-use crate::sample::Planes;
 use crate::scaling::LevelScale;
 use crate::shared::{SharedPicture, View};
 use crate::slice::SliceHeader;
@@ -75,16 +80,18 @@ use bits::write_nal;
 use cabac::CabacEncoder;
 use cavlc::CavlcEncoder;
 use effort::{EFFORTS, Effort};
+use finish::{Finisher, Margins};
 use headers::{Headers, PPS_HEADER, SPS_HEADER, SliceKind, SliceStart};
-use interpolated::{Chroma, Interpolated};
-use lookahead::{Hints, Lookahead, Plan, Role};
-use macroblock::{Origin, PictureCoder};
+use lookahead::{Lookahead, Role};
 use passes::Measured;
 pub use passes::{Analysis, FirstPass};
+use planner::{Arrived, Background, Planned, Planner};
 use quantize::{Quantizer, all_quantizers};
-use rate::{Expected, Rate};
+use rate::Rate;
+use row::{Input, Origin};
 use syntax::Entropy;
 use weights::{Brightness, choose_weights};
+use write::SliceWriter;
 
 /// How much finer the quantizer of key frames is. All frames after them gain from
 /// their quality.
@@ -106,12 +113,11 @@ fn role_offset(role: Role) -> f32 {
     }
 }
 
-/// The place of a picture in the order in which they are shown has to fit into 31
-/// bits, and each one counts twice.
-const LONGEST_INTERVAL: u32 = 1 << 29;
-
 /// More would take much memory for images that wait, and hardly change anything.
 const LONGEST_LOOKAHEAD: u16 = 250;
+
+/// Not even large pictures have work for more at the same time.
+const MOST_THREADS: usize = 64;
 
 /// Why something could not be encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +265,10 @@ pub struct Settings {
     /// takes a quarter to a half of the time, and makes files about 3% larger at the same
     /// quality.
     pub speed: u8,
+    /// How many threads to use at most, by default one for each core of the processor. With
+    /// 1, only the one that calls does all the work. The stream does not depend on this, but
+    /// with more than one and a lookahead, packets come a few images later.
+    pub threads: usize,
 }
 
 impl Settings {
@@ -285,6 +295,7 @@ impl Settings {
             reference_frames: 3,
             b_frames: 3,
             speed: 2,
+            threads: std::thread::available_parallelism().map_or(1, usize::from),
         }
     }
 
@@ -337,7 +348,15 @@ impl Settings {
         if self.speed > Settings::MAX_SPEED {
             return Err(EncodeError::InvalidSetting("speed"));
         }
+        if self.threads == 0 {
+            return Err(EncodeError::InvalidSetting("threads"));
+        }
         Ok(())
+    }
+
+    /// Whether all macroblocks of a picture have the same quantizer.
+    fn is_even(&self) -> bool {
+        matches!(self.rate_control, RateControl::Quantizer(_))
     }
 }
 
@@ -453,18 +472,6 @@ impl DecodingTimes {
     }
 }
 
-/// An image that waits for its turn.
-struct Waiting {
-    /// In whole macroblocks.
-    planes: [Vec<u8>; 3],
-    brightness: Brightness,
-    timestamp: i64,
-    /// How many there are since the last flush.
-    number: u64,
-    /// How many there are in all.
-    total: usize,
-}
-
 /// A picture that later ones can be predicted from.
 struct Kept {
     origin: Origin,
@@ -485,22 +492,17 @@ pub struct Encoder {
     /// What the decoder will make of the headers.
     sps: Arc<Sps>,
     pps: Pps,
-    scale: LevelScale,
-    quantizers: Vec<[Quantizer; 2]>,
+    /// See [`Input::sps`].
+    sps_of_two_rows: Arc<Sps>,
+    scale: Arc<LevelScale>,
+    quantizers: Arc<Vec<[Quantizer; 2]>>,
+    /// The threads besides the one that calls, if there are any.
+    pool: Option<Pool<job::Task>>,
     rate: Rate,
-    /// How many images there are since the last flush.
-    number: u64,
-    /// And how many in all.
+    /// How many images there are so far.
     total: usize,
-    /// The number of the last key frame.
-    key_number: u64,
+    background: Background,
     is_odd_idr: bool,
-    /// The images that are not encoded yet. If `has_first` is set, they come after one
-    /// that is.
-    waiting: VecDeque<Waiting>,
-    has_first: bool,
-    /// Has the same images.
-    lookahead: Lookahead,
     /// The reference pictures that the decoder has, in decoding order.
     kept: Vec<Kept>,
     /// That of the next picture, see [`SliceStart::frame_number`].
@@ -523,7 +525,7 @@ impl fmt::Debug for Encoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Encoder")
             .field("settings", &self.settings)
-            .field("number", &self.number)
+            .field("images", &self.total)
             .finish_non_exhaustive()
     }
 }
@@ -537,27 +539,40 @@ impl Encoder {
         let pps = Pps::parse(&headers.pps, |_| 1).expect("the encoder writes valid headers");
         let scale = LevelScale::new(None, None, false);
         let effort = EFFORTS[usize::from(settings.speed)];
+        let threads = settings.threads.min(MOST_THREADS);
+        let sps_of_two_rows = Sps {
+            pic_height_in_map_units: 2,
+            ..sps.clone()
+        };
+        let size = [settings.width, settings.height].map(|size| size.div_ceil(16));
+        let lookahead = Lookahead::new(
+            size.into(),
+            headers.b_frames,
+            headers.b_levels,
+            settings.lookahead > 0,
+            effort.compares_groups,
+        );
+        let needed = usize::from(settings.lookahead).max(headers.b_frames);
+        let planner = Planner::new(lookahead, needed, settings.key_frame_interval);
+        // The next group of pictures is planned while the last one is encoded.
+        let delay = match threads > 1 && settings.lookahead > 0 {
+            true => headers.b_frames + 1,
+            false => 0,
+        };
+        let masks = settings.masking && !settings.is_even();
         Ok(Encoder {
-            quantizers: all_quantizers(&scale),
+            quantizers: Arc::new(all_quantizers(&scale)),
             rate: Rate::new(&settings),
-            lookahead: Lookahead::new(
-                (settings.width.div_ceil(16), settings.height.div_ceil(16)),
-                headers.b_frames,
-                headers.b_levels,
-                settings.lookahead > 0,
-                effort.compares_groups,
-            ),
+            background: Background::new(planner, delay, size.into(), masks),
             settings,
             headers,
             sps: Arc::new(sps),
             pps,
-            scale,
-            number: 0,
+            sps_of_two_rows: Arc::new(sps_of_two_rows),
+            scale: Arc::new(scale),
+            pool: (threads > 1).then(|| Pool::new(threads - 1)),
             total: 0,
-            key_number: 0,
             is_odd_idr: false,
-            waiting: VecDeque::new(),
-            has_first: false,
             kept: Vec::new(),
             frame_number: 0,
             next_id: 0,
@@ -600,30 +615,23 @@ impl Encoder {
             return Err(EncodeError::OtherVideo);
         }
         let planes = image.to_macroblocks(width, height)?;
-        let brightness = Brightness::of(&planes);
-        let masks = self.settings.masking && !self.is_even();
-        let role = self.roles.as_ref().map(|roles| roles[self.total]);
-        self.lookahead.push(&planes, brightness, masks, role);
-        self.waiting.push_back(Waiting {
-            planes,
-            brightness,
+        let arrived = Arrived {
+            planes: Arc::new(planes),
             timestamp,
-            number: self.number,
             total: self.total,
-        });
+            role: self.roles.as_ref().map(|roles| roles[self.total]),
+        };
         self.decoding_times.timestamps.push_back(timestamp);
-        self.number += 1;
         self.total += 1;
-        let needed = usize::from(self.settings.lookahead).max(self.headers.b_frames);
-        while self.waiting.len() > needed {
-            self.encode_next();
-        }
+        self.background.add(arrived, self.pool.as_ref());
+        self.encode_planned();
         Ok(())
     }
 
-    /// Whether all macroblocks of a picture have the same quantizer.
-    fn is_even(&self) -> bool {
-        matches!(self.settings.rate_control, RateControl::Quantizer(_))
+    fn encode_planned(&mut self) {
+        while let Some(picture) = self.background.next() {
+            self.picture(&picture);
+        }
     }
 
     /// The next packet of the stream, if there is one yet.
@@ -634,62 +642,8 @@ impl Encoder {
     /// Completes the packets of all images so far. The next image starts with a key
     /// frame.
     pub fn flush(&mut self) {
-        while !self.waiting.is_empty() {
-            self.encode_next();
-        }
-        self.forget_first();
-        self.number = 0;
-    }
-
-    fn forget_first(&mut self) {
-        if std::mem::take(&mut self.has_first) {
-            self.lookahead.drop_first(1);
-        }
-    }
-
-    /// The place in the lookahead of the next key frame after the first image, or the
-    /// number of images if it is not among them.
-    fn next_key_frame(&mut self) -> usize {
-        let coded = usize::from(self.has_first);
-        let last = match self.has_first {
-            true => self.key_number,
-            false => self.waiting[0].number,
-        };
-        let interval = self.settings.key_frame_interval.min(LONGEST_INTERVAL);
-        let end = coded + self.waiting.len();
-        for place in 1..end {
-            let age = self.waiting[place - coded].number - last;
-            let share = age as f64 / f64::from(interval);
-            if age >= interval.into() || self.lookahead.is_new_scene(place, share) {
-                return place;
-            }
-        }
-        end
-    }
-
-    /// Encodes the next key frame, or the next P-frame and the B-frames before it. There
-    /// have to be images.
-    fn encode_next(&mut self) {
-        let mut end = self.next_key_frame();
-        if self.has_first && end == 1 {
-            self.forget_first();
-            end = self.next_key_frame();
-        }
-        let plan = self.lookahead.plan(end, !self.has_first);
-        let mut count = 0;
-        for (i, step) in plan.steps.iter().enumerate() {
-            // A group ends where the next one starts.
-            if i > 0 && matches!(step.role, Role::Key | Role::P) {
-                break;
-            }
-            self.picture(&plan, i);
-            count += 1;
-        }
-        self.waiting.drain(..count);
-        // The last one of them stays in the lookahead.
-        let done = usize::from(self.has_first) + count;
-        self.lookahead.drop_first(done - 1);
-        self.has_first = true;
+        self.background.flush();
+        self.encode_planned();
     }
 
     /// The pictures before the one with this place in the order, and those after it,
@@ -707,18 +661,19 @@ impl Encoder {
         })
     }
 
-    /// Encodes the picture of a step and adds its packet.
-    fn picture(&mut self, plan: &Plan, step: usize) {
-        let role = plan.steps[step].role;
-        let place = plan.steps[step].index;
-        let image = &self.waiting[place - usize::from(self.has_first)];
+    /// Encodes a picture and adds its packet.
+    fn picture(&mut self, planned: &Planned) {
+        let &Planned {
+            role,
+            order,
+            brightness,
+            ref expected,
+            ..
+        } = planned;
         if role == Role::Key {
             self.kept.clear();
             self.frame_number = 0;
-            self.key_number = image.number;
         }
-        let order = 2 * (image.number - self.key_number) as i32;
-        let brightness = image.brightness;
         let sides = self.sides(order);
         let kind = match role {
             Role::Key => SliceKind::Key {
@@ -733,7 +688,7 @@ impl Encoder {
                     references: sides[0].len() as u32,
                     first: self.changed_order(&sides[0]),
                     weights: has_weights
-                        .then(|| choose_weights(&image.planes, &brightness, references)),
+                        .then(|| choose_weights(&planned.planes, &brightness, references)),
                 }
             }
             Role::B | Role::BReference => SliceKind::B {
@@ -762,25 +717,15 @@ impl Encoder {
             has_cabac: self.headers.has_cabac,
         };
 
-        let expected: Vec<Expected> = (plan.steps[step..].iter())
-            .zip(&plan.differences[step..])
-            .map(|(step, &difference)| Expected {
-                number: image.total + step.index - place,
-                role: step.role,
-                difference: difference * f64::from(-role_offset(step.role) / 6.0).exp2(),
-            })
-            .collect();
-        let mut quantizer = self.rate.choose(&expected);
+        let mut quantizer = self.rate.choose(expected);
         let mut tries = 0;
-        let (data, shared) = loop {
+        let (data, (shared, margins)) = loop {
             let base = quantizer as f32 + role_offset(role);
             let qp = |offset: f32| (base + offset).round().clamp(0.0, 51.0) as u8;
-            let qps: Vec<u8> = match self.is_even() {
-                true => vec![qp(0.0); plan.offsets[place].len()],
-                false => plan.offsets[place]
-                    .iter()
-                    .map(|&offset| qp(offset))
-                    .collect(),
+            let offsets = planned.offsets.iter();
+            let qps: Arc<[u8]> = match self.settings.is_even() {
+                true => offsets.map(|_| qp(0.0)).collect(),
+                false => offsets.map(|&offset| qp(offset)).collect(),
             };
             let sum: usize = qps.iter().map(|&qp| usize::from(qp)).sum();
             start.qp = (sum / qps.len()) as u8;
@@ -790,19 +735,18 @@ impl Encoder {
                 write_nal(&mut data, format, SPS_HEADER, &self.headers.sps);
                 write_nal(&mut data, format, PPS_HEADER, &self.headers.pps);
             }
-            let hints = &plan.hints[step];
-            let shared = self.slice(&image.planes, &start, &qps, &lists, hints, &mut data);
+            let result = self.slice(planned, &start, &qps, &lists, &mut data);
             let bits = data.len() * 8;
-            match self.rate.retry(&expected, quantizer, bits, tries) {
+            match self.rate.retry(expected, quantizer, bits, tries) {
                 Some(coarser) => quantizer = coarser,
-                None => break (data, shared),
+                None => break (data, result),
             }
             tries += 1;
         };
         self.rate.add(&expected[0], quantizer, data.len() * 8);
         if let Some(measured) = &mut self.measured {
             measured.push(Measured {
-                number: image.total,
+                number: expected[0].number,
                 role,
                 quantizer: quantizer as f32,
                 bits: (data.len() * 8) as u32,
@@ -813,24 +757,20 @@ impl Encoder {
         }
         #[cfg(test)]
         self.results
-            .insert(image.timestamp, View::whole(shared.clone()));
+            .insert(planned.timestamp, View::whole(shared.clone()));
         self.packets.push_back(Packet {
             data,
-            timestamp: image.timestamp,
+            timestamp: planned.timestamp,
             decoding_timestamp: self.decoding_times.next(self.headers.reordered()),
             is_key_frame: role == Role::Key,
             is_discardable: role == Role::B,
         });
-        if role == Role::B {
+        let Some(margins) = margins else {
             return;
-        }
+        };
         if let Some(place) = dropped {
             self.kept.remove(place);
         }
-        let (width, height) = (shared.width, shared.height);
-        let luma = Interpolated::new(shared.samples(0, 0), width, height);
-        let chroma =
-            [1, 2].map(|plane| Chroma::new(shared.samples(plane, 0), width / 2, height / 2));
         self.kept.push(Kept {
             origin: Origin {
                 reference: Reference {
@@ -844,8 +784,7 @@ impl Encoder {
                     is_other_view: false,
                     damage: Damage::NONE,
                 },
-                luma: Arc::new(luma),
-                chroma: Arc::new(chroma),
+                margins: Arc::new(margins),
             },
             frame_number: self.frame_number,
             brightness,
@@ -869,17 +808,16 @@ impl Encoder {
         wanted[..count.unwrap_or(wanted.len())].to_vec()
     }
 
-    /// Encodes a picture, which is given in whole macroblocks, and adds its NAL unit
-    /// to `data`. Returns what the decoder will make of it.
+    /// Encodes a picture with these quantizers and adds its NAL unit to `data`. Returns what
+    /// the decoder will make of it, with margins if others can be predicted from it.
     fn slice(
         &self,
-        source: &[Vec<u8>; 3],
+        planned: &Planned,
         start: &SliceStart,
-        qps: &[u8],
+        qps: &Arc<[u8]>,
         lists: &[Vec<Origin>; 2],
-        hints: &Hints,
         data: &mut Vec<u8>,
-    ) -> Arc<SharedPicture> {
+    ) -> (Arc<SharedPicture>, Option<Margins>) {
         // The decoder's view of the picture, which deblocking needs.
         let nal = [&[start.nal_header()], &*start.write().finish()].concat();
         let nal = NalUnit::parse(&nal).expect("the encoder writes valid headers");
@@ -899,60 +837,49 @@ impl Encoder {
         });
         let context = SliceContext::new(&self.sps, &self.pps, &header, references, order_count);
         let started = (order_count, trust);
-        let mut picture = Picture::new(self.sps.clone(), header.clone(), started, false);
-        let slice = picture.add_slice(&header, &self.pps);
-        let empty = Planes::Eight(Default::default());
-        let Planes::Eight(planes) = std::mem::replace(&mut picture.planes, empty) else {
-            unreachable!("the encoder only makes 8-bit pictures");
-        };
 
         let has_8x8 = self.settings.profile == Profile::High;
-        let writer = start.write();
-        let entropy = match self.headers.has_cabac {
-            true => Entropy::Cabac(CabacEncoder::new(
-                writer.align_with_ones(),
-                slice_contexts(&header),
-            )),
-            false => Entropy::Cavlc(CavlcEncoder::new(writer, has_8x8)),
-        };
-        let mut coder = PictureCoder {
-            source,
-            planes,
-            picture,
-            context,
-            references: lists,
-            entropy,
-            slice,
-            qps,
-            qp: [0; 2],
-            last_qp: start.qp as i8,
-            last_qp_changed: false,
-            quantizers: &self.quantizers,
-            scale: &self.scale,
-            level: self.headers.level,
-            has_8x8,
-            effort: self.effort,
-            hints,
-            vectors_before: 0,
-        };
-        coder.run();
-        let PictureCoder {
-            planes,
-            mut picture,
-            entropy,
-            ..
-        } = coder;
-        write_nal(
-            data,
-            self.settings.stream_format,
-            start.nal_header(),
-            &entropy.finish(),
-        );
-
-        picture.planes = Planes::Eight(planes);
-        let shared = picture.shared();
-        // This deblocks it.
-        picture.finish(&[]);
-        shared
+        let mut raw = Vec::new();
+        loop {
+            let mut picture = Picture::new(self.sps.clone(), header.clone(), started, false);
+            picture.add_slice(&header, &self.pps);
+            let finisher = Finisher::new(picture, start.qp, start.is_reference);
+            let input = Arc::new(Input {
+                rows: self.settings.height.div_ceil(16),
+                sps: self.sps_of_two_rows.clone(),
+                header: header.clone(),
+                started,
+                source: planned.planes.clone(),
+                context: context.clone(),
+                references: lists.clone(),
+                qps: qps.clone(),
+                quantizers: self.quantizers.clone(),
+                scale: self.scale.clone(),
+                level: self.headers.level,
+                has_8x8,
+                has_cabac: self.headers.has_cabac,
+                effort: self.effort,
+                hints: planned.hints.clone(),
+                raw: raw.clone(),
+            });
+            let writer = start.write();
+            let entropy = match self.headers.has_cabac {
+                true => Entropy::Cabac(CabacEncoder::new(
+                    writer.align_with_ones(),
+                    slice_contexts(&header),
+                )),
+                false => Entropy::Cavlc(CavlcEncoder::new(writer, has_8x8)),
+            };
+            let writer = SliceWriter::new(input.clone(), entropy, start.qp);
+            let (writer, finisher) = job::run(input, writer, finisher, self.pool.as_ref());
+            match writer.finish() {
+                Ok(bytes) => {
+                    let format = self.settings.stream_format;
+                    write_nal(data, format, start.nal_header(), &bytes);
+                    return finisher.finish();
+                }
+                Err(too_large) => raw.extend(too_large),
+            }
+        }
     }
 }

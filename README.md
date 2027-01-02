@@ -234,8 +234,8 @@ fades, both transforms, CABAC and CAVLC, motion vectors in quarters of a sample 
 deblocking. It can aim for a constant quality or an average bit rate, and keep to a
 maximum bit rate. For that it looks ahead to find new scenes and the parts that later
 frames reuse. In two passes, it reaches a bit rate with about the same quality
-everywhere. There are five speeds to choose from. Still missing are several threads, and
-slower settings for even smaller files. The
+everywhere. There are five speeds to choose from, and it uses all cores of the processor.
+Still missing are slower settings for even smaller files. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
 
 It does not write MP4 or MKV files, but gives programs for them all they need: packets

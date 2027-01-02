@@ -13,14 +13,6 @@ pub(super) struct BitWriter {
     count: u32,
 }
 
-/// What it takes to go back to an earlier moment.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Mark {
-    len: usize,
-    rest: u64,
-    count: u32,
-}
-
 impl BitWriter {
     /// `u(n)` for `n` up to 32.
     #[inline]
@@ -56,19 +48,6 @@ impl BitWriter {
     /// How many bits there are so far.
     pub fn bit_count(&self) -> usize {
         self.bytes.len() * 8 + self.count as usize
-    }
-
-    pub fn mark(&self) -> Mark {
-        Mark {
-            len: self.bytes.len(),
-            rest: self.rest,
-            count: self.count,
-        }
-    }
-
-    pub fn go_back(&mut self, to: Mark) {
-        self.bytes.truncate(to.len);
-        (self.rest, self.count) = (to.rest, to.count);
     }
 
     /// Fills up the last byte with zeros.

@@ -25,17 +25,6 @@ pub(super) struct CabacEncoder {
     full_bytes: usize,
 }
 
-/// What it takes to go back to an earlier moment.
-pub(super) struct Checkpoint {
-    contexts: Contexts,
-    len: usize,
-    low: u64,
-    range: u32,
-    pending: i32,
-    held: Option<u8>,
-    full_bytes: usize,
-}
-
 impl CabacEncoder {
     /// Continues after `bytes`.
     pub fn new(bytes: Vec<u8>, contexts: Contexts) -> CabacEncoder {
@@ -48,28 +37,6 @@ impl CabacEncoder {
             held: None,
             full_bytes: 0,
         }
-    }
-
-    pub fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            contexts: self.contexts,
-            len: self.bytes.len(),
-            low: self.low,
-            range: self.range,
-            pending: self.pending,
-            held: self.held,
-            full_bytes: self.full_bytes,
-        }
-    }
-
-    pub fn go_back(&mut self, to: Checkpoint) {
-        self.contexts = to.contexts;
-        self.bytes.truncate(to.len);
-        self.low = to.low;
-        self.range = to.range;
-        self.pending = to.pending;
-        self.held = to.held;
-        self.full_bytes = to.full_bytes;
     }
 
     /// How many bits there are so far, give or take a few.
@@ -329,11 +296,6 @@ mod tests {
             if increment.is_none() && levels.iter().all(|&level| level == 0) {
                 levels[63] = 1;
             }
-            let before = encoder.checkpoint();
-            // What was taken back must not leave a trace.
-            encoder.residual_block(0, Some(1), &[3; 4]);
-            encoder.motion_vector_difference(40, 0, 77);
-            encoder.go_back(before);
             encoder.residual_block(category, increment, &levels);
             encoder.motion_vector_difference(47, 2, levels[0].into());
             blocks.push(levels);

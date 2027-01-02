@@ -71,6 +71,7 @@ fn ffmpeg_decodes_the_same() {
             settings.key_frame_interval = 14;
             // All of them, and in another order for each source.
             settings.speed = ((i + height / 16) % (usize::from(Settings::MAX_SPEED) + 1)) as u8;
+            settings.threads = 1 + i % 4;
             // 0 to 7, and different ones for each source.
             settings.b_frames = ((usize::from(quantizer) + width / 16) % 8) as u8;
             // Each source has all of these.

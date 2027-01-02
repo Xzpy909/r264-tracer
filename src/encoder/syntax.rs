@@ -2,8 +2,8 @@
 //! contexts from clause 9.3.2 and 9.3.3.1). This is the reverse of
 //! [`crate::syntax`].
 
-use super::cabac::{self, CabacEncoder};
-use super::cavlc::{self, CavlcEncoder};
+use super::cabac::CabacEncoder;
+use super::cavlc::CavlcEncoder;
 use super::quantize::Levels;
 use crate::cavlc::Context;
 use crate::macroblock::BLOCK_ORDER;
@@ -77,8 +77,21 @@ impl Coded {
 }
 
 /// Whether the stream has a quantizer and levels for a macroblock.
-pub(super) fn has_levels(mb: &Macroblock) -> bool {
+fn has_levels(mb: &Macroblock) -> bool {
     mb.kind == Kind::Intra16x16 || mb.coded_block_pattern != 0
+}
+
+/// Gives a macroblock the quantizer that decoders take for it. Without levels, that is the
+/// one of the `last` macroblock, because the stream does not tell another one. To the
+/// deblocking filter, I_PCM has a quantizer of 0, and the next macroblock does not notice.
+pub(super) fn follow_qp(mb: &mut Macroblock, last: &mut i8) {
+    if mb.kind == Kind::Pcm {
+        return;
+    }
+    if !has_levels(mb) {
+        mb.qp = *last;
+    }
+    *last = mb.qp;
 }
 
 /// The entropy encoder of a slice.
@@ -88,29 +101,7 @@ pub(super) enum Entropy {
     Cabac(CabacEncoder),
 }
 
-/// What it takes to go back to an earlier moment.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum Checkpoint {
-    Cavlc(cavlc::Checkpoint),
-    Cabac(cabac::Checkpoint),
-}
-
 impl Entropy {
-    pub fn checkpoint(&self) -> Checkpoint {
-        match self {
-            Entropy::Cavlc(cavlc) => Checkpoint::Cavlc(cavlc.checkpoint()),
-            Entropy::Cabac(cabac) => Checkpoint::Cabac(cabac.checkpoint()),
-        }
-    }
-
-    pub fn go_back(&mut self, to: Checkpoint) {
-        match (self, to) {
-            (Entropy::Cavlc(cavlc), Checkpoint::Cavlc(to)) => cavlc.go_back(to),
-            (Entropy::Cabac(cabac), Checkpoint::Cabac(to)) => cabac.go_back(to),
-            _ => unreachable!("a slice only has one kind"),
-        }
-    }
-
     /// How many bits there are so far, give or take a few.
     pub fn bit_count(&self) -> usize {
         match self {
@@ -119,9 +110,12 @@ impl Entropy {
         }
     }
 
-    /// Whether the profile does not allow what was written since the last checkpoint.
-    pub fn is_impossible(&self) -> bool {
-        matches!(self, Entropy::Cavlc(cavlc) if cavlc.is_impossible)
+    /// Whether there was something that the profile does not allow since the last call.
+    pub fn is_impossible(&mut self) -> bool {
+        match self {
+            Entropy::Cavlc(cavlc) => std::mem::take(&mut cavlc.is_impossible),
+            Entropy::Cabac(_) => false,
+        }
     }
 
     /// The samples of an I_PCM macroblock, after its type.
@@ -211,11 +205,10 @@ impl MacroblockWriter<'_> {
         self.intra_type(None);
     }
 
-    /// `macroblock_layer()` for the other kinds. The quantizer in the macroblock has to
-    /// be that of the last one if [`has_levels`] says no. This also notes the differences of
-    /// motion vectors in the macroblock.
-    pub fn macroblock(&mut self, coded: &mut Coded) {
-        let mb = &mut coded.macroblock;
+    /// `macroblock_layer()` for the other kinds. `mb` is the macroblock in `coded` after
+    /// [`follow_qp`], and gets what those after it need to know: the differences of motion
+    /// vectors and the number of levels in each block.
+    pub fn macroblock(&mut self, mb: &mut Macroblock, coded: &Coded) {
         match mb.kind {
             Kind::Intra4x4 | Kind::Intra8x8 => {
                 self.intra_type(Some((0, mb)));
