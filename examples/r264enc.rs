@@ -50,7 +50,7 @@ Quality and size
 Frames
   --key-frames NUMBER The most frames from one key frame to the next. Players can
                       start at these. Default: 250
-  --b-frames 0-16     The most B-frames in a row. Default: 3
+  --b-frames 0-16     The most B-frames in a row. Default: 7
   --references 1-16   How many other frames one can be predicted from. Default: 3
   --lookahead 0-250   How many frames it looks ahead. Default: 40
   --threads NUMBER    Default: one for each core

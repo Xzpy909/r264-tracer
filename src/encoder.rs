@@ -261,8 +261,9 @@ pub struct Settings {
     pub reference_frames: u8,
     /// How many B-frames there are at most between two other frames, 0 to 16. They can be
     /// predicted from both sides, which makes files smaller, but the encoder has to
-    /// wait for the frame after them. Very large pictures have none, because decoders
-    /// do not have room for two references.
+    /// wait for the frame after them. With a [`Settings::lookahead`], there are fewer where
+    /// that is better. Very large pictures have none, because decoders do not have room for
+    /// two references.
     pub b_frames: u8,
     /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. The
     /// usual 2 takes less than half as long as 0, and makes files 4% larger at the same
@@ -296,7 +297,7 @@ impl Settings {
             masking: true,
             key_frame_interval: 250,
             reference_frames: 3,
-            b_frames: 3,
+            b_frames: 7,
             speed: 2,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
         }
