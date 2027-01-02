@@ -820,7 +820,7 @@ fn bit_rates_are_reached() {
 #[test]
 fn the_buffer_never_runs_empty() {
     let max = limit(300_000, 150_000);
-    for rate_control in [RateControl::Quality(15.0), RateControl::Bitrate(250_000)] {
+    for rate_control in [RateControl::Quality(10.0), RateControl::Bitrate(250_000)] {
         for lookahead in [0, 25] {
             let mut settings = Settings::new(160, 96);
             settings.frame_rate = Some((25, 1));
@@ -865,7 +865,7 @@ fn mixed_scenes() -> impl Iterator<Item = Vec<u8>> {
 
 #[test]
 fn two_passes_reach_a_bit_rate() {
-    for bits_per_second in [150_000, 1_000_000] {
+    for bits_per_second in [40_000, 150_000, 1_000_000] {
         for lookahead in [0, 20] {
             let mut settings = with_bit_rate(bits_per_second);
             settings.lookahead = lookahead;

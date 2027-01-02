@@ -3,12 +3,13 @@
 use super::RowCoder;
 use super::residual::{Quantizers, put_dc, take_dc};
 use crate::encoder::cost::{Block, satd_8x8, satd_of_four};
+use crate::encoder::quantize::Quantizer;
 use crate::encoder::syntax::{Coded, Shape, predicted_mode};
 use crate::encoder::transform::restore;
-use crate::intra::{self, Available, Target};
+use crate::intra::{self, Target};
 use crate::macroblock::BLOCK_ORDER;
 use crate::neighbours::{Neighbours, Usable};
-use crate::picture::Kind;
+use crate::picture::{Kind, Macroblock};
 use crate::slice::SliceType;
 use crate::transform::{Scan, luma_dc};
 
@@ -22,6 +23,35 @@ const INTRA_BITS: u32 = 8;
 /// Bits for telling where the levels of sixteen blocks are, and not only of four.
 const INTRA_4X4_BITS: u32 = 36;
 
+/// The predictions of a square block in all nine modes, and what they cost. That is
+/// `u32::MAX` if there is none.
+pub(super) struct Modes<const N: usize> {
+    pub rows: [[[u8; N]; N]; 9],
+    pub costs: [u32; 9],
+}
+
+impl<const N: usize> Modes<N> {
+    /// The mode with the lowest cost.
+    pub fn best(&self) -> usize {
+        let modes = self.costs.iter().enumerate();
+        modes.min_by_key(|mode| mode.1).map_or(0, |mode| mode.0)
+    }
+
+    /// The mode with the lowest cost that was not taken before.
+    pub fn take_best(&mut self) -> Option<usize> {
+        let best = self.best();
+        (std::mem::replace(&mut self.costs[best], u32::MAX) < u32::MAX).then_some(best)
+    }
+
+    /// One of the predictions.
+    pub fn block(&self, mode: usize) -> Block<'_> {
+        Block {
+            samples: self.rows[mode].as_flattened(),
+            stride: N,
+        }
+    }
+}
+
 impl RowCoder<'_> {
     /// Codes the luma of an intra macroblock in the best way. Returns `None` if that costs
     /// more than `limit`.
@@ -34,18 +64,8 @@ impl RowCoder<'_> {
         limit: u32,
     ) -> Option<Coded> {
         let (at, stride) = self.picture.origin(address, 0);
-        let mut best_mode = (0, u32::MAX);
-        for mode in 0..4 {
-            if intra::predict_16x16(&mut self.target(0, at), mode, usable.whole()).is_err() {
-                continue;
-            }
-            let cost = self.difference(0, at, 16, false) + self.lambda().cost(MODE_BITS);
-            if cost < best_mode.1 {
-                best_mode = (mode, cost);
-            }
-        }
-        // Small blocks can only be so much better.
-        if best_mode.1 / 2 > limit {
+        let mut best_mode = self.predict_16x16(address, usable);
+        if best_mode.1 > self.input.effort.most_intra(limit) {
             return None;
         }
         let is_i = self.input.context.slice_type == SliceType::I;
@@ -75,7 +95,24 @@ impl RowCoder<'_> {
             }
             return Some(coded);
         }
-        (best_mode.1 < limit).then(|| self.intra_16x16(address, usable, best_mode.0, quantizers))
+        let quantizer = quantizers.luma;
+        (best_mode.1 < limit).then(|| self.intra_16x16(address, usable, best_mode.0, quantizer).0)
+    }
+
+    /// Finds the best mode for the whole luma. Returns which that is, and its cost.
+    pub(super) fn predict_16x16(&mut self, address: usize, usable: &Usable) -> (u8, u32) {
+        let (at, _) = self.picture.origin(address, 0);
+        let mut best = (0, u32::MAX);
+        for mode in 0..4 {
+            if intra::predict_16x16(&mut self.target(0, at), mode, usable.whole()).is_err() {
+                continue;
+            }
+            let cost = self.difference(0, at, 16, false) + self.lambda().cost(MODE_BITS);
+            if cost < best.1 {
+                best = (mode, cost);
+            }
+        }
+        best
     }
 
     /// Codes the luma of an Intra_4x4 or Intra_8x8 macroblock, and returns it with its
@@ -103,14 +140,17 @@ impl RowCoder<'_> {
         for i in (0..16).step_by(size * size) {
             let block = BLOCK_ORDER[i];
             let at = self.block_at(address, 0, block);
-            let (available, top_right) = usable.of_block(block % 4, block / 4, size);
             let mb = &coded.macroblock;
-            let predicted = predicted_mode(&self.picture, neighbours, mb, block);
-            let bits = |mode: u8| lambda.cost(if mode == predicted { 1 } else { 4 });
             let (mode, cost) = if is_8x8 {
-                self.predict_8x8(at, available, top_right, bits)
+                let modes = self.modes_8x8(address, neighbours, usable, mb, block);
+                let best = modes.best();
+                self.target(0, at).put(&modes.rows[best]);
+                (best as u8, modes.costs[best])
             } else {
-                self.predict_4x4(at, available, top_right, bits)
+                let modes = self.modes_4x4(address, neighbours, usable, mb, block);
+                let best = modes.best();
+                self.target(0, at).put(&modes.rows[best]);
+                (best as u8, modes.costs[best])
             };
             total += cost;
             if total >= limit {
@@ -133,78 +173,82 @@ impl RowCoder<'_> {
         Some((coded, total))
     }
 
-    /// Predicts an 8x8 luma block in the best mode. Returns which that is, and its cost.
-    /// `bits` gives the cost of telling the mode.
-    fn predict_8x8(
+    /// What it costs to tell the mode of a small block.
+    fn mode_cost(&self, neighbours: &Neighbours, mb: &Macroblock, block: usize) -> [u32; 9] {
+        let predicted = predicted_mode(&self.picture, neighbours, mb, block);
+        let mut costs = [self.lambda().cost(4); 9];
+        costs[usize::from(predicted)] = self.lambda().cost(1);
+        costs
+    }
+
+    /// Predicts the 8x8 luma block whose first 4x4 block is `block`.
+    pub(super) fn modes_8x8(
         &mut self,
-        at: usize,
-        available: Available,
-        top_right: bool,
-        bits: impl Fn(u8) -> u32,
-    ) -> (u8, u32) {
+        address: usize,
+        neighbours: &Neighbours,
+        usable: &Usable,
+        mb: &Macroblock,
+        block: usize,
+    ) -> Modes<8> {
+        let at = self.block_at(address, 0, block);
+        let (available, top_right) = usable.of_block(block % 4, block / 4, 2);
         let edge = intra::edge_8x8(&self.target(0, at), available, top_right);
+        let mode_cost = self.mode_cost(neighbours, mb, block);
         let source = self.source_at(0, at);
-        let mut best = (0, u32::MAX);
-        let mut best_rows = [[0; 8]; 8];
+        let mut modes = Modes {
+            rows: [[[0; 8]; 8]; 9],
+            costs: [u32::MAX; 9],
+        };
         for mode in 0..9 {
-            let Ok(rows) = edge.predict(mode) else {
-                continue;
-            };
-            let prediction = Block {
-                samples: rows.as_flattened(),
-                stride: 8,
-            };
-            let cost = satd_8x8(source, prediction, (8, 8)) + bits(mode);
-            if cost < best.1 {
-                best = (mode, cost);
-                best_rows = rows;
+            if let Ok(rows) = edge.predict(mode as u8) {
+                modes.rows[mode] = rows;
+                modes.costs[mode] = satd_8x8(source, modes.block(mode), (8, 8)) + mode_cost[mode];
             }
         }
-        self.target(0, at).put(&best_rows);
-        best
+        modes
     }
 
     /// The same for a 4x4 block.
-    fn predict_4x4(
+    pub(super) fn modes_4x4(
         &mut self,
-        at: usize,
-        available: Available,
-        top_right: bool,
-        bits: impl Fn(u8) -> u32,
-    ) -> (u8, u32) {
+        address: usize,
+        neighbours: &Neighbours,
+        usable: &Usable,
+        mb: &Macroblock,
+        block: usize,
+    ) -> Modes<4> {
+        let at = self.block_at(address, 0, block);
+        let (available, top_right) = usable.of_block(block % 4, block / 4, 1);
         let edge = intra::edge_4x4(&self.target(0, at), available, top_right);
+        let mode_cost = self.mode_cost(neighbours, mb, block);
         let source = self.source_at(0, at);
-        let mut best = (0, u32::MAX);
-        let mut best_rows = [[0; 4]; 4];
-        for modes in [0..4, 4..8, 8..9] {
-            let mut predictions = [None; 4];
-            let mut rows = [[0; 16]; 4];
-            for (i, mode) in modes.clone().enumerate() {
-                let Ok(prediction) = edge.predict(mode) else {
-                    continue;
-                };
-                for (row, part) in rows.iter_mut().zip(prediction) {
-                    row[4 * i..][..4].copy_from_slice(&part);
+        let mut modes = Modes {
+            rows: [[[0; 4]; 4]; 9],
+            costs: [u32::MAX; 9],
+        };
+        for some in [0..4, 4..8, 8..9] {
+            // Side by side.
+            let mut together = [[0; 16]; 4];
+            let mut exist = [false; 4];
+            for (i, mode) in some.clone().enumerate() {
+                if let Ok(rows) = edge.predict(mode as u8) {
+                    for (out, row) in together.iter_mut().zip(rows) {
+                        out[4 * i..][..4].copy_from_slice(&row);
+                    }
+                    modes.rows[mode] = rows;
+                    exist[i] = true;
                 }
-                predictions[i] = Some(prediction);
             }
-            let costs = satd_of_four(source, &rows);
-            for (i, mode) in modes.enumerate() {
-                let (Some(rows), cost) = (predictions[i], costs[i] + bits(mode)) else {
-                    continue;
-                };
-                if cost < best.1 {
-                    best = (mode, cost);
-                    best_rows = rows;
-                }
+            let costs = satd_of_four(source, &together);
+            for (i, mode) in some.enumerate().filter(|(i, _)| exist[*i]) {
+                modes.costs[mode] = costs[i] + mode_cost[mode];
             }
         }
-        self.target(0, at).put(&best_rows);
-        best
+        modes
     }
 
     /// A block in `planes`, for intra prediction.
-    fn target(&mut self, plane: usize, at: usize) -> Target<'_, u8> {
+    pub(super) fn target(&mut self, plane: usize, at: usize) -> Target<'_, u8> {
         Target {
             plane: &mut self.planes[plane],
             at,
@@ -213,14 +257,15 @@ impl RowCoder<'_> {
         }
     }
 
-    /// Codes the luma of an Intra_16x16 macroblock.
-    fn intra_16x16(
+    /// Codes the luma of an Intra_16x16 macroblock. Also returns how many bits the levels
+    /// have, unless they are only rounded.
+    pub(super) fn intra_16x16(
         &mut self,
         address: usize,
         usable: &Usable,
         mode: u8,
-        quantizers: Quantizers,
-    ) -> Coded {
+        quantizer: &Quantizer,
+    ) -> (Coded, f32) {
         let (at, stride) = self.picture.origin(address, 0);
         let predicted = intra::predict_16x16(&mut self.target(0, at), mode, usable.whole());
         debug_assert!(predicted.is_ok(), "the mode was tried before");
@@ -228,6 +273,8 @@ impl RowCoder<'_> {
         let mut coded = Coded::new(self.new_macroblock(Kind::Intra16x16), Shape::Large(0));
         coded.mode_16x16 = mode;
         let (mb, levels) = (&mut coded.macroblock, &mut coded.levels);
+        let mut bits = 0.0;
+        let chooser = self.chooser(address, quantizer);
         let mut coefficients = [[0; 64]; 4];
         let mut dc = [0; 16];
         for (i, coefficients) in coefficients.iter_mut().enumerate() {
@@ -237,19 +284,29 @@ impl RowCoder<'_> {
             for (&block, value) in blocks.iter().zip(take_dc(coefficients)) {
                 dc[block] = value;
             }
-            if quantizers.luma.leaves_nothing(coefficients, false) {
+            if quantizer.leaves_nothing(coefficients, false) {
                 coefficients.fill(0);
                 continue;
             }
             let levels = &mut levels.luma[i];
-            let counts = quantizers.luma.quantize(coefficients, false, levels);
-            for (&block, count) in blocks.iter().zip(counts) {
-                mb.total_coeff[block] = count;
+            if let Some(chooser) = &chooser {
+                bits += chooser.luma_ac(mb, i, coefficients, levels);
+                *coefficients = quantizer.scale(levels, false);
+            } else {
+                let counts = quantizer.quantize(coefficients, false, levels);
+                for (&block, count) in blocks.iter().zip(counts) {
+                    mb.total_coeff[block] = count;
+                }
             }
-            // There is only one bit for all of them.
-            mb.coded_block_pattern = 15;
         }
-        levels.luma_dc = quantizers.luma.luma_dc(dc);
+        if let Some(chooser) = chooser {
+            bits += chooser.luma_dc(mb, dc, &mut levels.luma_dc);
+        } else {
+            levels.luma_dc = quantizer.luma_dc(dc);
+        }
+        // There is only one bit for all of them.
+        let has_ac = mb.total_coeff[..16] != [0; 16];
+        mb.coded_block_pattern = if has_ac { 15 } else { 0 };
         mb.coded_dc = u8::from(levels.luma_dc != [0; 16]);
         let dc = luma_dc(
             &levels.luma_dc.map(i32::from),
@@ -265,7 +322,7 @@ impl RowCoder<'_> {
                 restore(coefficients, false, &mut self.planes[0][at..], stride);
             }
         }
-        coded
+        (coded, bits)
     }
 
     /// Predicts Cb and Cr of an intra macroblock in the best mode, and returns

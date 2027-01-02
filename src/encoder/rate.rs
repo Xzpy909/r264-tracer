@@ -26,7 +26,14 @@ const MOST_RETRIES: u32 = 2;
 /// matters much.
 const TOLERANCE: f64 = 2.0;
 
-pub(super) const LARGEST: f64 = 51.0;
+/// The quantizer that quality 0 stands for. Most macroblocks get a finer one than their
+/// picture, because others reuse them. With this, a number means about the same quality as
+/// in other encoders.
+const BEST_QUALITY: f64 = 5.0;
+
+/// The coarsest quantizer of a picture. Above 51, more and more of its macroblocks have
+/// the coarsest one there is.
+pub(super) const LARGEST: f64 = 51.0 + BEST_QUALITY;
 
 /// What bits are divided by with a quantizer, apart from a constant factor. They go down
 /// faster than levels, which halve every 6 steps.
@@ -48,6 +55,8 @@ pub(super) struct Expected {
 pub(super) struct Rate {
     /// Fixed, or what the next picture would get.
     quantizer: f64,
+    /// The coarsest one for a bit rate, unless the buffer needs a coarser one.
+    pub coarsest: f64,
     /// Bits for each frame and frames in a second, if there is a bit rate to reach.
     target: Option<(f64, f64)>,
     buffer: Option<Buffer>,
@@ -81,7 +90,7 @@ impl Rate {
         });
         let (quantizer, target) = match settings.rate_control {
             RateControl::Quantizer(quantizer) => (quantizer.into(), None),
-            RateControl::Quality(quantizer) => (quantizer.into(), None),
+            RateControl::Quality(quality) => (f64::from(quality) + BEST_QUALITY, None),
             RateControl::Bitrate(bits) => (26.0, Some((f64::from(bits) / per_second, per_second))),
         };
         let buffer = settings.max_bitrate.map(|limit| {
@@ -97,6 +106,7 @@ impl Rate {
         });
         Rate {
             quantizer,
+            coarsest: LARGEST,
             target,
             buffer,
             // From real videos.
@@ -147,7 +157,7 @@ impl Rate {
             let tolerated = TOLERANCE * time.sqrt() * per_frame * per_second;
             let excess = (self.spent - self.frames * per_frame) / tolerated;
             let wanted = even * (1.0 + excess).clamp(0.5, 2.0);
-            self.quantizer = (5.0 * wanted.max(1e-9).log2()).clamp(0.0, LARGEST);
+            self.quantizer = (5.0 * wanted.max(1e-9).log2()).clamp(0.0, self.coarsest);
         }
         self.sustainable(pictures, self.quantizer)
     }

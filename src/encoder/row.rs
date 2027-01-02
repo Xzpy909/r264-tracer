@@ -1,6 +1,7 @@
 //! Chooses how to code the macroblocks of a row. Several threads can do that with rows
 //! of the same picture, as long as each stays a little ahead of the one below.
 
+mod exact;
 mod intra;
 mod motion;
 mod residual;
@@ -9,14 +10,17 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use super::cost::{Block, Lambda, satd, satd_8x8};
+use super::count::BitCounter;
 use super::effort::Effort;
 use super::finish::Margins;
 use super::headers::Level;
 use super::lookahead::Hints;
 use super::quantize::Quantizer;
-use super::syntax::{Coded, Shape};
+use super::syntax::{Coded, Shape, follow_qp};
+use super::trellis::AllPrices;
 use crate::dpb::{OrderCount, Reference};
 use crate::inter::{Area, MotionVector};
+use crate::macroblock::slice_contexts;
 use crate::motion::Partition;
 use crate::neighbours::{Neighbours, Usable};
 use crate::picture::{Kind, Macroblock, Picture};
@@ -84,6 +88,9 @@ pub(super) struct Bottom {
     macroblock: Macroblock,
     /// The last line of its samples before deblocking. Chroma has half as many.
     samples: [[u8; 16]; 3],
+    /// Where the row below starts to count bits. Only the second macroblock has this, like
+    /// when newer standards code rows side by side.
+    counter: Option<Box<BitCounter>>,
 }
 
 /// A row to code, and the connections to those above and below. The first one and the last
@@ -123,6 +130,14 @@ pub(super) struct RowCoder<'a> {
     qp: [u8; 2],
     /// How many motion vectors the last macroblock of a P slice has.
     vectors_before: usize,
+    /// Knows the contexts after the last macroblock, roughly. Those of the real encoder are
+    /// not known before the rows above are complete. This is only used if levels are chosen
+    /// by what they cost, and so are the next two.
+    counter: BitCounter,
+    /// The quantizer of the last macroblock.
+    last_qp: i8,
+    /// What levels cost in the current macroblock.
+    prices: Option<Box<AllPrices>>,
 }
 
 impl<'a> RowCoder<'a> {
@@ -138,6 +153,9 @@ impl<'a> RowCoder<'a> {
             row: 0,
             qp: [0; 2],
             vectors_before: 0,
+            counter: BitCounter::new(&slice_contexts(&input.header)),
+            last_qp: 0,
+            prices: None,
         }
     }
 
@@ -147,6 +165,7 @@ impl<'a> RowCoder<'a> {
         self.row = task.number;
         // How many the last macroblock of the row above has is not known yet.
         self.vectors_before = if self.row > 0 { MOST_VECTORS } else { 0 };
+        self.last_qp = self.input.qps[self.row * width] as i8;
         let mut coded = Vec::with_capacity(width);
         let mut known = 0;
         for x in 0..width {
@@ -177,6 +196,9 @@ impl<'a> RowCoder<'a> {
             self.planes[plane][at..at + width].copy_from_slice(&samples[..width]);
         }
         self.picture.macroblocks[x] = bottom.macroblock;
+        if let Some(counter) = bottom.counter {
+            self.counter = *counter;
+        }
     }
 
     /// The same for the row below.
@@ -187,9 +209,13 @@ impl<'a> RowCoder<'a> {
             samples[..width].copy_from_slice(&self.planes[plane][at..at + width]);
             samples
         });
+        let width = self.picture.width_in_mbs;
+        let is_second = address % width == 1.min(width - 1);
+        let has_counter = self.input.effort.exact.is_some() && is_second;
         Bottom {
             macroblock: self.picture.macroblocks[address].clone(),
             samples,
+            counter: has_counter.then(|| Box::new(self.counter.clone())),
         }
     }
 
@@ -216,7 +242,10 @@ impl<'a> RowCoder<'a> {
             luma: &luma[i],
             chroma: &chroma[i],
         });
-        let mut coded = self.choose(address, quantizers);
+        let mut coded = match self.input.effort.exact {
+            Some(exact) => self.choose_exactly(address, quantizers, exact),
+            None => self.choose(address, quantizers),
+        };
         if self.input.raw.contains(&whole_address)
             || residual::is_too_large(&coded, self.input.has_cabac)
         {
@@ -230,10 +259,38 @@ impl<'a> RowCoder<'a> {
         let allowed = self.input.level.vectors_in_two() - self.vectors_before;
         debug_assert!(vectors <= allowed.min(MOST_VECTORS));
         self.vectors_before = vectors;
-        self.picture.macroblocks[address] = coded.macroblock.clone();
+        self.picture.macroblocks[address] = match self.input.effort.exact {
+            Some(_) => self.count_all(address, &coded),
+            None => coded.macroblock.clone(),
+        };
         coded
     }
 
+    /// Goes on with the contexts after a macroblock. Returns it with what those after it need
+    /// to know.
+    fn count_all(&mut self, address: usize, coded: &Coded) -> Macroblock {
+        let neighbours = Neighbours::new(&self.picture, 0, address, false);
+        let mut mb = coded.macroblock.clone();
+        let mut last_qp = self.last_qp;
+        follow_qp(&mut mb, &mut last_qp);
+        self.counter = self.count(&neighbours, |writer| {
+            writer.skip_flag(mb.kind == Kind::Skipped);
+            match mb.kind {
+                Kind::Skipped => (),
+                Kind::Pcm => writer.pcm(),
+                _ => writer.macroblock(&mut mb, coded),
+            }
+        });
+        self.last_qp = last_qp;
+        mb
+    }
+
+    /// Finds out what levels cost in the current macroblock.
+    fn learn_prices(&mut self) {
+        self.prices = Some(Box::new(AllPrices::new(&self.counter)));
+    }
+
+    /// Chooses by estimates.
     fn choose(&mut self, address: usize, [for_inter, for_intra]: [Quantizers; 2]) -> Coded {
         let neighbours = Neighbours::new(&self.picture, 0, address, false);
         let mut best = u32::MAX;
@@ -255,10 +312,12 @@ impl<'a> RowCoder<'a> {
                 address,
                 neighbours: &neighbours,
             };
-            let (mb, shape, cost) = self.choose_motion(&place, &expected);
+            let ways = self.choose_motion(&place, &expected).into_iter();
+            let way = ways.min_by_key(|way| way.cost);
+            let way = way.expect("the whole is always tried");
             skip = Some((expected.ref_idx, expected.vectors));
-            best = cost;
-            inter = Some((mb, shape));
+            best = way.cost;
+            inter = Some(way);
         }
 
         let usable = Usable::new(&neighbours, |_| true);
@@ -268,13 +327,13 @@ impl<'a> RowCoder<'a> {
             self.chroma_residual(address, &mut coded, for_intra.chroma);
             return coded;
         }
-        let Some((mb, shape)) = inter else {
+        let Some(way) = inter else {
             unreachable!("there is always an intra mode");
         };
-        let mut coded = self.inter(address, mb, shape, for_inter);
+        let mut coded = self.inter(address, way.macroblock, way.shape, for_inter);
         let mb = &mut coded.macroblock;
         if mb.coded_block_pattern == 0
-            && (shape == Shape::Large(0) || self.is_b())
+            && (way.shape == Shape::Large(0) || self.is_b())
             && Some((mb.ref_idx, mb.vectors)) == skip
         {
             mb.kind = Kind::Skipped;

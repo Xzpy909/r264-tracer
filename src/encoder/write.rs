@@ -6,7 +6,6 @@ use super::row::{Input, Row};
 use super::syntax::{Coded, Entropy, MacroblockWriter, follow_qp};
 use crate::neighbours::Neighbours;
 use crate::picture::{Kind, Picture};
-use crate::slice::SliceType;
 
 /// The most bits that a macroblock may have (clause A.3.1), with some room for the
 /// end of the slice. An I_PCM macroblock has less.
@@ -70,9 +69,7 @@ impl SliceWriter {
             last_qp,
             last_qp_changed: self.last_qp_changed,
         };
-        if slice_type != SliceType::I {
-            writer.skip_flag(mb.kind == Kind::Skipped);
-        }
+        writer.skip_flag(mb.kind == Kind::Skipped);
         match mb.kind {
             Kind::Skipped => (),
             Kind::Pcm => {

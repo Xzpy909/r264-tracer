@@ -10,7 +10,7 @@
 //! More options can follow:
 //!
 //! - `--quality 30` for smaller files than with the usual 23
-//! - `--speed 4` for the fastest settings, or 0 for the smallest files
+//! - `--speed 5` for the fastest settings, or 0 for the smallest files
 //! - `--threads 1` to use a single thread instead of one for each core
 //! - `--bitrate 2000` for an average of 2000 kbit/s instead
 //! - `--passes 2` to go through the file twice for that, with about the same quality
