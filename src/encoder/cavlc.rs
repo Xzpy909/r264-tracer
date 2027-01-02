@@ -107,7 +107,7 @@ impl CavlcEncoder {
     }
 
     /// `residual_block_cavlc()`.
-    pub fn residual_block(&mut self, context: Context, levels: &[i32]) {
+    pub fn residual_block(&mut self, context: Context, levels: &[i16]) {
         let writer = &mut self.writer;
         // From the highest frequency to the lowest, with their places.
         let mut coded = [(0, 0); 16];
@@ -142,7 +142,7 @@ impl CavlcEncoder {
         }
         let mut suffix_length = u32::from(total > 10 && ones < 3);
         for (i, &(_, level)) in coded.iter().enumerate().skip(ones) {
-            let magnitude = level.unsigned_abs();
+            let magnitude = u32::from(level.unsigned_abs());
             let mut code = 2 * (magnitude - 1) + u32::from(level < 0);
             if i == ones && ones < 3 {
                 // It would have been another one.
@@ -214,16 +214,16 @@ mod tests {
                     _ => (Context::Neighbours(random(17) as u8), 16),
                 };
                 let share = random(101);
-                let largest = 1 << random(17);
+                let largest = 1 << random(15);
                 let level = |_| {
-                    let size = 1 + random(largest) as i32;
+                    let size = 1 + random(largest) as i16;
                     match (random(100) < share, random(2)) {
                         (false, _) => 0,
                         (_, 0) => size,
                         _ => -size,
                     }
                 };
-                (context, (0..size).map(level).collect::<Vec<i32>>())
+                (context, (0..size).map(level).collect::<Vec<i16>>())
             })
             .collect();
         let mut encoder = CavlcEncoder::new(BitWriter::default(), true);
@@ -236,7 +236,8 @@ mod tests {
         for (context, levels) in &blocks {
             let mut read = vec![0; levels.len()];
             let count = residual_block(&mut reader, *context, Part::Whole, &mut read);
-            assert_eq!(read, *levels);
+            let levels: Vec<i32> = levels.iter().copied().map(i32::from).collect();
+            assert_eq!(read, levels);
             let expected = levels.iter().filter(|&&level| level != 0).count();
             assert_eq!(count, Ok(expected as u8));
         }

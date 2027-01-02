@@ -88,98 +88,95 @@ pub(crate) fn predict_planes<S: Sample>(
     weights: Option<&Weights>,
 ) {
     for (plane, samples) in planes.iter_mut().enumerate() {
-        predict_samples(samples, plane, format, lines, area, sources, weights);
+        let (shift_x, shift_y) = format.shifts(plane);
+        let area = Area {
+            x: area.x >> shift_x,
+            y: area.y >> shift_y,
+            width: area.width >> shift_x,
+            height: area.height >> shift_y,
+        };
+        let stride = lines.stride >> shift_x;
+        let depth = format.depth(plane);
+        let weights = weights.map(|weights| weights.of_plane(plane, depth));
+        let plane_of = |picture| PlaneOf {
+            picture,
+            plane,
+            depth,
+        };
+        let sources = sources.map(|s| {
+            s.map(|(picture, vector, chroma_offset)| {
+                let (x, y) = (i32::from(vector.x), i32::from(vector.y));
+                // In quarters of a luma sample and in eighths of a chroma sample,
+                // unless there are as many of them.
+                let y = match (plane, format.chroma) {
+                    (0, _) => y,
+                    (_, ChromaFormat::Yuv420) => y + i32::from(chroma_offset),
+                    (_, ChromaFormat::Yuv422) => 2 * y,
+                    (_, ChromaFormat::Yuv444) => y,
+                };
+                (plane_of(picture), (x, y))
+            })
+        });
+        let target = &mut samples[(lines.start >> shift_x) + area.y * stride + area.x..];
+        match (area.width, format.is_like_luma(plane)) {
+            (16, true) => {
+                predict_plane::<S, 16>(target, stride, area, sources, weights, luma::<S, 16>)
+            }
+            (8, true) => {
+                predict_plane::<S, 8>(target, stride, area, sources, weights, luma::<S, 8>)
+            }
+            (_, true) => {
+                predict_plane::<S, 4>(target, stride, area, sources, weights, luma::<S, 4>)
+            }
+            (8, _) => predict_plane::<S, 8>(target, stride, area, sources, weights, chroma::<S, 8>),
+            (4, _) => predict_plane::<S, 4>(target, stride, area, sources, weights, chroma::<S, 4>),
+            _ => predict_plane::<S, 2>(target, stride, area, sources, weights, chroma::<S, 2>),
+        }
     }
 }
 
-/// The same for a single plane, which is given with its number.
-pub(crate) fn predict_samples<S: Sample>(
-    samples: &mut [S],
-    plane: usize,
-    format: Format,
-    lines: Lines,
-    area: Area,
-    sources: [Option<Prediction>; 2],
-    weights: Option<&Weights>,
-) {
-    let (shift_x, shift_y) = format.shifts(plane);
-    let area = Area {
-        x: area.x >> shift_x,
-        y: area.y >> shift_y,
-        width: area.width >> shift_x,
-        height: area.height >> shift_y,
-    };
-    let stride = lines.stride >> shift_x;
-    let depth = format.depth(plane);
-    let weights = weights.map(|weights| weights.of_plane(plane, depth));
-    let plane_of = |picture| PlaneOf {
-        picture,
-        plane,
-        depth,
-    };
-    let sources = sources.map(|s| {
-        s.map(|(picture, vector, chroma_offset)| {
-            let (x, y) = (i32::from(vector.x), i32::from(vector.y));
-            // In quarters of a luma sample and in eighths of a chroma sample,
-            // unless there are as many of them.
-            let y = match (plane, format.chroma) {
-                (0, _) => y,
-                (_, ChromaFormat::Yuv420) => y + i32::from(chroma_offset),
-                (_, ChromaFormat::Yuv422) => 2 * y,
-                (_, ChromaFormat::Yuv444) => y,
-            };
-            (plane_of(picture), (x, y))
-        })
-    });
-    let target = &mut samples[(lines.start >> shift_x) + area.y * stride + area.x..];
-    match (area.width, format.is_like_luma(plane)) {
-        (16, true) => predict_plane::<S, 16>(target, stride, area, sources, weights, luma::<S, 16>),
-        (8, true) => predict_plane::<S, 8>(target, stride, area, sources, weights, luma::<S, 8>),
-        (_, true) => predict_plane::<S, 4>(target, stride, area, sources, weights, luma::<S, 4>),
-        (8, _) => predict_plane::<S, 8>(target, stride, area, sources, weights, chroma::<S, 8>),
-        (4, _) => predict_plane::<S, 4>(target, stride, area, sources, weights, chroma::<S, 4>),
-        _ => predict_plane::<S, 2>(target, stride, area, sources, weights, chroma::<S, 2>),
-    }
-}
-
-/// Weights a block of 8-bit luma in rows of 16 that is predicted from `list` alone, for the
-/// encoder.
+/// Weights a block of 8-bit samples in rows of 16 that is predicted from `list` alone, for
+/// the encoder. `size` is that in the plane.
 #[cfg(feature = "unstable-encoder")]
-pub(crate) fn weight_luma(
+pub(crate) fn weight_block(
     samples: &mut [u8; 256],
     (width, height): (usize, usize),
     weights: &Weights,
+    plane: usize,
     list: usize,
 ) {
-    let weights = weights.of_plane(0, 8);
+    let weights = weights.of_plane(plane, 8);
     let rows = samples.chunks_mut(16).take(height);
     match width {
         16 => weight_rows::<u8, 16>(rows, &weights, list, 8),
         8 => weight_rows::<u8, 8>(rows, &weights, list, 8),
-        _ => weight_rows::<u8, 4>(rows, &weights, list, 8),
+        4 => weight_rows::<u8, 4>(rows, &weights, list, 8),
+        _ => weight_rows::<u8, 2>(rows, &weights, list, 8),
     }
 }
 
 /// Combines such blocks from list 0 and from list 1, which are given with the distance
 /// between their rows.
 #[cfg(feature = "unstable-encoder")]
-pub(crate) fn combine_luma(
+pub(crate) fn combine_blocks(
     sources: [(&[u8], usize); 2],
     (width, height): (usize, usize),
     weights: Option<&Weights>,
+    plane: usize,
     out: &mut [u8; 256],
 ) {
-    let weights = weights.map(|weights| weights.of_plane(0, 8));
+    let weights = weights.map(|weights| weights.of_plane(plane, 8));
     let combine = match width {
-        16 => combine_luma_of_width::<16>,
-        8 => combine_luma_of_width::<8>,
-        _ => combine_luma_of_width::<4>,
+        16 => combine_blocks_of_width::<16>,
+        8 => combine_blocks_of_width::<8>,
+        4 => combine_blocks_of_width::<4>,
+        _ => combine_blocks_of_width::<2>,
     };
     combine(sources, height, weights, out);
 }
 
 #[cfg(feature = "unstable-encoder")]
-fn combine_luma_of_width<const W: usize>(
+fn combine_blocks_of_width<const W: usize>(
     sources: [(&[u8], usize); 2],
     height: usize,
     weights: Option<PlaneWeights>,

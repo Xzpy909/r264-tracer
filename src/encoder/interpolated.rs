@@ -1,17 +1,17 @@
-//! Luma of pictures that others are predicted from, with margins around them and with the
-//! samples at half positions (clause 8.4.2.2.1). So the motion search finds all of them
-//! ready, or takes the average of two.
+//! Samples of pictures that others are predicted from, with margins around them. Luma has
+//! the samples at half positions as well (clause 8.4.2.2.1). So the motion search finds all
+//! of them ready, or takes the average of two.
 
 use super::cost::Block;
 use crate::inter::{Area, MotionVector};
 use crate::sample::Sample;
 
-/// How many samples there are around the picture on each side. They are the same as those
-/// at its edge.
+/// How many samples there are around a plane on each side. They are the same as those at
+/// its edge.
 const MARGIN: usize = 32;
 
-/// How far before the first row or column of the picture a block can start, and how far
-/// after the last one. All blocks that are further out look the same as there.
+/// How far before the first row or column of a plane a block can start, and how far after
+/// the last one. All blocks that are further out look the same as there.
 const OUTSIDE: [i32; 2] = [24, 8];
 
 /// The planes, by the places of their samples.
@@ -42,11 +42,126 @@ const NEAREST: [[(usize, usize, usize); 2]; 16] = [
     [(BELOW, 1, 0), (RIGHT, 0, 1)],
 ];
 
-pub(super) struct Interpolated {
-    /// Size of the picture.
-    pub width: usize,
-    pub height: usize,
+/// Where the samples of a plane with margins are.
+#[derive(Clone, Copy)]
+struct Layout {
+    width: usize,
+    height: usize,
     stride: usize,
+}
+
+impl Layout {
+    fn new(width: usize, height: usize) -> Layout {
+        Layout {
+            width,
+            height,
+            stride: width + 2 * MARGIN,
+        }
+    }
+
+    /// How many lines there are with the margins.
+    fn lines(self) -> usize {
+        self.height + 2 * MARGIN
+    }
+
+    /// Index of a sample, or of one that is the start of a block that looks the same.
+    #[inline]
+    fn index(self, x: i32, y: i32) -> usize {
+        let limit = |at: i32, size: usize| {
+            let at = at.clamp(-OUTSIDE[0], size as i32 + OUTSIDE[1]);
+            (at + MARGIN as i32) as usize
+        };
+        limit(y, self.height) * self.stride + limit(x, self.width)
+    }
+
+    /// Adds the margins to a plane.
+    fn surround(self, samples: &[u8]) -> Vec<u8> {
+        let Layout {
+            width,
+            height,
+            stride,
+        } = self;
+        let mut out = Vec::with_capacity(stride * self.lines());
+        for line in 0..self.lines() {
+            let y = line.saturating_sub(MARGIN).min(height - 1);
+            let row = &samples[y * width..][..width];
+            out.resize(line * stride + MARGIN, row[0]);
+            out.extend_from_slice(row);
+            out.resize((line + 1) * stride, row[width - 1]);
+        }
+        out
+    }
+}
+
+/// Cb or Cr of a picture.
+pub(super) struct Chroma {
+    layout: Layout,
+    samples: Vec<u8>,
+}
+
+impl Chroma {
+    /// `samples` are those of a plane without any padding.
+    pub fn new(samples: &[u8], width: usize, height: usize) -> Chroma {
+        let layout = Layout::new(width, height);
+        Chroma {
+            layout,
+            samples: layout.surround(samples),
+        }
+    }
+
+    /// Puts what a vector leads to from a block into rows of 16 samples. `area` is that of
+    /// luma.
+    pub fn predict(&self, area: Area, vector: MotionVector, out: &mut [u8; 256]) {
+        let (x, y) = (i32::from(vector.x), i32::from(vector.y));
+        let at = (area.x as i32 / 2 + (x >> 3), area.y as i32 / 2 + (y >> 3));
+        let samples = Block {
+            samples: &self.samples[self.layout.index(at.0, at.1)..],
+            stride: self.layout.stride,
+        };
+        let fraction = ((x & 7) as u16, (y & 7) as u16);
+        match area.width {
+            16 => interpolate::<8>(samples, fraction, area.height / 2, out),
+            8 => interpolate::<4>(samples, fraction, area.height / 2, out),
+            _ => interpolate::<2>(samples, fraction, area.height / 2, out),
+        }
+    }
+}
+
+/// Clause 8.4.2.2.2, with fractions in eighths of a sample.
+#[inline(never)]
+fn interpolate<const W: usize>(
+    samples: Block,
+    (x, y): (u16, u16),
+    height: usize,
+    out: &mut [u8; 256],
+) {
+    let rows = out.chunks_exact_mut(16).take(height).enumerate();
+    if (x, y) == (0, 0) {
+        for (i, out) in rows {
+            out[..W].copy_from_slice(samples.row::<W>(i));
+        }
+        return;
+    }
+    let (right, below) = (samples.from(1, 0), samples.from(0, 1));
+    let both = samples.from(1, 1);
+    let weights = [(8 - x) * (8 - y), x * (8 - y), (8 - x) * y, x * y];
+    for (i, out) in rows {
+        let (a, b) = (samples.row::<W>(i), right.row::<W>(i));
+        let (c, d) = (below.row::<W>(i), both.row::<W>(i));
+        let out: &mut [u8; W] = out.first_chunk_mut().expect("rows of 16 samples");
+        for x in 0..W {
+            let sum = weights[0] * u16::from(a[x])
+                + weights[1] * u16::from(b[x])
+                + weights[2] * u16::from(c[x])
+                + weights[3] * u16::from(d[x]);
+            out[x] = ((sum + 32) >> 6) as u8;
+        }
+    }
+}
+
+/// Luma of a picture.
+pub(super) struct Interpolated {
+    layout: Layout,
     /// The samples themselves, those half a sample to the right of them, those half a
     /// sample below, and those with both.
     planes: [Vec<u8>; 4],
@@ -55,16 +170,9 @@ pub(super) struct Interpolated {
 impl Interpolated {
     /// `samples` are those of a picture without any padding.
     pub fn new(samples: &[u8], width: usize, height: usize) -> Interpolated {
-        let stride = width + 2 * MARGIN;
-        let lines = height + 2 * MARGIN;
-        let mut whole = Vec::with_capacity(stride * lines);
-        for line in 0..lines {
-            let y = line.saturating_sub(MARGIN).min(height - 1);
-            let row = &samples[y * width..][..width];
-            whole.resize(line * stride + MARGIN, row[0]);
-            whole.extend_from_slice(row);
-            whole.resize((line + 1) * stride, row[width - 1]);
-        }
+        let layout = Layout::new(width, height);
+        let (stride, lines) = (layout.stride, layout.lines());
+        let whole = layout.surround(samples);
         let mut right = vec![0; stride * lines];
         let mut below = vec![0; stride * lines];
         let mut centre = vec![0; stride * lines];
@@ -80,38 +188,52 @@ impl Interpolated {
             filter_sums(&sums, &mut centre[out]);
         }
         Interpolated {
-            width,
-            height,
-            stride,
+            layout,
             planes: [whole, right, below, centre],
         }
     }
 
-    /// The rows of the picture itself.
-    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
-        let lines = self.planes[WHOLE].chunks_exact(self.stride).skip(MARGIN);
-        lines
-            .take(self.height)
-            .map(|line| &line[MARGIN..][..self.width])
+    /// Width and height of the picture.
+    pub fn size(&self) -> (usize, usize) {
+        (self.layout.width, self.layout.height)
     }
 
-    /// Index of a place in each plane.
-    #[inline]
-    fn index(&self, x: i32, y: i32) -> usize {
-        let limit = |at: i32, size: usize| {
-            let at = at.clamp(-OUTSIDE[0], size as i32 + OUTSIDE[1]);
-            (at + MARGIN as i32) as usize
-        };
-        limit(y, self.height) * self.stride + limit(x, self.width)
+    /// The rows of the picture itself.
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        let Layout {
+            width,
+            height,
+            stride,
+        } = self.layout;
+        let lines = self.planes[WHOLE].chunks_exact(stride).skip(MARGIN);
+        lines.take(height).map(move |line| &line[MARGIN..][..width])
     }
 
     /// A block that starts at a whole sample, which can be outside the picture.
     #[inline]
     pub fn whole(&self, (x, y): (i32, i32)) -> Block<'_> {
         Block {
-            samples: &self.planes[WHOLE][self.index(x, y)..],
-            stride: self.stride,
+            samples: &self.planes[WHOLE][self.layout.index(x, y)..],
+            stride: self.layout.stride,
         }
+    }
+
+    /// The block or the two blocks that a vector leads to from a block. Of two, the average
+    /// counts.
+    #[inline]
+    pub fn nearest(&self, area: Area, vector: MotionVector) -> (Block<'_>, Option<Block<'_>>) {
+        let (x, y) = (i32::from(vector.x), i32::from(vector.y));
+        let stride = self.layout.stride;
+        let at = self
+            .layout
+            .index(area.x as i32 + (x >> 2), area.y as i32 + (y >> 2));
+        let [first, second] = NEAREST[((y & 3) * 4 + (x & 3)) as usize];
+        let samples = |(plane, right, below): (usize, usize, usize)| Block {
+            samples: &self.planes[plane][at + below * stride + right..],
+            stride,
+        };
+        let is_single = first == second;
+        (samples(first), (!is_single).then(|| samples(second)))
     }
 
     /// What a vector leads to from a block. `buffer` is for what is in none of the planes.
@@ -122,16 +244,10 @@ impl Interpolated {
         vector: MotionVector,
         buffer: &'a mut [u8; 256],
     ) -> Block<'a> {
-        let (x, y) = (i32::from(vector.x), i32::from(vector.y));
-        let at = self.index(area.x as i32 + (x >> 2), area.y as i32 + (y >> 2));
-        let nearest = NEAREST[((y & 3) * 4 + (x & 3)) as usize];
-        let [first, second] = nearest.map(|(plane, right, below)| Block {
-            samples: &self.planes[plane][at + below * self.stride + right..],
-            stride: self.stride,
-        });
-        if nearest[0] == nearest[1] {
+        let (first, second) = self.nearest(area, vector);
+        let Some(second) = second else {
             return first;
-        }
+        };
         match area.width {
             16 => average::<16>(first, second, area.height, buffer),
             8 => average::<8>(first, second, area.height, buffer),
@@ -224,11 +340,12 @@ mod tests {
             chroma_depth: 8,
             ..Format::default()
         };
+        let chroma: Vec<u8> = (0..width * height / 4).map(|_| random() as u8).collect();
         let interpolated = Interpolated::new(&samples, width, height);
+        let bilinear = Chroma::new(&chroma, width / 2, height / 2);
         let picture = SharedPicture::new((width, height), format, false, false);
         let mut publisher = Publisher::new(Arc::new(picture), Damage::NONE);
         let view = View::whole(publisher.picture().clone());
-        let chroma = vec![0; width * height / 4];
         publisher.publish_rest(Planes::Eight([samples, chroma.clone(), chroma]), Vec::new());
 
         let sizes = [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)];
@@ -252,14 +369,18 @@ mod tests {
             };
             let sources = [Some((&view, vector, 0)), None];
             predict_planes(&mut planes, format, lines, area, sources, None);
-            for y in 0..block_height {
-                let expected = &planes[0][(area.y + y) * width + area.x..][..block_width];
-                assert_eq!(
-                    &out[y * 16..][..block_width],
-                    expected,
-                    "{area:?} {vector:?}"
-                );
-            }
+            let check = |out: &[u8; 256], plane: usize, shift: usize| {
+                let (x, width) = (area.x >> shift, width >> shift);
+                for y in 0..block_height >> shift {
+                    let expected = &planes[plane][((area.y >> shift) + y) * width + x..];
+                    let len = block_width >> shift;
+                    let out = &out[y * 16..][..len];
+                    assert_eq!(out, &expected[..len], "{plane} {area:?} {vector:?}");
+                }
+            };
+            check(&out, 0, 0);
+            bilinear.predict(area, vector, &mut out);
+            check(&out, 1, 1);
         }
     }
 }

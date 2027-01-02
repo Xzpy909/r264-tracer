@@ -4,8 +4,9 @@
 
 use super::cabac::{self, CabacEncoder};
 use super::cavlc::{self, CavlcEncoder};
+use super::quantize::Levels;
 use crate::cavlc::Context;
-use crate::macroblock::{BLOCK_ORDER, Levels};
+use crate::macroblock::BLOCK_ORDER;
 use crate::motion::{
     B_LISTS, B_SUB_TYPES, LARGE_PARTITIONS, Lists, Partition, SMALL_PARTITIONS, Surroundings,
     mark_done,
@@ -61,6 +62,18 @@ pub(super) struct Coded {
     pub mode_16x16: u8,
     /// Of inter macroblocks.
     pub shape: Shape,
+}
+
+impl Coded {
+    /// One without levels so far.
+    pub fn new(macroblock: Macroblock, shape: Shape) -> Coded {
+        Coded {
+            macroblock,
+            levels: Levels::new(),
+            mode_16x16: 0,
+            shape,
+        }
+    }
 }
 
 /// Whether the stream has a quantizer and levels for a macroblock.
@@ -652,16 +665,17 @@ impl MacroblockWriter<'_> {
 
     /// `residual()`.
     fn residual(&mut self, mb: &mut Macroblock, levels: &Levels) {
-        let mut in_turns = [0; 256];
+        let mut in_turns = [[0; 64]; 4];
         let mut luma = &levels.luma;
         let mut is_8x8 = mb.transform_8x8;
         if is_8x8 && matches!(self.entropy, Entropy::Cavlc(_)) {
             // Four blocks take turns with the levels of an 8x8 block.
-            for (i, level) in luma.iter().enumerate() {
-                let place = i / 64 * 64 + i % 4 * 16 + i % 64 / 4;
-                in_turns[place] = *level;
+            for (levels, out) in luma.iter().zip(&mut in_turns) {
+                for (i, &level) in levels.iter().enumerate() {
+                    out[i % 4 * 16 + i / 4] = level;
+                }
             }
-            for (i, levels) in in_turns.chunks_exact(16).enumerate() {
+            for (i, levels) in in_turns.as_flattened().chunks_exact(16).enumerate() {
                 let count = levels.iter().filter(|&&level| level != 0).count();
                 mb.total_coeff[BLOCK_ORDER[i]] = count as u8;
             }
@@ -673,40 +687,35 @@ impl MacroblockWriter<'_> {
         if has_dc {
             self.dc_block(mb, 0, 0, &levels.luma_dc);
         }
-        if let (true, Entropy::Cabac(cabac)) = (is_8x8, &mut *self.entropy) {
-            for (i, levels) in luma.chunks_exact(64).enumerate() {
-                if mb.coded_block_pattern >> i & 1 == 1 {
-                    cabac.residual_block(5, None, levels);
-                }
-            }
-        }
-        for (i, levels) in luma.chunks_exact(16).enumerate() {
-            if is_8x8 || mb.coded_block_pattern >> (i / 4) & 1 == 0 {
+        for (i, levels) in luma.iter().enumerate() {
+            if mb.coded_block_pattern >> i & 1 == 0 {
                 continue;
             }
-            let (category, levels) = if has_dc {
-                (1, &levels[..15])
-            } else {
-                (2, levels)
-            };
-            self.block(mb, category, 0, BLOCK_ORDER[i], levels);
+            if let (true, Entropy::Cabac(cabac)) = (is_8x8, &mut *self.entropy) {
+                cabac.residual_block(5, None, levels);
+                continue;
+            }
+            let (category, first) = if has_dc { (1, 1) } else { (2, 0) };
+            for (block, levels) in BLOCK_ORDER[i * 4..].iter().zip(levels.chunks_exact(16)) {
+                self.block(mb, category, 0, *block, &levels[first..]);
+            }
         }
         if mb.coded_block_pattern >> 4 > 0 {
             for (component, levels) in levels.chroma_dc.iter().enumerate() {
-                self.dc_block(mb, 3, 1 + component, &levels[..4]);
+                self.dc_block(mb, 3, 1 + component, levels);
             }
         }
         if mb.coded_block_pattern >> 4 == 2 {
-            for (component, blocks) in levels.chroma_ac.iter().enumerate() {
-                for (block, levels) in blocks[..4].iter().enumerate() {
-                    self.block(mb, 4, 1 + component, block, &levels[..15]);
+            for (component, levels) in levels.chroma_ac.iter().enumerate() {
+                for (block, levels) in levels.chunks_exact(16).enumerate() {
+                    self.block(mb, 4, 1 + component, block, &levels[1..]);
                 }
             }
         }
     }
 
     /// A DC block of a plane, for which there is a bit in `coded_dc`.
-    fn dc_block(&mut self, mb: &Macroblock, category: usize, plane: usize, levels: &[i32]) {
+    fn dc_block(&mut self, mb: &Macroblock, category: usize, plane: usize, levels: &[i16]) {
         let context = match plane {
             0 => self.levels_nearby(mb, 0, 0),
             _ => Context::ChromaDc,
@@ -732,7 +741,7 @@ impl MacroblockWriter<'_> {
         category: usize,
         plane: usize,
         block: usize,
-        levels: &[i32],
+        levels: &[i16],
     ) {
         if let Entropy::Cavlc(_) = self.entropy {
             let context = self.levels_nearby(mb, plane, block);

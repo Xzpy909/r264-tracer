@@ -139,6 +139,9 @@ pub(crate) trait Sample:
 
     fn average(a: Self, b: Self) -> Self;
 
+    /// The average of three samples. The one in the middle counts twice.
+    fn average_of_three(a: Self, b: Self, c: Self) -> Self;
+
     /// The 6-tap filter of clause 8.4.2.2.1.
     fn six_tap(samples: [Self; 6]) -> Self::Sum;
 
@@ -172,6 +175,12 @@ macro_rules! sample {
             #[inline(always)]
             fn average(a: $type, b: $type) -> $type {
                 ((u16::from(a) + u16::from(b) + 1) >> 1) as $type
+            }
+
+            #[inline(always)]
+            fn average_of_three(a: $type, b: $type, c: $type) -> $type {
+                // This is rounded down without more bits.
+                Self::average((a & c) + ((a ^ c) >> 1), b)
             }
 
             #[inline(always)]

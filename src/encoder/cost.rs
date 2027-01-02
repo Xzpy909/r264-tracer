@@ -1,7 +1,9 @@
 //! How expensive a choice is: how far the prediction is off, and how many bits it
 //! takes to tell the decoder about it.
 
+use super::transform::{Values, difference, transpose};
 use crate::inter::MotionVector;
+use crate::sample::Sample;
 
 /// Converts bits to the unit of [`sad`] and [`satd`].
 #[derive(Debug, Clone, Copy)]
@@ -10,8 +12,7 @@ pub(super) struct Lambda(u32);
 impl Lambda {
     /// It doubles with the step size of the quantizer, every 6 steps.
     pub fn new(qp: u8) -> Lambda {
-        const SIXTEENTHS: [u32; 6] = [15, 17, 19, 21, 23, 26];
-        // 1 at a quantizer of 12 or 13.
+        const SIXTEENTHS: [u32; 6] = [24, 27, 30, 34, 38, 43];
         Lambda(SIXTEENTHS[usize::from(qp % 6)] << (qp / 6) >> 2)
     }
 
@@ -39,6 +40,15 @@ pub(super) struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
+    /// The one that starts further to the right and below.
+    #[inline(always)]
+    pub fn from(self, x: usize, y: usize) -> Block<'a> {
+        Block {
+            samples: &self.samples[y * self.stride + x..],
+            ..self
+        }
+    }
+
     /// The first samples of a row.
     #[inline(always)]
     pub fn row<const W: usize>(self, y: usize) -> &'a [u8; W] {
@@ -71,6 +81,29 @@ fn sad_of_width<const W: usize>(a: Block, b: Block, height: usize) -> u32 {
     sum
 }
 
+/// The same with the average of two blocks as the second one.
+pub(super) fn sad_of_average(a: Block, b: [Block; 2], (width, height): (usize, usize)) -> u32 {
+    match width {
+        16 => sad_of_average_of_width::<16>(a, b, height),
+        8 => sad_of_average_of_width::<8>(a, b, height),
+        _ => sad_of_average_of_width::<4>(a, b, height),
+    }
+}
+
+#[inline(never)]
+fn sad_of_average_of_width<const W: usize>(a: Block, [b, c]: [Block; 2], height: usize) -> u32 {
+    let mut sum = 0;
+    for y in 0..height {
+        let (a, b, c) = (a.row::<W>(y), b.row::<W>(y), c.row::<W>(y));
+        let mut row = 0;
+        for x in 0..W {
+            row += u32::from(a[x].abs_diff(u8::average(b[x], c[x])));
+        }
+        sum += row;
+    }
+    sum
+}
+
 /// Differences on their way through the Hadamard transform: four blocks of 4x4 samples,
 /// each with its columns in two lanes of both halves of a row. In this order, each step
 /// does the same to all lanes, and the compiler can use vector instructions.
@@ -88,6 +121,30 @@ pub(super) fn satd(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
         _ => return satd_of_small_blocks(a, b, (width, height)),
     }
     finish_transform(groups)
+}
+
+/// The same for a 4x4 block with each of four predictions, which are next to each other.
+pub(super) fn satd_of_four(source: Block, predictions: &[[u8; 16]; 4]) -> [u32; 4] {
+    let mut sources = [[0; 16]; 4];
+    for (y, row) in sources.iter_mut().enumerate() {
+        let source = source.row::<4>(y);
+        for part in row.chunks_exact_mut(4) {
+            part.copy_from_slice(source);
+        }
+    }
+    let [sources, predictions] = [&sources, predictions].map(|rows| Block {
+        samples: rows.as_flattened(),
+        stride: 16,
+    });
+    let mut group = [[[0; 16]; 4]];
+    start_transform_16(sources, predictions, &mut group);
+    let mut sums = [0; 8];
+    for row in &group[0] {
+        for i in 0..8 {
+            sums[i] += larger(row[2 * i], row[2 * i + 1]);
+        }
+    }
+    [0, 1, 2, 3].map(|i| (sums[i] + sums[4 + i]) as u32)
 }
 
 /// The differences of two samples next to each other. This is how the compiler finds the
@@ -150,11 +207,7 @@ fn transform_columns(rows: &Group, out: &mut Group) {
 /// The last step and the sum of the absolute values, halved.
 #[inline(never)]
 fn finish_transform(groups: &[Group]) -> u32 {
-    // |a + b| + |a - b| is twice the larger one of |a| and |b|.
-    let larger = |row: &[i16; 16], i: usize| {
-        let (a, b) = (row[2 * i], row[2 * i + 1]);
-        a.max(b).max(-a.min(b))
-    };
+    let larger = |row: &[i16; 16], i: usize| larger(row[2 * i], row[2 * i + 1]);
     let mut sum = 0;
     for [a, b, c, d] in groups {
         for i in 0..8 {
@@ -168,11 +221,7 @@ fn satd_of_small_blocks(a: Block, b: Block, (width, height): (usize, usize)) -> 
     let mut sum = 0;
     for y in (0..height).step_by(4) {
         for x in (0..width).step_by(4) {
-            let [a, b] = [a, b].map(|block| Block {
-                samples: &block.samples[y * block.stride + x..],
-                ..block
-            });
-            sum += satd_4x4(a, b);
+            sum += satd_4x4(a.from(x, y), b.from(x, y));
         }
     }
     sum
@@ -184,37 +233,55 @@ pub(super) fn satd_8x8(a: Block, b: Block, (width, height): (usize, usize)) -> u
     let mut sum = 0;
     for y in (0..height).step_by(8) {
         for x in (0..width).step_by(8) {
-            let mut rows = [[0i16; 8]; 8];
-            for (i, row) in rows.iter_mut().enumerate() {
-                let a = &a.samples[(y + i) * a.stride + x..][..8];
-                let b = &b.samples[(y + i) * b.stride + x..][..8];
-                for x in 0..8 {
-                    row[x] = i16::from(a[x]) - i16::from(b[x]);
-                }
-            }
-            sum += hadamard_8x8(rows);
+            let (mut differences, mut values) = ([0; 64], [0; 64]);
+            difference(a.from(x, y), b.from(x, y), &mut differences);
+            hadamard_columns(&differences, &mut values);
+            transpose(&values, &mut differences);
+            sum += finish_hadamard(&differences).div_ceil(2);
         }
     }
     sum
 }
 
-fn hadamard_8x8(mut rows: [[i16; 8]; 8]) -> u32 {
-    for _ in 0..2 {
-        for distance in [4, 2, 1] {
-            for i in (0..8).filter(|i| i & distance == 0) {
-                let (a, b) = (rows[i], rows[i + distance]);
-                for x in 0..8 {
-                    rows[i][x] = a[x] + b[x];
-                    rows[i + distance][x] = a[x] - b[x];
-                }
-            }
+/// All steps for eight values but the last one, which is for neighbours.
+#[inline(always)]
+fn start_hadamard(values: &Values, x: usize) -> [i16; 8] {
+    let value = |y: usize| values[y * 8 + x];
+    let (a, b) = (value(0) + value(4), value(0) - value(4));
+    let (c, d) = (value(1) + value(5), value(1) - value(5));
+    let (e, f) = (value(2) + value(6), value(2) - value(6));
+    let (g, h) = (value(3) + value(7), value(3) - value(7));
+    [a + e, c + g, a - e, c - g, b + f, d + h, b - f, d - h]
+}
+
+#[inline(never)]
+fn hadamard_columns(values: &Values, out: &mut Values) {
+    for x in 0..8 {
+        let row = start_hadamard(values, x);
+        for y in 0..4 {
+            out[2 * y * 8 + x] = row[2 * y] + row[2 * y + 1];
+            out[(2 * y + 1) * 8 + x] = row[2 * y] - row[2 * y + 1];
         }
-        rows = std::array::from_fn(|y| std::array::from_fn(|x| rows[x][y]));
     }
-    let sum: u32 = (rows.as_flattened().iter())
-        .map(|value| u32::from(value.unsigned_abs()))
-        .sum();
-    (sum + 2) / 4
+}
+
+/// The same with the sum of the absolute values, halved.
+#[inline(never)]
+fn finish_hadamard(values: &Values) -> u32 {
+    let mut parts = [0; 32];
+    for x in 0..8 {
+        let row = start_hadamard(values, x);
+        for y in 0..4 {
+            parts[y * 8 + x] = larger(row[2 * y], row[2 * y + 1]);
+        }
+    }
+    parts.iter().map(|&part| i32::from(part)).sum::<i32>() as u32
+}
+
+/// Half of |a + b| + |a - b|, which is the larger one of |a| and |b|.
+#[inline(always)]
+fn larger(a: i16, b: i16) -> i16 {
+    a.max(b).max(-a.min(b))
 }
 
 fn satd_4x4(a: Block, b: Block) -> u32 {
@@ -266,6 +333,33 @@ mod tests {
         assert_eq!(sad(block(&b), block(&a), (8, 1)), 0);
         assert_eq!(satd(block(&b), block(&a), (16, 16)), 80);
         assert_eq!(satd_8x8(block(&b), block(&a), (16, 16)), 160);
+    }
+
+    #[test]
+    fn many_at_once() {
+        let samples = |factor: usize| -> Vec<u8> {
+            let samples = (0..256).map(|i| ((i * i * factor) >> 3) as u8);
+            samples.collect()
+        };
+        let (a, b, c) = (samples(37), samples(91), samples(53));
+        let predictions: [[u8; 16]; 4] = std::array::from_fn(|y| *block(&b).row(y));
+        let costs = [0, 4, 8, 12].map(|x| satd(block(&a), block(&b).from(x, 0), (4, 4)));
+        assert_eq!(satd_of_four(block(&a), &predictions), costs);
+
+        let average: Vec<u8> = (b.iter().zip(&c))
+            .map(|(&b, &c)| u8::average(b, c))
+            .collect();
+        for size in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+            assert_eq!(
+                sad_of_average(block(&a), [block(&b), block(&c)], size),
+                sad(block(&a), block(&average), size)
+            );
+            let (width, height) = size;
+            let corners = (0..height).step_by(4);
+            let corners = corners.flat_map(|y| (0..width).step_by(4).map(move |x| (x, y)));
+            let parts = corners.map(|(x, y)| satd_4x4(block(&a).from(x, y), block(&b).from(x, y)));
+            assert_eq!(satd(block(&a), block(&b), size), parts.sum());
+        }
     }
 
     #[test]
