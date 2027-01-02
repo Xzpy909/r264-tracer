@@ -234,9 +234,30 @@ fades, both transforms, CABAC and CAVLC, motion vectors in quarters of a sample 
 deblocking. It can aim for a constant quality or an average bit rate, and keep to a
 maximum bit rate. For that it looks ahead to find new scenes and the parts that later
 frames reuse. In two passes, it reaches a bit rate with about the same quality
-everywhere. There are five speeds to choose from, and it uses all cores of the processor.
-Still missing are slower settings for even smaller files. The
+everywhere. It uses all cores of the processor. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
+
+There are six speeds to choose from. All but the fastest compare ways to code a macroblock by
+what they really cost, in errors and in bits, and choose the levels of the transform in the
+same way. The slower ones try more. This is how many frames of 1920x1012 samples they encode
+per second on four cores, and how large the files are at the same quality:
+
+| Speed | Frames per second | Size |
+|---|---|---|
+| 0 | 7 | 96% |
+| 1 | 10 | 97% |
+| 2 (usual) | 15 | 100% |
+| 3 | 21 | 106% |
+| 4 | 34 | 111% |
+| 5 | 43 | 123% |
+| x264 `veryslow` | 5 | 113% |
+| x264 `medium` | 25 | 117% |
+| x264 `veryfast` | 74 | 131% |
+
+Quality here is the average of SSIMULACRA2 and Butteraugli, which is also what the encoder was
+tuned for. The sizes are averages of eight short videos with up to 704x576 samples, over a range
+of qualities. x264 (version 0.164) keeps more detail than is good for these scores. Without
+that (`--no-psy`), `veryslow` has 99%.
 
 It does not write MP4 or MKV files, but gives programs for them all they need: packets
 with lengths in place of start codes, the contents of `avcC` or `CodecPrivate`, and when

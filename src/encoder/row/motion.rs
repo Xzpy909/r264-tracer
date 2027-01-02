@@ -31,6 +31,14 @@ pub(super) struct Place<'a> {
     pub neighbours: &'a Neighbours,
 }
 
+/// A way to predict a macroblock from other pictures.
+pub(super) struct Way {
+    pub macroblock: Macroblock,
+    pub shape: Shape,
+    /// An estimate for luma, in the unit of [`satd`].
+    pub cost: u32,
+}
+
 /// Where to look for a partition.
 struct Candidates {
     /// The pictures to try in each list.
@@ -104,13 +112,9 @@ impl RowCoder<'_> {
         mb
     }
 
-    /// Finds the best way to predict a macroblock from other pictures. `expected` has the
-    /// motion that it has if it is skipped. Returns it with the cost of luma.
-    pub(super) fn choose_motion(
-        &self,
-        place: &Place,
-        expected: &Macroblock,
-    ) -> (Macroblock, Shape, u32) {
+    /// Finds good ways to predict a macroblock from other pictures. `expected` has the motion
+    /// that it has if it is skipped.
+    pub(super) fn choose_motion(&self, place: &Place, expected: &Macroblock) -> Vec<Way> {
         let whole_address = self.whole_address(place.address);
         let empty = self.new_macroblock(Kind::Inter);
         let lambda = self.lambda();
@@ -138,7 +142,12 @@ impl RowCoder<'_> {
         };
         let mut mb = empty.clone();
         let (cost, found) = self.search(place, &mut mb, WHOLE, 0, &whole);
-        let mut best = (mb, Shape::Large(0), cost + lambda.cost(shape_bits[0]));
+        let whole = Way {
+            macroblock: mb,
+            shape: Shape::Large(0),
+            cost: cost + lambda.cost(shape_bits[0]),
+        };
+        let mut lowest = whole.cost;
 
         // Parts mostly come from the same picture as the whole, or from the nearest.
         let indices = found.map(|found| match found {
@@ -158,6 +167,15 @@ impl RowCoder<'_> {
             let whole = costs.iter().sum::<u32>() + bits;
             (costs.map(|cost| cost + bits), whole)
         });
+        let mut ways = Vec::with_capacity(6);
+        if let (Some(direct), Some((_, cost))) = (direct, direct_costs) {
+            ways.push(Way {
+                macroblock: direct.clone(),
+                shape: Shape::Large(0),
+                cost,
+            });
+        }
+        ways.push(whole);
 
         for &shape in self.input.effort.shapes {
             let (parts, shape_of) = match shape {
@@ -191,27 +209,31 @@ impl RowCoder<'_> {
                 }
                 cost += part_cost;
                 mark_done(&mut done, part);
-                if cost >= best.2 {
+                if cost >= self.input.effort.most(lowest) {
                     break;
                 }
             }
-            if cost < best.2 {
-                best = (mb, shape_of, cost);
+            if cost < self.input.effort.most(lowest) {
+                lowest = lowest.min(cost);
+                ways.push(Way {
+                    macroblock: mb,
+                    shape: shape_of,
+                    cost,
+                });
             }
         }
-        if let (Some(direct), Some((_, cost))) = (direct, direct_costs) {
-            if cost <= best.2 {
-                best = (direct.clone(), Shape::Large(0), cost);
-            }
+        if !self.is_b() && self.input.effort.divides {
+            let most = self.input.effort.most(lowest);
+            let mut all = ways.iter();
+            let small = all.find(|way| matches!(way.shape, Shape::Small(_)) && way.cost <= most);
+            let small = small.map(|way| way.macroblock.clone());
+            ways.extend(small.map(|mb| self.divide_further(place, mb)));
         }
-        if matches!(best.1, Shape::Small(_)) && !self.is_b() && self.input.effort.divides {
-            best = self.divide_further(place, best.0);
-        }
-        best
+        ways
     }
 
     /// Divides the 8x8 blocks of a macroblock in a P slice where that helps.
-    fn divide_further(&self, place: &Place, mut mb: Macroblock) -> (Macroblock, Shape, u32) {
+    fn divide_further(&self, place: &Place, mut mb: Macroblock) -> Way {
         let lambda = self.lambda();
         let mut total = lambda.cost(SHAPE_BITS[0][3]);
         let mut shapes = [0; 4];
@@ -257,7 +279,11 @@ impl RowCoder<'_> {
             total += best_cost;
             mark_done(&mut done, block);
         }
-        (mb, Shape::Small(shapes), total)
+        Way {
+            macroblock: mb,
+            shape: Shape::Small(shapes),
+            cost: total,
+        }
     }
 
     /// Finds the motion of a partition and adds it to the macroblock. Returns its

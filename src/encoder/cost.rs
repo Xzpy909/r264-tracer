@@ -81,6 +81,28 @@ fn sad_of_width<const W: usize>(a: Block, b: Block, height: usize) -> u32 {
     sum
 }
 
+/// Sum of the squares of all differences.
+pub(super) fn squares(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
+    match width {
+        16 => squares_of_width::<16>(a, b, height),
+        8 => squares_of_width::<8>(a, b, height),
+        _ => squares_of_width::<4>(a, b, height),
+    }
+}
+
+#[inline(never)]
+fn squares_of_width<const W: usize>(a: Block, b: Block, height: usize) -> u32 {
+    let mut sum = 0;
+    for y in 0..height {
+        let (a, b) = (a.row::<W>(y), b.row::<W>(y));
+        for x in 0..W {
+            let difference = i16::from(a[x]) - i16::from(b[x]);
+            sum += i32::from(difference) * i32::from(difference);
+        }
+    }
+    sum as u32
+}
+
 /// The same with the average of two blocks as the second one.
 pub(super) fn sad_of_average(a: Block, b: [Block; 2], (width, height): (usize, usize)) -> u32 {
     match width {

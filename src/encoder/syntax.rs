@@ -2,7 +2,7 @@
 //! contexts from clause 9.3.2 and 9.3.3.1). This is the reverse of
 //! [`crate::syntax`].
 
-use super::cabac::CabacEncoder;
+use super::cabac::{CabacEncoder, Symbols};
 use super::cavlc::CavlcEncoder;
 use super::quantize::Levels;
 use crate::cavlc::Context;
@@ -53,6 +53,7 @@ impl Shape {
 }
 
 /// What a macroblock is, besides what [`Macroblock`] tells.
+#[derive(Clone)]
 pub(super) struct Coded {
     /// With the number of levels in each block, which have to fit to its
     /// `coded_block_pattern`.
@@ -74,6 +75,17 @@ impl Coded {
             shape,
         }
     }
+
+    /// Takes over the chroma of another intra macroblock.
+    pub fn take_chroma(&mut self, other: &Coded) {
+        let (mb, from) = (&mut self.macroblock, &other.macroblock);
+        mb.intra_chroma_mode = from.intra_chroma_mode;
+        mb.total_coeff[16..].copy_from_slice(&from.total_coeff[16..]);
+        mb.coded_dc |= from.coded_dc & !1;
+        mb.coded_block_pattern |= from.coded_block_pattern & !15;
+        self.levels.chroma_dc = other.levels.chroma_dc;
+        self.levels.chroma_ac = other.levels.chroma_ac;
+    }
 }
 
 /// Whether the stream has a quantizer and levels for a macroblock.
@@ -94,11 +106,11 @@ pub(super) fn follow_qp(mb: &mut Macroblock, last: &mut i8) {
     *last = mb.qp;
 }
 
-/// The entropy encoder of a slice.
-#[allow(clippy::large_enum_variant)] // There is only one at a time.
-pub(super) enum Entropy {
+/// The entropy encoder of a slice, or something in its place for CABAC.
+#[allow(clippy::large_enum_variant)] // There are only few at a time.
+pub(super) enum Entropy<C = CabacEncoder> {
     Cavlc(CavlcEncoder),
-    Cabac(CabacEncoder),
+    Cabac(C),
 }
 
 impl Entropy {
@@ -165,8 +177,8 @@ static INTRA_CBP_CODES: [u8; 48] = codes_of(&INTRA_CBP);
 static INTER_CBP_CODES: [u8; 48] = codes_of(&INTER_CBP);
 
 /// Writes the macroblocks of a slice.
-pub(super) struct MacroblockWriter<'a> {
-    pub entropy: &'a mut Entropy,
+pub(super) struct MacroblockWriter<'a, C = CabacEncoder> {
+    pub entropy: &'a mut Entropy<C>,
     pub picture: &'a Picture,
     pub neighbours: &'a Neighbours,
     pub slice_type: SliceType,
@@ -180,13 +192,16 @@ pub(super) struct MacroblockWriter<'a> {
     pub last_qp_changed: bool,
 }
 
-impl MacroblockWriter<'_> {
+impl<C: Symbols> MacroblockWriter<'_, C> {
     fn is_b(&self) -> bool {
         self.slice_type == SliceType::B
     }
 
     /// `mb_skip_flag`, or what CAVLC has in its place.
     pub fn skip_flag(&mut self, is_skipped: bool) {
+        if self.slice_type == SliceType::I {
+            return;
+        }
         let increment =
             self.neighbours
                 .macroblocks_beside(self.picture)
@@ -209,6 +224,14 @@ impl MacroblockWriter<'_> {
     /// [`follow_qp`], and gets what those after it need to know: the differences of motion
     /// vectors and the number of levels in each block.
     pub fn macroblock(&mut self, mb: &mut Macroblock, coded: &Coded) {
+        self.before_levels(mb, coded);
+        if has_levels(mb) {
+            self.residual(mb, &coded.levels);
+        }
+    }
+
+    /// The first part of it, up to the levels.
+    pub fn before_levels(&mut self, mb: &mut Macroblock, coded: &Coded) {
         match mb.kind {
             Kind::Intra4x4 | Kind::Intra8x8 => {
                 self.intra_type(Some((0, mb)));
@@ -236,7 +259,6 @@ impl MacroblockWriter<'_> {
         }
         if has_levels(mb) {
             self.qp_delta(mb.qp - self.last_qp);
-            self.residual(mb, &coded.levels);
         }
     }
 
@@ -658,34 +680,16 @@ impl MacroblockWriter<'_> {
 
     /// `residual()`.
     fn residual(&mut self, mb: &mut Macroblock, levels: &Levels) {
-        let mut in_turns = [[0; 64]; 4];
-        let mut luma = &levels.luma;
-        let mut is_8x8 = mb.transform_8x8;
-        if is_8x8 && matches!(self.entropy, Entropy::Cavlc(_)) {
-            // Four blocks take turns with the levels of an 8x8 block.
-            for (levels, out) in luma.iter().zip(&mut in_turns) {
-                for (i, &level) in levels.iter().enumerate() {
-                    out[i % 4 * 16 + i / 4] = level;
-                }
-            }
-            for (i, levels) in in_turns.as_flattened().chunks_exact(16).enumerate() {
-                let count = levels.iter().filter(|&&level| level != 0).count();
-                mb.total_coeff[BLOCK_ORDER[i]] = count as u8;
-            }
-            luma = &in_turns;
-            is_8x8 = false;
-        }
-        let mb = &*mb;
         let has_dc = mb.kind == Kind::Intra16x16;
         if has_dc {
             self.dc_block(mb, 0, 0, &levels.luma_dc);
         }
-        for (i, levels) in luma.iter().enumerate() {
+        for (i, levels) in levels.luma.iter().enumerate() {
             if mb.coded_block_pattern >> i & 1 == 0 {
                 continue;
             }
-            if let (true, Entropy::Cabac(cabac)) = (is_8x8, &mut *self.entropy) {
-                cabac.residual_block(5, None, levels);
+            if mb.transform_8x8 {
+                self.luma_8x8(mb, i, levels);
                 continue;
             }
             let (category, first) = if has_dc { (1, 1) } else { (2, 0) };
@@ -704,6 +708,24 @@ impl MacroblockWriter<'_> {
                     self.block(mb, 4, 1 + component, block, &levels[1..]);
                 }
             }
+        }
+    }
+
+    /// The 8x8 luma block number `i`. With CAVLC, this also notes how many levels its parts
+    /// have.
+    fn luma_8x8(&mut self, mb: &mut Macroblock, i: usize, levels: &[i16; 64]) {
+        if let Entropy::Cabac(cabac) = &mut *self.entropy {
+            return cabac.residual_block(5, None, levels);
+        }
+        // Four blocks take turns with the levels.
+        let mut in_turns = [[0; 16]; 4];
+        for (i, &level) in levels.iter().enumerate() {
+            in_turns[i % 4][i / 4] = level;
+        }
+        for (block, levels) in BLOCK_ORDER[i * 4..].iter().zip(&in_turns) {
+            let count = levels.iter().filter(|&&level| level != 0).count();
+            mb.total_coeff[*block] = count as u8;
+            self.block(mb, 2, 0, *block, levels);
         }
     }
 

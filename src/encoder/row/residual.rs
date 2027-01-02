@@ -5,7 +5,9 @@ use super::motion::is_uniform;
 use crate::encoder::quantize::Quantizer;
 use crate::encoder::syntax::{Coded, Shape};
 use crate::encoder::transform::{Values, forward, forward_single, place_4x4, restore};
+use crate::encoder::trellis::{Chooser, squares_per_bit};
 use crate::macroblock::BLOCK_ORDER;
+use crate::neighbours::Neighbours;
 use crate::picture::Macroblock;
 use crate::transform::{add_residual_4x4, chroma_dc};
 
@@ -59,6 +61,22 @@ pub(super) fn is_too_large(coded: &Coded, has_cabac: bool) -> bool {
 }
 
 impl RowCoder<'_> {
+    /// What chooses the levels of a macroblock, unless they are only rounded.
+    pub(super) fn chooser<'a>(
+        &'a self,
+        address: usize,
+        quantizer: &'a Quantizer,
+    ) -> Option<Chooser<'a>> {
+        let qp = quantizer.qp();
+        self.prices.as_ref().map(|prices| Chooser {
+            prices,
+            picture: &self.picture,
+            neighbours: Neighbours::new(&self.picture, 0, address, false),
+            quantizer,
+            weight: 1.0 / squares_per_bit(qp),
+        })
+    }
+
     /// Whether the prediction with the motion in `mb` is so good that there is no residual
     /// left with 4x4 transforms. Leaves it in the picture.
     pub(super) fn is_enough(
@@ -92,6 +110,20 @@ impl RowCoder<'_> {
         forward(self.source_at(plane, at), prediction, is_8x8, out);
     }
 
+    /// Whether the 8x8 transform can be used with partitions like these.
+    pub(super) fn has_8x8(&self, shape: Shape) -> bool {
+        self.input.has_8x8 && shape.allows_8x8()
+    }
+
+    /// Whether the 8x8 transform looks better for the luma of a macroblock. The prediction is
+    /// in `planes`.
+    pub(super) fn prefers_8x8(&self, address: usize) -> bool {
+        let at = self.block_at(address, 0, 0);
+        let [large, small] = [true, false].map(|is_8x8| self.difference(0, at, 16, is_8x8));
+        // One large block has less to tell than four small ones.
+        20 * large < 21 * small
+    }
+
     /// Codes a macroblock with the motion in `mb`.
     pub(super) fn inter(
         &mut self,
@@ -103,12 +135,7 @@ impl RowCoder<'_> {
         // This is for the deblocking filter as well.
         mb.is_uniform = is_uniform(&mb);
         self.predict_inter(address, &mb, shape, 0..3);
-        let at = self.block_at(address, 0, 0);
-        if self.input.has_8x8 && shape.allows_8x8() {
-            let [large, small] = [true, false].map(|is_8x8| self.difference(0, at, 16, is_8x8));
-            // One large block has less to tell than four small ones.
-            mb.transform_8x8 = 20 * large < 21 * small;
-        }
+        mb.transform_8x8 = self.has_8x8(shape) && self.prefers_8x8(address);
         let mut coded = Coded::new(mb, shape);
         for i in 0..4 {
             self.luma_8x8(address, i, &mut coded, quantizers.luma);
@@ -173,38 +200,51 @@ impl RowCoder<'_> {
         count
     }
 
-    /// Codes the residual of Cb and Cr and adds it to the prediction.
+    /// Codes the residual of Cb and Cr and adds it to the prediction. Returns how many bits
+    /// the levels have, unless they are only rounded.
     pub(super) fn chroma_residual(
         &mut self,
         address: usize,
         coded: &mut Coded,
         quantizer: &Quantizer,
-    ) {
+    ) -> f32 {
         let Coded {
             macroblock: mb,
             levels,
             ..
         } = coded;
+        let mut bits = 0.0;
         let mut has_ac = false;
         for component in 0..2 {
             let plane = 1 + component;
             let at = self.block_at(address, plane, 0);
             let mut coefficients = [0; 64];
             self.transform(plane, at, false, &mut coefficients);
-            let dc_levels = quantizer.chroma_dc(take_dc(&mut coefficients));
-            let has_dc = dc_levels != [0; 4];
-            if quantizer.leaves_nothing(&coefficients, false) {
-                if !has_dc {
-                    continue;
+            let dc = take_dc(&mut coefficients);
+            let has_few = quantizer.leaves_nothing(&coefficients, false);
+            let dc_levels = &mut levels.chroma_dc[component];
+            let ac_levels = &mut levels.chroma_ac[component];
+            if let Some(chooser) = self.chooser(address, quantizer) {
+                bits += chooser.chroma_dc(mb, plane, dc, dc_levels);
+                if !has_few {
+                    bits += chooser.chroma_ac(mb, plane, &coefficients, ac_levels);
+                    coefficients = quantizer.scale(ac_levels, false);
                 }
+            } else {
+                *dc_levels = quantizer.chroma_dc(dc);
+                if !has_few {
+                    let counts = quantizer.quantize(&mut coefficients, false, ac_levels);
+                    mb.total_coeff[16 * plane..][..4].copy_from_slice(&counts);
+                }
+            }
+            let has_dc = *dc_levels != [0; 4];
+            if mb.total_coeff[16 * plane..][..4] != [0; 4] {
+                has_ac = true;
+            } else if has_dc {
                 coefficients = [0; 64];
             } else {
-                let levels = &mut levels.chroma_ac[component];
-                let counts = quantizer.quantize(&mut coefficients, false, levels);
-                mb.total_coeff[16 * plane..][..4].copy_from_slice(&counts);
-                has_ac = true;
+                continue;
             }
-            levels.chroma_dc[component] = dc_levels;
             mb.coded_dc |= u8::from(has_dc) << plane;
             let dc_levels = dc_levels.map(i32::from);
             let dc = chroma_dc(&dc_levels, &self.input.scale.scale_4x4[0], self.qp[1]);
@@ -218,5 +258,6 @@ impl RowCoder<'_> {
             _ => 1,
         };
         mb.coded_block_pattern |= pattern << 4;
+        bits
     }
 }

@@ -40,6 +40,7 @@ mod bits;
 mod cabac;
 mod cavlc;
 mod cost;
+mod count;
 mod effort;
 mod finish;
 mod headers;
@@ -57,6 +58,7 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 mod transform;
+mod trellis;
 mod weights;
 mod write;
 
@@ -164,9 +166,10 @@ pub enum RateControl {
     /// All macroblocks of a frame get the same quantizer, from 0 for the best quality to
     /// 51 for the smallest files. Each step of 6 makes differences twice as coarse.
     Quantizer(u8),
-    /// About the same quality everywhere, in the unit of the quantizer, from 0 to 51.
-    /// The quantizer changes with how well errors can be seen and with how many of the
-    /// next frames a macroblock is used for.
+    /// About the same quality everywhere, from 0 for the best to 51 for the smallest files.
+    /// The numbers mean about the same as in other encoders: 18 is for high quality, 23 is
+    /// usual, and 28 makes files about half as large as that. The quantizer changes with how
+    /// well errors can be seen and with how many of the next frames a macroblock is used for.
     Quality(f32),
     /// Bits in a second on average. The quality only changes slowly, so complex parts
     /// get more bits than others. This needs [`Settings::frame_rate`]. With a
@@ -261,9 +264,9 @@ pub struct Settings {
     /// wait for the frame after them. Very large pictures have none, because decoders
     /// do not have room for two references.
     pub b_frames: u8,
-    /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. That
-    /// takes a quarter to a half of the time, and makes files about 3% larger at the same
-    /// quality.
+    /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. The
+    /// usual 2 takes less than half as long as 0, and makes files 4% larger at the same
+    /// quality. The fastest takes about a third of that, and files are another 23% larger.
     pub speed: u8,
     /// How many threads to use at most, by default one for each core of the processor. With
     /// 1, only the one that calls does all the work. The stream does not depend on this, but
@@ -320,7 +323,7 @@ impl Settings {
         }
         let (is_valid, needs_frame_rate) = match self.rate_control {
             RateControl::Quantizer(quantizer) => (quantizer <= 51, false),
-            RateControl::Quality(quantizer) => ((0.0..=51.0).contains(&quantizer), false),
+            RateControl::Quality(quality) => ((0.0..=51.0).contains(&quality), false),
             RateControl::Bitrate(bits) => (bits > 0, true),
         };
         if !is_valid {

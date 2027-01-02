@@ -5,9 +5,102 @@ use crate::cabac::{
 };
 
 /// `ctxBlockCat` of the chroma DC levels.
-const CHROMA_DC: usize = 3;
+pub(super) const CHROMA_DC: usize = 3;
 /// That of 8x8 luma blocks.
-const LUMA_8X8: usize = 5;
+pub(super) const LUMA_8X8: usize = 5;
+
+/// Takes the symbols of CABAC: [`CabacEncoder`], or [`BitCounter`](super::count::BitCounter),
+/// which only needs to know how many bits they have.
+pub(super) trait Symbols {
+    /// `EncodeDecision`.
+    fn decision(&mut self, context: usize, bin: bool);
+
+    /// `EncodeBypass`.
+    fn bypass(&mut self, bin: bool);
+
+    /// `EncodeTerminate`. After a 1, either [`CabacEncoder::pcm_samples`] or
+    /// [`CabacEncoder::finish`] has to follow.
+    fn terminate(&mut self, bin: bool);
+
+    /// Exp-Golomb suffix of order `k` (clause 9.3.2.3).
+    fn exp_golomb(&mut self, mut k: u32, mut value: u32) {
+        while value >= 1 << k {
+            self.bypass(true);
+            value -= 1 << k;
+            k += 1;
+        }
+        self.bypass(false);
+        for i in (0..k).rev() {
+            self.bypass(value >> i & 1 == 1);
+        }
+    }
+
+    /// One component of a motion vector difference, with the arguments of the
+    /// function that reads it.
+    fn motion_vector_difference(&mut self, first: usize, increment: usize, value: i32) {
+        let magnitude = value.unsigned_abs();
+        self.decision(first + increment, magnitude > 0);
+        if magnitude == 0 {
+            return;
+        }
+        for i in 1..magnitude.min(9) {
+            self.decision(first + (i as usize + 2).min(6), true);
+        }
+        if magnitude < 9 {
+            self.decision(first + (magnitude as usize + 2).min(6), false);
+        } else {
+            self.exp_golomb(3, magnitude - 9);
+        }
+        self.bypass(value < 0);
+    }
+
+    /// `residual_block_cabac()` in frame macroblocks. `category` is `ctxBlockCat`
+    /// and `increment` belongs to `coded_block_flag`. 8x8 blocks have no such flag,
+    /// and need a level.
+    fn residual_block(&mut self, category: usize, increment: Option<usize>, levels: &[i16]) {
+        let last = levels.iter().rposition(|&level| level != 0);
+        if let Some(increment) = increment {
+            self.decision(CODED[0][category] + increment, last.is_some());
+        }
+        let Some(last) = last else { return };
+        let end = levels.len() - 1;
+        for (i, &level) in levels[..=last].iter().enumerate().take(end) {
+            let increments = match category {
+                CHROMA_DC => (i.min(2), i.min(2)),
+                LUMA_8X8 => SIGNIFICANCE_8X8[i],
+                _ => (i, i),
+            };
+            self.decision(SIGNIFICANT[0][0][category] + increments.0, level != 0);
+            if level != 0 {
+                self.decision(LAST[0][0][category] + increments.1, i == last);
+            }
+        }
+
+        let first = LEVEL[0][category];
+        let max_above_one = if category == CHROMA_DC { 3 } else { 4 };
+        let (mut ones, mut above_one) = (0, 0);
+        for &level in levels[..=last].iter().rev().filter(|&&level| level != 0) {
+            let magnitude = u32::from(level.unsigned_abs());
+            let increment = if above_one > 0 { 0 } else { (1 + ones).min(4) };
+            self.decision(first + increment, magnitude > 1);
+            if magnitude > 1 {
+                let context = first + 5 + above_one.min(max_above_one);
+                for _ in 2..magnitude.min(15) {
+                    self.decision(context, true);
+                }
+                if magnitude < 15 {
+                    self.decision(context, false);
+                } else {
+                    self.exp_golomb(0, magnitude - 15);
+                }
+                above_one += 1;
+            } else {
+                ones += 1;
+            }
+            self.bypass(level < 0);
+        }
+    }
+}
 
 /// Writes symbols at the end of a byte vector.
 pub(super) struct CabacEncoder {
@@ -79,48 +172,6 @@ impl CabacEncoder {
         self.bytes.resize(new_len, 0xff_u8.wrapping_add(carry));
     }
 
-    /// `EncodeDecision`.
-    #[inline]
-    pub fn decision(&mut self, context: usize, bin: bool) {
-        let state = self.contexts[context];
-        let lps = range_lps(state, self.range);
-        self.range -= lps;
-        let is_mps = (state & 1 == 1) == bin;
-        if !is_mps {
-            self.low += u64::from(self.range);
-            self.range = lps;
-        }
-        self.contexts[context] = next_context(state, is_mps);
-        let shift = self.range.leading_zeros() - 23;
-        self.range <<= shift;
-        self.shift(shift);
-    }
-
-    /// `EncodeBypass`.
-    #[inline]
-    pub fn bypass(&mut self, bin: bool) {
-        self.low <<= 1;
-        if bin {
-            self.low += u64::from(self.range);
-        }
-        // What is left of the shift.
-        self.pending += 1;
-        self.shift(0);
-    }
-
-    /// `EncodeTerminate`. After a 1, either [`CabacEncoder::pcm_samples`] or
-    /// [`CabacEncoder::finish`] has to follow.
-    pub fn terminate(&mut self, bin: bool) {
-        self.range -= 2;
-        if bin {
-            self.low += u64::from(self.range);
-            self.flush();
-        } else if self.range < 256 {
-            self.range <<= 1;
-            self.shift(1);
-        }
-    }
-
     /// `EncodeFlush`. The last bit it writes is a one, which is also the stop bit
     /// at the end of a slice. Zeros fill up the last byte.
     fn flush(&mut self) {
@@ -146,83 +197,44 @@ impl CabacEncoder {
     pub fn finish(self) -> Vec<u8> {
         self.bytes
     }
+}
 
-    /// Exp-Golomb suffix of order `k` (clause 9.3.2.3).
-    fn exp_golomb(&mut self, mut k: u32, mut value: u32) {
-        while value >= 1 << k {
-            self.bypass(true);
-            value -= 1 << k;
-            k += 1;
+impl Symbols for CabacEncoder {
+    #[inline]
+    fn decision(&mut self, context: usize, bin: bool) {
+        let state = self.contexts[context];
+        let lps = range_lps(state, self.range);
+        self.range -= lps;
+        let is_mps = (state & 1 == 1) == bin;
+        if !is_mps {
+            self.low += u64::from(self.range);
+            self.range = lps;
         }
-        self.bypass(false);
-        for i in (0..k).rev() {
-            self.bypass(value >> i & 1 == 1);
-        }
+        self.contexts[context] = next_context(state, is_mps);
+        let shift = self.range.leading_zeros() - 23;
+        self.range <<= shift;
+        self.shift(shift);
     }
 
-    /// One component of a motion vector difference, with the arguments of the
-    /// function that reads it.
-    pub fn motion_vector_difference(&mut self, first: usize, increment: usize, value: i32) {
-        let magnitude = value.unsigned_abs();
-        self.decision(first + increment, magnitude > 0);
-        if magnitude == 0 {
-            return;
+    #[inline]
+    fn bypass(&mut self, bin: bool) {
+        self.low <<= 1;
+        if bin {
+            self.low += u64::from(self.range);
         }
-        for i in 1..magnitude.min(9) {
-            self.decision(first + (i as usize + 2).min(6), true);
-        }
-        if magnitude < 9 {
-            self.decision(first + (magnitude as usize + 2).min(6), false);
-        } else {
-            self.exp_golomb(3, magnitude - 9);
-        }
-        self.bypass(value < 0);
+        // What is left of the shift.
+        self.pending += 1;
+        self.shift(0);
     }
 
-    /// `residual_block_cabac()` in frame macroblocks. `category` is `ctxBlockCat`
-    /// and `increment` belongs to `coded_block_flag`. 8x8 blocks have no such flag,
-    /// and need a level.
-    pub fn residual_block(&mut self, category: usize, increment: Option<usize>, levels: &[i16]) {
-        let last = levels.iter().rposition(|&level| level != 0);
-        if let Some(increment) = increment {
-            self.decision(CODED[0][category] + increment, last.is_some());
-        }
-        let Some(last) = last else { return };
-        let end = levels.len() - 1;
-        for (i, &level) in levels[..=last].iter().enumerate().take(end) {
-            let increments = match category {
-                CHROMA_DC => (i.min(2), i.min(2)),
-                LUMA_8X8 => SIGNIFICANCE_8X8[i],
-                _ => (i, i),
-            };
-            self.decision(SIGNIFICANT[0][0][category] + increments.0, level != 0);
-            if level != 0 {
-                self.decision(LAST[0][0][category] + increments.1, i == last);
-            }
-        }
-
-        let first = LEVEL[0][category];
-        let max_above_one = if category == CHROMA_DC { 3 } else { 4 };
-        let (mut ones, mut above_one) = (0, 0);
-        for &level in levels[..=last].iter().rev().filter(|&&level| level != 0) {
-            let magnitude = u32::from(level.unsigned_abs());
-            let increment = if above_one > 0 { 0 } else { (1 + ones).min(4) };
-            self.decision(first + increment, magnitude > 1);
-            if magnitude > 1 {
-                let context = first + 5 + above_one.min(max_above_one);
-                for _ in 2..magnitude.min(15) {
-                    self.decision(context, true);
-                }
-                if magnitude < 15 {
-                    self.decision(context, false);
-                } else {
-                    self.exp_golomb(0, magnitude - 15);
-                }
-                above_one += 1;
-            } else {
-                ones += 1;
-            }
-            self.bypass(level < 0);
+    fn terminate(&mut self, bin: bool) {
+        self.range -= 2;
+        if bin {
+            self.low += u64::from(self.range);
+            self.flush();
+        } else if self.range < 256 {
+            self.range <<= 1;
+            self.shift(1);
         }
     }
 }

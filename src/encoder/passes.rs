@@ -18,9 +18,17 @@ use super::{EncodeError, Encoder, Image, RateControl, Settings};
 /// video. An exact size is not worth more.
 const TOLERANCE: f64 = 1.5;
 
-/// How many bits of average frames stand for the sizes being as expected, before there are
+/// The coarsest quantizer in the first pass. Beyond that there is hardly anything left in many
+/// frames, so their sizes would not tell how large they are with a finer one.
+const COARSEST: f64 = 38.0;
+
+/// How many bits are left of those in the first pass with the same quantizer, for each kind of
+/// picture. The second pass is more thorough. This is from real videos.
+const REST: [f64; 4] = [0.9, 0.75, 0.7, 0.7];
+
+/// How many average frames of a kind stand for the sizes being as expected, before there are
 /// real ones.
-const TRUST: f64 = 4.0;
+const TRUST: f64 = 2.0;
 
 /// The second pass plans again after one of so many parts of the rest. That takes time
 /// for all frames that are left.
@@ -238,6 +246,7 @@ impl FirstPass {
             ..settings
         })?;
         encoder.effort = Effort::ROUGH;
+        encoder.rate.coarsest = COARSEST;
         encoder.measured = Some(Vec::new());
         Ok(FirstPass { encoder, structure })
     }
@@ -298,15 +307,26 @@ impl Budget {
         for (place, frame) in frames.iter().enumerate() {
             places[frame.number] = place;
         }
-        Ok(Budget {
+        let mut budget = Budget {
             places,
             wanted: per_frame * frames.len() as f64,
-            // So far everything is as expected.
-            sums: [(TRUST * per_frame, TRUST * per_frame); 4],
+            // At first only the relation between the two matters.
+            sums: REST.map(|rest| (rest, 1.0)),
             buffer_at_start: buffer,
             plan: None,
             frames,
-        })
+        };
+        let step = step(budget.solve(0, budget.wanted, buffer));
+        let (mut counts, mut sizes) = ([0.0; 4], [0.0; 4]);
+        for frame in &budget.frames {
+            counts[kind(frame.role)] += 1.0;
+            sizes[kind(frame.role)] += frame.need() / step;
+        }
+        for (i, sums) in budget.sums.iter_mut().enumerate() {
+            let average = f64::max(sizes[i] / f64::max(counts[i], 1.0), 1.0);
+            *sums = (TRUST * average * sums.0, TRUST * average * sums.1);
+        }
+        Ok(budget)
     }
 
     pub fn has(&self, number: usize) -> bool {

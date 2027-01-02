@@ -30,7 +30,7 @@ const REUSE_STRENGTH: f32 = 0.7;
 /// How much coarser it gets each time a block has twice the variance, because noise
 /// and texture hide errors. This and the strength above were found by comparing sizes at
 /// the same SSIMULACRA2 and Butteraugli scores.
-const MASKING_STRENGTH: f32 = 0.8;
+const MASKING_STRENGTH: f32 = 1.0;
 
 /// The variance with which it stays the same (base 2 logarithm).
 const MEDIUM_VARIANCE: f32 = 6.0;
@@ -162,7 +162,7 @@ impl Preview {
         let small = Interpolated::new(&samples, width * 8, height * 8);
         let intra = intra_costs(&small, size);
         let masking = match masks {
-            true => masking(planes, size),
+            true => masking(&planes[0], size),
             false => vec![0.0; width * height],
         };
         let worth = intra.iter().zip(&masking);
@@ -211,25 +211,20 @@ fn intra_costs(small: &Interpolated, size: (usize, usize)) -> Vec<u32> {
 }
 
 /// Errors are harder to see where there is much variance, and easier where everything is
-/// smooth.
-fn masking(planes: &[Vec<u8>; 3], size: (usize, usize)) -> Vec<f32> {
-    let [luma, chroma @ ..] = planes;
+/// smooth. Returns how much coarser the quantizer of each macroblock gets for that.
+fn masking(luma: &[u8], size: (usize, usize)) -> Vec<f32> {
     let stride = size.0 * 16;
-    let variances = blocks(size).map(|(x, y)| {
+    let offsets = blocks(size).map(|(x, y)| {
         let samples = &luma[(y * stride + x) * 16..];
-        let mut variance = variance::<16>(Block { samples, stride });
-        for plane in chroma {
-            let stride = stride / 2;
-            let samples = &plane[(y * stride + x) * 8..];
-            variance += self::variance::<8>(Block { samples, stride });
-        }
-        variance as i32 as f32 / 256.0
+        // Next to an edge there can be something smooth, so each quarter counts on its own.
+        let quarters = [0, 8, 8 * stride, 8 * stride + 8].map(|at| {
+            let samples = &samples[at..];
+            let variance = deviations(Block { samples, stride }) as f32 / 64.0;
+            log2(variance + 1.0)
+        });
+        MASKING_STRENGTH * (quarters.iter().sum::<f32>() / 4.0 - MEDIUM_VARIANCE)
     });
-    let mut offsets: Vec<f32> = variances.collect();
-    for offset in &mut offsets {
-        *offset = MASKING_STRENGTH * (log2(*offset + 1.0) - MEDIUM_VARIANCE);
-    }
-    offsets
+    offsets.collect()
 }
 
 /// What to do with the images that are there.
@@ -728,16 +723,16 @@ fn average_pairs(above: &[u8], below: &[u8], out: &mut [u8]) {
     }
 }
 
-/// The squares of how far the samples of a block are from their average.
+/// The sum of the squares of how far the samples of an 8x8 block are from their average.
 #[inline(never)]
-fn variance<const W: usize>(block: Block) -> u32 {
+fn deviations(block: Block) -> u32 {
     let mut sum = 0;
     // The lower and the upper bytes of the squares are added up on their own, because then
     // 16 bits are enough for a row, which is faster.
     let (mut low, mut high) = (0, 0);
-    for y in 0..W {
+    for y in 0..8 {
         let (mut row_sum, mut row_low, mut row_high) = (0, 0, 0);
-        for &sample in block.row::<W>(y) {
+        for &sample in block.row::<8>(y) {
             let sample = u16::from(sample);
             row_sum += sample;
             row_low += (sample * sample) & 0xff;
@@ -747,7 +742,7 @@ fn variance<const W: usize>(block: Block) -> u32 {
         low += u32::from(row_low);
         high += u32::from(row_high);
     }
-    low + (high << 8) - sum.pow(2) / (W * W) as u32
+    low + (high << 8) - sum.pow(2) / 64
 }
 
 /// The lowest cost of an 8x8 block with intra prediction. At the edges of the image, it is
