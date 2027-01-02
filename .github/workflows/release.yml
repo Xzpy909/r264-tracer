@@ -94,10 +94,17 @@ jobs:
             printf '\nThis version has no file for macOS.\n' >> notes.md
             sed -i '/^macOS blocks/d; s/are for Macs since the M1, and for computers/are for computers/' notes.md
           fi
+          # GitHub keeps every line break of the notes, so a paragraph has to be one line.
+          awk '
+            /^ *$/ { if (open) print line; open = 0; print; next }
+            /^(#|- )/ { if (open) print line; line = $0; open = 1; next }
+            { sub(/^ +/, ""); line = open ? line " " $0 : $0; open = 1 }
+            END { if (open) print line }
+          ' notes.md > release-notes.md
           # A draft from an earlier try is replaced, but never a release that people can see.
           case $(gh release view "v$version" --json isDraft --jq .isDraft 2> /dev/null || echo none) in
             true) gh release delete "v$version" --yes ;;
             false) echo "Version $version is already out."; exit 1 ;;
           esac
           gh release create "v$version" dist/*.tar.xz --draft --target "$GITHUB_SHA" \
-            --title "$title" --notes-file notes.md
+            --title "$title" --notes-file release-notes.md
