@@ -63,8 +63,10 @@ pub(super) struct Input {
     pub qps: Arc<[u8]>,
     /// See [`all_quantizers`](super::quantize::all_quantizers).
     pub quantizers: Arc<Vec<[Quantizer; 2]>>,
-    /// Without scaling lists, these are the same for all planes.
+    /// What the decoder multiplies levels with.
     pub scale: Arc<LevelScale>,
+    /// See [`Settings::frequency_weighting`](super::Settings::frequency_weighting).
+    pub weighs_detail: bool,
     pub level: Level,
     /// Whether the profile has the 8x8 transform.
     pub has_8x8: bool,

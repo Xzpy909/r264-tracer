@@ -10,7 +10,7 @@ use std::ops::Range;
 use super::RowCoder;
 use super::motion::{Place, is_uniform};
 use super::residual::Quantizers;
-use crate::encoder::cost::squares;
+use crate::encoder::cost::{Block, squares, visible_squares};
 use crate::encoder::count::BitCounter;
 use crate::encoder::effort::{Exact, Transforms};
 use crate::encoder::quantize::Quantizer;
@@ -45,15 +45,15 @@ struct Comparison<'a> {
     address: usize,
     neighbours: &'a Neighbours,
     exact: Exact,
-    /// How many bits it is worth if the sum of the squares of all errors is lower by 1.
+    /// How many bits it is worth if the errors are lower by 1. See [`RowCoder::errors`].
     weight: f32,
     best: Option<Best>,
 }
 
 impl Comparison<'_> {
     /// What errors and bits cost together, in bits.
-    fn cost(&self, squares: u32, bits: f32) -> f32 {
-        squares as f32 * self.weight + bits
+    fn cost(&self, errors: f32, bits: f32) -> f32 {
+        errors * self.weight + bits
     }
 
     fn lowest(&self) -> f32 {
@@ -105,7 +105,7 @@ impl RowCoder<'_> {
             }
             self.learn_prices();
             self.predict_inter(address, &expected, Shape::Large(0), 0..3);
-            let cost = all.cost(self.squares(address, 0..3), 0.0);
+            let cost = all.cost(self.errors_of(address, 0..3), 0.0);
             self.consider(&mut all, skipped, cost);
             lowest = self.try_motion(&mut all, &expected, for_inter);
         }
@@ -163,15 +163,26 @@ impl RowCoder<'_> {
         }
     }
 
-    /// How far the samples in some planes of a macroblock are off: the sum of all squares.
-    fn squares(&self, address: usize, planes: Range<usize>) -> u32 {
-        let sums = planes.map(|plane| {
+    /// How far some samples are off: the sum of the squares, where fine detail can count less.
+    fn errors(&self, source: Block, decoded: Block, size: (usize, usize)) -> f32 {
+        match self.input.weighs_detail {
+            true => visible_squares(source, decoded, size),
+            false => squares(source, decoded, size) as f32,
+        }
+    }
+
+    /// The same for some planes of a macroblock.
+    fn errors_of(&self, address: usize, planes: Range<usize>) -> f32 {
+        let errors = planes.map(|plane| {
             let (at, _) = self.picture.origin(address, plane);
             let size = self.picture.format.macroblock_size(plane);
-            let prediction = self.prediction_at(plane, at);
-            squares(self.source_at(plane, at), prediction, size)
+            self.errors(
+                self.source_at(plane, at),
+                self.prediction_at(plane, at),
+                size,
+            )
         });
-        sums.sum()
+        errors.sum()
     }
 
     fn samples(&self, address: usize) -> Samples {
@@ -256,13 +267,13 @@ impl RowCoder<'_> {
         let prediction = self.samples(address);
         let mut coded = Coded::new(mb, shape);
         let chroma = self.chroma_residual(address, &mut coded, quantizers.chroma);
-        let chroma = all.cost(self.squares(address, 1..3), chroma);
+        let chroma = all.cost(self.errors_of(address, 1..3), chroma);
         for &is_8x8 in transforms {
             let mut coded = coded.clone();
             coded.macroblock.transform_8x8 = is_8x8;
             self.put_samples(address, 0..1, &prediction);
             let bits = self.luma_residual(address, &mut coded, quantizers.luma);
-            let luma = all.cost(self.squares(address, 0..1), bits);
+            let luma = all.cost(self.errors_of(address, 0..1), bits);
             self.consider(all, coded, luma + chroma);
         }
     }
@@ -349,10 +360,10 @@ impl RowCoder<'_> {
         let mut chroma = Coded::new(self.new_macroblock(Kind::Intra16x16), Shape::Large(0));
         chroma.macroblock.intra_chroma_mode = self.predict_chroma(address, &usable);
         let bits = self.chroma_residual(address, &mut chroma, quantizers.chroma);
-        let cost_of_chroma = all.cost(self.squares(address, 1..3), bits);
+        let cost_of_chroma = all.cost(self.errors_of(address, 1..3), bits);
 
         let (mut coded, bits) = self.intra_16x16(address, &usable, mode, quantizers.luma);
-        let cost = all.cost(self.squares(address, 0..1), bits);
+        let cost = all.cost(self.errors_of(address, 0..1), bits);
         coded.take_chroma(&chroma);
         self.consider(all, coded, cost + cost_of_chroma);
 
@@ -445,8 +456,8 @@ impl RowCoder<'_> {
                 let samples = modes.rows[mode].as_flattened_mut();
                 restore(&quantizer.scale(&levels, true), true, samples, 8);
             }
-            let squares = squares(source, modes.block(mode), (8, 8));
-            let cost = all.cost(squares, mode_bits[mode] + bits);
+            let errors = self.errors(source, modes.block(mode), (8, 8));
+            let cost = all.cost(errors, mode_bits[mode] + bits);
             if cost < best.0 {
                 best = (cost, mode, levels, count);
             }
@@ -490,8 +501,8 @@ impl RowCoder<'_> {
                 let samples = modes.rows[mode].as_flattened_mut();
                 add_residual_4x4(&mut quantizer.scale_4x4(&levels), samples, 0, 4, 8);
             }
-            let squares = squares(source, modes.block(mode), (4, 4));
-            let cost = all.cost(squares, mode_bits[mode] + bits);
+            let errors = self.errors(source, modes.block(mode), (4, 4));
+            let cost = all.cost(errors, mode_bits[mode] + bits);
             if cost < best.0 {
                 best = (cost, mode, levels, count);
             }

@@ -1,9 +1,10 @@
 //! Parameter sets and slice headers (clause 7.3.2 and 7.3.3).
 
 use super::bits::{BitWriter, write_unit};
+use super::detail::scaling_matrix;
 use super::{EncodeError, MaxBitrate, Profile, Settings};
 use crate::slice::PredWeightTable;
-use crate::sps::ASPECT_RATIOS;
+use crate::sps::{ASPECT_RATIOS, ScalingList};
 
 /// `log2_max_frame_num`.
 const FRAME_NUM_BITS: u32 = 8;
@@ -342,7 +343,7 @@ impl Headers {
             pps: Vec::new(),
         };
         headers.sps = sps(settings, &headers);
-        headers.pps = pps(profile, &headers);
+        headers.pps = pps(settings, &headers);
         Ok(headers)
     }
 
@@ -469,7 +470,7 @@ fn sps(settings: &Settings, headers: &Headers) -> Vec<u8> {
     w.finish()
 }
 
-fn pps(profile: Profile, headers: &Headers) -> Vec<u8> {
+fn pps(settings: &Settings, headers: &Headers) -> Vec<u8> {
     let mut w = BitWriter::default();
     // pic_parameter_set_id, seq_parameter_set_id, entropy_coding_mode_flag and
     // bottom_field_pic_order_in_frame_present_flag
@@ -478,7 +479,7 @@ fn pps(profile: Profile, headers: &Headers) -> Vec<u8> {
     w.ue(0).ue(headers.references - 1).ue(0);
     // weighted_pred_flag, weighted_bipred_idc: P slices have weights, and those of B
     // slices follow from the distances in time.
-    match profile {
+    match settings.profile {
         Profile::Baseline => w.flag(false).bits(2, 0),
         _ => w.flag(true).bits(2, 2),
     };
@@ -487,12 +488,34 @@ fn pps(profile: Profile, headers: &Headers) -> Vec<u8> {
     // deblocking_filter_control_present_flag, constrained_intra_pred_flag and
     // redundant_pic_cnt_present_flag
     w.flag(false).flag(false).flag(false);
-    if profile == Profile::High {
-        // transform_8x8_mode_flag, pic_scaling_matrix_present_flag and
+    if settings.profile == Profile::High {
+        // transform_8x8_mode_flag, pic_scaling_matrix_present_flag
+        w.flag(true).flag(settings.weighs_detail());
+        if settings.weighs_detail() {
+            let matrix = scaling_matrix();
+            (matrix.lists_4x4.iter()).for_each(|list| write_scaling_list(&mut w, list));
+            // The others are for 4:4:4.
+            (matrix.lists_8x8[..2].iter()).for_each(|list| write_scaling_list(&mut w, list));
+        }
         // second_chroma_qp_index_offset
-        w.flag(true).flag(false).se(0);
+        w.se(0);
     }
     w.finish()
+}
+
+fn write_scaling_list<const N: usize>(w: &mut BitWriter, list: &ScalingList<N>) {
+    let ScalingList::Explicit(list) = list else {
+        // pic_scaling_list_present_flag
+        w.flag(false);
+        return;
+    };
+    w.flag(true);
+    let mut last = 8;
+    for &value in list {
+        // delta_scale
+        w.se(i32::from(value) - last);
+        last = value.into();
+    }
 }
 
 #[cfg(test)]

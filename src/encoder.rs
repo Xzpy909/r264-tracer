@@ -42,6 +42,7 @@ mod cavlc;
 mod clean;
 mod cost;
 mod count;
+mod detail;
 mod effort;
 mod finish;
 mod headers;
@@ -256,6 +257,10 @@ pub struct Settings {
     /// Whether smooth areas get more bits and noisy ones fewer, because errors are
     /// harder to see there. [`RateControl::Quantizer`] does without.
     pub masking: bool,
+    /// Whether errors in fine detail count less than others, because they are harder to see. In
+    /// the High profile, the stream has scaling matrices for that, which make its steps up to
+    /// four times as large. [`RateControl::Quantizer`] does without.
+    pub frequency_weighting: bool,
     /// Whether to take noise out of frames that others are predicted from. Each of those has
     /// other noise, so this makes files smaller that are noisy. What does not look like noise
     /// stays, but film grain gets weaker. It needs a [`Settings::lookahead`] to know where
@@ -275,8 +280,8 @@ pub struct Settings {
     /// two references.
     pub b_frames: u8,
     /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. The
-    /// usual 2 takes less than half as long as 0, and makes files 4% larger at the same
-    /// quality. The fastest takes about a third of that, and files are another 22% larger.
+    /// usual 2 takes less than half as long as 0, and makes files 5% larger at the same
+    /// quality. The fastest takes about a third of that, and files are another 19% larger.
     pub speed: u8,
     /// How many threads to use at most, by default one for each core of the processor. With
     /// 1, only the one that calls does all the work. The stream does not depend on this, but
@@ -304,6 +309,7 @@ impl Settings {
             max_bitrate: None,
             lookahead: 40,
             masking: true,
+            frequency_weighting: true,
             denoise: true,
             key_frame_interval: 250,
             reference_frames: 3,
@@ -371,6 +377,11 @@ impl Settings {
     /// Whether all macroblocks of a picture have the same quantizer.
     fn is_even(&self) -> bool {
         matches!(self.rate_control, RateControl::Quantizer(_))
+    }
+
+    /// Whether errors in fine detail count less than others.
+    fn weighs_detail(&self) -> bool {
+        self.frequency_weighting && !self.is_even()
     }
 }
 
@@ -551,7 +562,7 @@ impl Encoder {
         let headers = Headers::new(&settings)?;
         let sps = Sps::parse(&headers.sps).expect("the encoder writes valid headers");
         let pps = Pps::parse(&headers.pps, |_| 1).expect("the encoder writes valid headers");
-        let scale = LevelScale::new(None, None, false);
+        let scale = LevelScale::new(None, pps.scaling_matrix.as_ref(), false);
         let effort = EFFORTS[usize::from(settings.speed)];
         let threads = settings.threads.min(MOST_THREADS);
         let sps_of_two_rows = Sps {
@@ -579,7 +590,7 @@ impl Encoder {
         };
         let masks = settings.masking && !settings.is_even();
         Ok(Encoder {
-            quantizers: Arc::new(all_quantizers(&scale)),
+            quantizers: Arc::new(all_quantizers(&scale, settings.weighs_detail())),
             rate: Rate::new(&settings),
             background: Background::new(planner, delay, size.into(), masks),
             settings,
@@ -885,6 +896,7 @@ impl Encoder {
                 qps: qps.clone(),
                 quantizers: self.quantizers.clone(),
                 scale: self.scale.clone(),
+                weighs_detail: self.settings.weighs_detail(),
                 level: self.headers.level,
                 has_8x8,
                 has_cabac: self.headers.has_cabac,
