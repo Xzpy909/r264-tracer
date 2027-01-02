@@ -38,6 +38,15 @@ pub(super) struct Block<'a> {
     pub stride: usize,
 }
 
+impl<'a> Block<'a> {
+    /// The first samples of a row.
+    #[inline(always)]
+    pub fn row<const W: usize>(self, y: usize) -> &'a [u8; W] {
+        let row = self.samples[y * self.stride..].first_chunk();
+        row.expect("blocks are complete")
+    }
+}
+
 /// Sum of absolute differences of a block that is 4, 8 or 16 samples wide.
 pub(super) fn sad(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
     match width {
@@ -47,26 +56,115 @@ pub(super) fn sad(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
     }
 }
 
+#[inline(never)]
 fn sad_of_width<const W: usize>(a: Block, b: Block, height: usize) -> u32 {
     let mut sum = 0;
-    let rows = (a.samples.chunks(a.stride)).zip(b.samples.chunks(b.stride));
-    for (a, b) in rows.take(height) {
-        let (Some(a), Some(b)) = (a.first_chunk::<W>(), b.first_chunk::<W>()) else {
-            unreachable!("blocks are complete");
-        };
-        let mut row = 0u16;
-        for i in 0..W {
-            row += u16::from(a[i].abs_diff(b[i]));
+    for y in 0..height {
+        let (a, b) = (a.row::<W>(y), b.row::<W>(y));
+        // The compiler knows an instruction for this.
+        let mut row = 0;
+        for x in 0..W {
+            row += u32::from(a[x].abs_diff(b[x]));
         }
-        sum += u32::from(row);
+        sum += row;
     }
     sum
 }
+
+/// Differences on their way through the Hadamard transform: four blocks of 4x4 samples,
+/// each with its columns in two lanes of both halves of a row. In this order, each step
+/// does the same to all lanes, and the compiler can use vector instructions.
+type Group = [[i16; 16]; 4];
 
 /// Sum of absolute differences after a Hadamard transform of each 4x4 block, which
 /// is closer to what the difference costs than [`sad`]. Both numbers must be
 /// multiples of 4.
 pub(super) fn satd(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
+    let mut groups = [[[0; 16]; 4]; 4];
+    let groups = &mut groups[..width * height / 64];
+    match width {
+        16 => start_transform_16(a, b, groups),
+        8 if height % 8 == 0 => start_transform_8(a, b, groups),
+        _ => return satd_of_small_blocks(a, b, (width, height)),
+    }
+    finish_transform(groups)
+}
+
+/// The differences of two samples next to each other. This is how the compiler finds the
+/// even and the odd columns of a row.
+#[inline(always)]
+fn even_and_odd(a: &[u8], b: &[u8], i: usize) -> (i16, i16) {
+    let pair = |row: &[u8]| u16::from_le_bytes([row[2 * i], row[2 * i + 1]]);
+    let (a, b) = (pair(a), pair(b));
+    let even = (a & 0xff) as i16 - (b & 0xff) as i16;
+    (even, (a >> 8) as i16 - (b >> 8) as i16)
+}
+
+/// All of the transform but one step along the rows. The differences are 16 samples wide,
+/// and each group has four rows of them.
+#[inline(never)]
+fn start_transform_16(a: Block, b: Block, groups: &mut [Group]) {
+    for (i, group) in groups.iter_mut().enumerate() {
+        let mut rows = [[0; 16]; 4];
+        for (y, row) in rows.iter_mut().enumerate() {
+            let (a, b) = (a.row::<16>(4 * i + y), b.row::<16>(4 * i + y));
+            for i in 0..8 {
+                let (even, odd) = even_and_odd(a, b, i);
+                row[i] = even + odd;
+                row[8 + i] = even - odd;
+            }
+        }
+        transform_columns(&rows, group);
+    }
+}
+
+/// The same for 8 columns. Each group has eight rows, with the upper four on the left.
+#[inline(never)]
+fn start_transform_8(a: Block, b: Block, groups: &mut [Group]) {
+    for (i, group) in groups.iter_mut().enumerate() {
+        let mut rows = [[0; 16]; 4];
+        for y in 0..8 {
+            let (a, b) = (a.row::<8>(8 * i + y), b.row::<8>(8 * i + y));
+            let row = &mut rows[y % 4];
+            let start = y / 4 * 8;
+            for i in 0..4 {
+                let (even, odd) = even_and_odd(a, b, i);
+                row[start + i] = even + odd;
+                row[start + 4 + i] = even - odd;
+            }
+        }
+        transform_columns(&rows, group);
+    }
+}
+
+#[inline(always)]
+fn transform_columns(rows: &Group, out: &mut Group) {
+    for x in 0..16 {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|y: usize| rows[y][x]);
+        let (p, q, r, s) = (a + b, a - b, c + d, c - d);
+        (out[0][x], out[1][x]) = (p + r, q + s);
+        (out[2][x], out[3][x]) = (p - r, q - s);
+    }
+}
+
+/// The last step and the sum of the absolute values, halved.
+#[inline(never)]
+fn finish_transform(groups: &[Group]) -> u32 {
+    // |a + b| + |a - b| is twice the larger one of |a| and |b|.
+    let larger = |row: &[i16; 16], i: usize| {
+        let (a, b) = (row[2 * i], row[2 * i + 1]);
+        a.max(b).max(-a.min(b))
+    };
+    let mut sum = 0;
+    for [a, b, c, d] in groups {
+        for i in 0..8 {
+            sum += i32::from(larger(a, i) + larger(b, i) + larger(c, i) + larger(d, i));
+        }
+    }
+    sum as u32
+}
+
+fn satd_of_small_blocks(a: Block, b: Block, (width, height): (usize, usize)) -> u32 {
     let mut sum = 0;
     for y in (0..height).step_by(4) {
         for x in (0..width).step_by(4) {

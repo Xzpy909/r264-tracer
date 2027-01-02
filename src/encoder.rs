@@ -39,7 +39,9 @@ mod bits;
 mod cabac;
 mod cavlc;
 mod cost;
+mod effort;
 mod headers;
+mod interpolated;
 mod lookahead;
 mod macroblock;
 mod passes;
@@ -71,8 +73,9 @@ use bits::write_nal;
 use cabac::CabacEncoder;
 use cavlc::CavlcEncoder;
 use headers::{Headers, PPS_HEADER, SPS_HEADER, SliceKind, SliceStart};
+use interpolated::Interpolated;
 use lookahead::{Lookahead, Plan, Role};
-use macroblock::PictureCoder;
+use macroblock::{Origin, PictureCoder};
 use passes::Measured;
 pub use passes::{Analysis, FirstPass};
 use quantize::{Quantizer, all_quantizers};
@@ -450,8 +453,7 @@ struct Waiting {
 
 /// A picture that later ones can be predicted from.
 struct Kept {
-    /// As the decoder will have it.
-    reference: Reference,
+    origin: Origin,
     /// See [`SliceStart::frame_number`].
     frame_number: u32,
     /// Of the image it was made from.
@@ -493,6 +495,7 @@ pub struct Encoder {
     next_id: u32,
     packets: VecDeque<Packet>,
     decoding_times: DecodingTimes,
+    effort: effort::Effort,
     /// What a first pass has found out so far.
     measured: Option<Vec<Measured>>,
     /// All pictures as they should come out of the decoder, by their timestamps.
@@ -522,7 +525,6 @@ impl Encoder {
             rate: Rate::new(&settings),
             lookahead: Lookahead::new(
                 (settings.width.div_ceil(16), settings.height.div_ceil(16)),
-                sps.format(),
                 headers.b_frames,
                 headers.b_levels,
                 settings.lookahead > 0,
@@ -543,6 +545,7 @@ impl Encoder {
             next_id: 0,
             packets: VecDeque::new(),
             decoding_times: DecodingTimes::default(),
+            effort: effort::Effort::FULL,
             measured: None,
             #[cfg(test)]
             results: Default::default(),
@@ -675,9 +678,9 @@ impl Encoder {
         [false, true].map(|is_after| {
             let kept = self.kept.iter();
             let mut side: Vec<&Kept> = kept
-                .filter(|kept| (kept.reference.poc > order) == is_after)
+                .filter(|kept| (kept.origin.reference.poc > order) == is_after)
                 .collect();
-            side.sort_by_key(|kept| kept.reference.poc.abs_diff(order));
+            side.sort_by_key(|kept| kept.origin.reference.poc.abs_diff(order));
             side.truncate(most);
             side
         })
@@ -702,7 +705,8 @@ impl Encoder {
             },
             Role::P => {
                 let references = sides[0].iter();
-                let references = references.map(|kept| (&kept.reference.view, &kept.brightness));
+                let references =
+                    references.map(|kept| (&kept.origin.reference.view, &kept.brightness));
                 let has_weights = self.settings.profile != Profile::Baseline;
                 SliceKind::P {
                     references: sides[0].len() as u32,
@@ -717,14 +721,14 @@ impl Encoder {
         };
         let lists = match role {
             Role::Key => Default::default(),
-            _ => sides.map(|side| side.iter().map(|kept| kept.reference.clone()).collect()),
+            _ => sides.map(|side| side.iter().map(|kept| kept.origin.clone()).collect()),
         };
         // Decoders make room by dropping the picture that they decoded first. It is
         // better to drop the one that was shown first.
         let mut dropped = None;
         if role != Role::B && self.kept.len() == self.headers.kept as usize {
             let places = 0..self.kept.len();
-            dropped = places.min_by_key(|&place| self.kept[place].reference.poc);
+            dropped = places.min_by_key(|&place| self.kept[place].origin.reference.poc);
         }
         let mut start = SliceStart {
             kind,
@@ -801,17 +805,21 @@ impl Encoder {
         if let Some(place) = dropped {
             self.kept.remove(place);
         }
+        let luma = Interpolated::new(shared.samples(0, 0), shared.width, shared.height);
         self.kept.push(Kept {
-            reference: Reference {
-                id: self.next_id,
-                view: View::whole(shared),
-                parity: None,
-                fields: None,
-                poc: order,
-                field_pocs: [order; 2],
-                is_long_term: false,
-                is_other_view: false,
-                damage: Damage::NONE,
+            origin: Origin {
+                reference: Reference {
+                    id: self.next_id,
+                    view: View::whole(shared),
+                    parity: None,
+                    fields: None,
+                    poc: order,
+                    field_pocs: [order; 2],
+                    is_long_term: false,
+                    is_other_view: false,
+                    damage: Damage::NONE,
+                },
+                luma: Arc::new(luma),
             },
             frame_number: self.frame_number,
             brightness,
@@ -842,7 +850,7 @@ impl Encoder {
         source: &[Vec<u8>; 3],
         start: &SliceStart,
         qps: &[u8],
-        lists: &[Vec<Reference>; 2],
+        lists: &[Vec<Origin>; 2],
         data: &mut Vec<u8>,
     ) -> Arc<SharedPicture> {
         // The decoder's view of the picture, which deblocking needs.
@@ -856,7 +864,12 @@ impl Encoder {
             top: order,
             bottom: order,
         };
-        let references = [0, 1].map(|list: usize| lists[list].iter().cloned().map(Some).collect());
+        let references = [0, 1].map(|list: usize| {
+            let origins = lists[list].iter();
+            origins
+                .map(|origin| Some(origin.reference.clone()))
+                .collect()
+        });
         let context = SliceContext::new(&self.sps, &self.pps, &header, references, order_count);
         let started = (order_count, trust);
         let mut picture = Picture::new(self.sps.clone(), header.clone(), started, false);
@@ -892,6 +905,7 @@ impl Encoder {
             level: self.headers.level,
             has_8x8,
             is_fast: self.measured.is_some(),
+            effort: self.effort,
             vectors_before: 0,
         };
         coder.run();

@@ -1,8 +1,8 @@
 //! Motion search: finds where a block was in an earlier picture.
 
 use super::cost::{Block, Lambda, sad, satd, vector_cost};
-use crate::inter::{Area, MotionVector, Weights, combine_luma, predict_luma};
-use crate::shared::View;
+use super::interpolated::Interpolated;
+use crate::inter::{Area, MotionVector, Weights, combine_luma, weight_luma};
 
 /// How far a block may reach out of the reference picture, in samples. There it
 /// only finds the samples at the edge repeated.
@@ -14,6 +14,7 @@ const MAX_STEPS: u32 = 32;
 /// Any motion up to this is allowed at every level, in samples.
 const HORIZONTAL_RANGE: i32 = 2048;
 
+/// In the order in which they lie around the middle.
 const HEXAGON: [(i32, i32); 6] = [(-2, 0), (-1, -2), (1, -2), (2, 0), (1, 2), (-1, 2)];
 
 const SQUARE: [(i32, i32); 8] = [
@@ -29,7 +30,7 @@ const SQUARE: [(i32, i32); 8] = [
 
 pub(super) struct Search<'a> {
     pub source: Block<'a>,
-    pub reference: &'a View,
+    pub reference: &'a Interpolated,
     /// Of the block in the picture.
     pub area: Area,
     pub lambda: Lambda,
@@ -65,12 +66,17 @@ impl Search<'_> {
                 self.try_whole(position, &mut best);
             }
         }
+        let mut last = None;
         for _ in 0..MAX_STEPS {
-            if !self.step(&HEXAGON, &mut best) {
+            // The others were near the last place as well.
+            let is_new =
+                |i: usize| last.is_none_or(|last| [0, 1, 5].contains(&((i + 6 - last) % 6)));
+            last = self.step(&HEXAGON, is_new, &mut best);
+            if last.is_none() {
                 break;
             }
         }
-        self.step(&SQUARE, &mut best);
+        self.step(&SQUARE, |_| true, &mut best);
 
         // Then halves and quarters, where the transform makes a difference.
         self.refine(vector((best.0.0 * 4, best.0.1 * 4)), distances)
@@ -97,16 +103,23 @@ impl Search<'_> {
         (vector(best.0), best.1)
     }
 
-    /// Tries the places around the best one. Returns whether any is better.
-    fn step(&self, pattern: &[(i32, i32)], best: &mut ((i32, i32), u32)) -> bool {
+    /// Tries the places around the best one that are new. Returns which one is better, if
+    /// any is.
+    fn step(
+        &self,
+        pattern: &[(i32, i32)],
+        is_new: impl Fn(usize) -> bool,
+        best: &mut ((i32, i32), u32),
+    ) -> Option<usize> {
         let (x, y) = best.0;
-        for (dx, dy) in pattern {
+        let mut found = None;
+        for (i, (dx, dy)) in pattern.iter().enumerate() {
             let position = (x + dx, y + dy);
-            if position == self.limit(position) {
-                self.try_whole(position, best);
+            if is_new(i) && position == self.limit(position) && self.try_whole(position, best) {
+                found = Some(i);
             }
         }
-        best.0 != (x, y)
+        found
     }
 
     /// Whether vectors may be that long, in quarters of a sample.
@@ -124,16 +137,11 @@ impl Search<'_> {
             let highest = (size - at - len) as i32 + OUTSIDE;
             (lowest.max(1 - largest), highest.min(largest - 1))
         };
-        let horizontal = range(
-            area.x,
-            area.width,
-            self.reference.width(0),
-            HORIZONTAL_RANGE,
-        );
+        let horizontal = range(area.x, area.width, self.reference.width, HORIZONTAL_RANGE);
         let vertical = range(
             area.y,
             area.height,
-            self.reference.lines(0),
+            self.reference.height,
             self.vertical_range.into(),
         );
         (
@@ -147,30 +155,24 @@ impl Search<'_> {
         vector_cost(self.lambda, vector(position), self.predicted)
     }
 
-    fn try_whole(&self, position: (i32, i32), best: &mut ((i32, i32), u32)) {
+    /// Returns whether a position is better than the best one so far.
+    fn try_whole(&self, position: (i32, i32), best: &mut ((i32, i32), u32)) -> bool {
         let (x, y) = position;
-        let place = (self.area.x as i32 + x, self.area.y as i32 + y);
-        let quarters = (x * 4, y * 4);
         let size = (self.area.width, self.area.height);
-        let inside = |at: i32, len: usize, size: usize| at >= 0 && at as usize + len <= size;
-        let is_plain = self.weights.is_none() && self.other.is_none();
-        let difference = if is_plain
-            && inside(place.0, size.0, self.reference.width(0))
-            && inside(place.1, size.1, self.reference.lines(0))
-        {
-            let samples = self.reference.samples::<u8>(0, place.1 as usize);
-            let block = Block {
-                samples: &samples[place.0 as usize..],
-                stride: self.reference.stride(0),
+        let quarters = (x * 4, y * 4);
+        let cost = self.vector_cost(quarters);
+        let cost = cost
+            + if self.weights.is_none() && self.other.is_none() {
+                let place = (self.area.x as i32 + x, self.area.y as i32 + y);
+                sad(self.source, self.reference.whole(place), size)
+            } else {
+                sad(self.source, self.predict(quarters, &mut [0; 256]), size)
             };
-            sad(self.source, block, size)
-        } else {
-            sad(self.source, self.predict(quarters, &mut [0; 256]), size)
-        };
-        let cost = difference + self.vector_cost(quarters);
-        if cost < best.1 {
+        let is_better = cost < best.1;
+        if is_better {
             *best = (position, cost);
         }
+        is_better
     }
 
     /// The cost of a position in quarters of a sample.
@@ -181,20 +183,23 @@ impl Search<'_> {
             + self.vector_cost(position)
     }
 
-    fn predict<'b>(&self, position: (i32, i32), buffer: &'b mut [u8; 256]) -> Block<'b> {
-        let (area, list, vector) = (self.area, self.list, vector(position));
-        let weights = self.weights.as_ref();
-        match self.other {
-            None => predict_luma(self.reference, area, vector, weights, list, buffer),
-            Some(other) => {
-                predict_luma(self.reference, area, vector, None, list, buffer);
-                let size = (area.width, area.height);
-                if list == 0 {
-                    combine_luma(buffer, other, size, weights);
-                } else {
-                    let second = std::mem::replace(buffer, *other);
-                    combine_luma(buffer, &second, size, weights);
+    fn predict<'b>(&'b self, position: (i32, i32), buffer: &'b mut [u8; 256]) -> Block<'b> {
+        let (area, vector) = (self.area, vector(position));
+        let size = (area.width, area.height);
+        match (self.other, &self.weights) {
+            (None, None) => return self.reference.block(area, vector, buffer),
+            (None, Some(weights)) => {
+                self.reference.copy(area, vector, buffer);
+                weight_luma(buffer, size, weights, self.list);
+            }
+            (Some(other), weights) => {
+                let mut own = [0; 256];
+                let own = self.reference.block(area, vector, &mut own);
+                let mut sources = [(own.samples, own.stride), (other, 16)];
+                if self.list == 1 {
+                    sources.swap(0, 1);
                 }
+                combine_luma(sources, size, weights.as_ref(), buffer);
             }
         }
         Block {

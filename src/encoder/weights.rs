@@ -2,6 +2,7 @@
 //! fades (clause 8.4.2.3).
 
 use super::cost::{Block, sad};
+use super::interpolated::Interpolated;
 use crate::inter::Weights;
 use crate::shared::View;
 use crate::slice::PredWeightTable;
@@ -80,8 +81,12 @@ pub(super) fn choose_weights<'a>(
             let (mut with, mut without) = (0, 0);
             for (i, &mut weight) in weights.iter_mut().enumerate() {
                 let plane = first + i;
-                without += difference(&source[plane], view, plane, none, denominator);
-                with += difference(&source[plane], view, plane, weight, denominator);
+                let rows = || {
+                    let source = source[plane].chunks_exact(view.stride(plane));
+                    source.zip(view.samples(plane, 0).chunks_exact(view.stride(plane)))
+                };
+                without += difference(rows(), none, denominator);
+                with += difference(rows(), weight, denominator);
             }
             if !helps(with, without) {
                 weights.fill(none);
@@ -98,16 +103,15 @@ pub(super) fn choose_weights<'a>(
 
 /// The same for luma alone, and for a single picture.
 pub(super) fn fade(
-    (view, brightness): (&View, &Brightness),
-    (other, other_brightness): (&View, &Brightness),
+    (luma, brightness): (&Interpolated, &Brightness),
+    (other, other_brightness): (&Interpolated, &Brightness),
 ) -> Option<Weights> {
     let contrast = brightness.contrast(other_brightness, 0);
     let fits = |denominator: &u8| contrast * f64::from(1 << denominator) < 127.5;
     let denominator = (0..=LARGEST_DENOMINATOR).rev().find(fits).unwrap_or(0);
     let weight = brightness.weight(other_brightness, 0, denominator);
     let none = (1 << denominator, 0);
-    let source = view.samples(0, 0);
-    let difference = |weight| difference(source, other, 0, weight, denominator);
+    let difference = |weight| difference(luma.rows().zip(other.rows()), weight, denominator);
     let is_better = weight != none && helps(difference(weight), difference(none));
     is_better.then(|| Weights {
         log2_denominators: [denominator, 0],
@@ -121,24 +125,20 @@ fn helps(with: u64, without: u64) -> bool {
     with < without / 32 * 31
 }
 
-/// How far a plane is from the weighted one in a reference picture, in every fourth
+/// How far the first of two planes is from the other one with weights, in every fourth
 /// row.
-fn difference(
-    source: &[u8],
-    view: &View,
-    plane: usize,
+fn difference<'a>(
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
     (weight, offset): (i16, i8),
     denominator: u8,
 ) -> u64 {
-    let stride = view.stride(plane);
     let rounding = (1 << denominator) >> 1;
     let table: [u8; 256] = std::array::from_fn(|sample| {
         let weighted = (sample as i32 * i32::from(weight) + rounding) >> denominator;
         (weighted + i32::from(offset)).clamp(0, 255) as u8
     });
     let mut sum = 0;
-    for (y, row) in source.chunks_exact(stride).enumerate().step_by(4) {
-        let other = &view.samples::<u8>(plane, y)[..stride];
+    for (row, other) in rows.step_by(4) {
         for (row, other) in row.chunks_exact(8).zip(other.chunks_exact(8)) {
             let other: [u8; 8] = std::array::from_fn(|x| table[usize::from(other[x])]);
             let [row, other] = [row, &other].map(|samples| Block { samples, stride: 8 });

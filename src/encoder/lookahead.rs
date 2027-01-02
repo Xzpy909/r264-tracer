@@ -9,13 +9,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use super::cost::{Block, Lambda, satd};
+use super::interpolated::Interpolated;
 use super::search::Search;
 use super::weights::{Brightness, fade};
 use crate::inter::{self, Area, MotionVector};
 use crate::intra::{self, Available, Target};
-use crate::recovery::Damage;
-use crate::sample::{Format, Planes};
-use crate::shared::{Outcome, Publisher, SharedPicture, View};
 
 /// The quantizer that costs are for. Only the relations between them matter.
 const QUANTIZER: u8 = 12;
@@ -121,7 +119,7 @@ type Motions = Vec<(MotionVector, u32)>;
 
 /// What is known about an image.
 struct Preview {
-    small: View,
+    small: Interpolated,
     brightness: Brightness,
     /// The cost of each block with intra prediction.
     intra: Vec<u32>,
@@ -149,7 +147,6 @@ pub(super) struct Lookahead {
     /// In macroblocks. Each is a block of 8x8 samples in the small image.
     width: usize,
     height: usize,
-    format: Format,
     b_frames: usize,
     levels: u32,
     /// Whether to look further ahead than for the next picture.
@@ -159,7 +156,6 @@ pub(super) struct Lookahead {
 impl Lookahead {
     pub fn new(
         (width, height): (usize, usize),
-        format: Format,
         b_frames: usize,
         levels: u32,
         is_far: bool,
@@ -168,7 +164,6 @@ impl Lookahead {
             previews: VecDeque::new(),
             width,
             height,
-            format,
             b_frames,
             levels,
             is_far,
@@ -199,7 +194,7 @@ impl Lookahead {
     }
 
     /// Averages each four samples of an image.
-    fn shrink(&self, luma: &[u8]) -> View {
+    fn shrink(&self, luma: &[u8]) -> Interpolated {
         let stride = self.width * 16;
         let mut small = Vec::with_capacity(luma.len() / 4);
         for rows in luma.chunks_exact(2 * stride) {
@@ -210,16 +205,7 @@ impl Lookahead {
                 ((sum.iter().sum::<u16>() + 2) >> 2) as u8
             }));
         }
-        let size = (self.width * 8, self.height * 8);
-        let picture = Arc::new(SharedPicture::new(size, self.format, false, false));
-        let mut publisher = Publisher::new(picture.clone(), Damage::NONE);
-        let planes = Planes::Eight([small, Vec::new(), Vec::new()]);
-        publisher.publish_rest(planes, Vec::new());
-        publisher.finish(Outcome {
-            missing_macroblocks: 0,
-            damage: Damage::NONE,
-        });
-        View::whole(picture)
+        Interpolated::new(&small, self.width * 8, self.height * 8)
     }
 
     fn blocks(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
@@ -227,17 +213,8 @@ impl Lookahead {
         (0..height).flat_map(move |y| (0..width).map(move |x| (x, y)))
     }
 
-    fn block_of<'a>(&self, small: &'a View, (x, y): (usize, usize)) -> Block<'a> {
-        Block {
-            samples: &small.samples(0, y * 8)[x * 8..],
-            stride: self.width * 8,
-        }
-    }
-
     /// Tries a few modes with the samples of the image itself around each block.
-    fn intra_costs(&self, small: &View) -> Vec<u32> {
-        let stride = self.width * 8;
-        let samples: &[u8] = small.samples(0, 0);
+    fn intra_costs(&self, small: &Interpolated) -> Vec<u32> {
         let bits = Lambda::new(QUANTIZER).cost(MODE_BITS[0]);
         let costs = self.blocks().map(|(x, y)| {
             let available = Available {
@@ -247,12 +224,13 @@ impl Lookahead {
             };
             // The block with a row above it and a column on its left.
             let mut buffer = [0; 9 * 16];
-            let (first_row, first_column) = (usize::from(y == 0), usize::from(x == 0));
-            for (row, out) in buffer.chunks_exact_mut(16).enumerate().skip(first_row) {
-                let at = (y * 8 + row - 1) * stride + x * 8 + first_column;
-                out[first_column..9].copy_from_slice(&samples[at - 1..][..9 - first_column]);
+            let (x, y) = (x as i32 * 8, y as i32 * 8);
+            let around = small.whole((x - 1, y - 1));
+            let rows = around.samples.chunks(around.stride);
+            for (row, out) in rows.zip(buffer.chunks_exact_mut(16)) {
+                out[..9].copy_from_slice(&row[..9]);
             }
-            let source = self.block_of(small, (x, y));
+            let source = small.whole((x, y));
             let best = (0..4).filter_map(|mode| {
                 let mut target = Target {
                     plane: &mut buffer,
@@ -260,7 +238,8 @@ impl Lookahead {
                     stride: 16,
                     depth: 8,
                 };
-                intra::predict_chroma(&mut target, 8, mode, available, [x > 0; 2]).ok()?;
+                let left = [available.left; 2];
+                intra::predict_chroma(&mut target, 8, mode, available, left).ok()?;
                 let prediction = Block {
                     samples: &buffer[17..],
                     stride: 16,
@@ -318,10 +297,11 @@ impl Lookahead {
             let right = (y > 0 && x + 1 < self.width).then(|| at(x + 1, y - 1));
             let around = [left, above, right].map(Option::unwrap_or_default);
             let median = |[a, b, c]: [i16; 3]| a.min(b).max(a.max(b).min(c));
+            let area = self.area((x, y));
             let search = Search {
-                source: self.block_of(&preview.small, (x, y)),
+                source: preview.small.whole((area.x as i32, area.y as i32)),
                 reference: &from.small,
-                area: self.area((x, y)),
+                area,
                 lambda: Lambda::new(QUANTIZER),
                 vertical_range: VERTICAL_RANGE,
                 predicted: MotionVector {
@@ -386,18 +366,20 @@ impl Lookahead {
             }
             if let [Some((a, _)), Some((b, _))] = motions {
                 let area = self.area(place);
-                let mut predictions = [[0; 256]; 2];
-                for ((prediction, vector), side) in predictions.iter_mut().zip([a, b]).zip(sides) {
-                    let small = &self.previews[side].small;
-                    inter::predict_luma(small, area, vector, None, 0, prediction);
-                }
-                let [mut first, second] = predictions;
-                inter::combine_luma(&mut first, &second, (8, 8), None);
+                let mut buffers = [[0; 256]; 2];
+                let [first, second] = &mut buffers;
+                let sources = [(a, first, sides[0]), (b, second, sides[1])];
+                let sources = sources.map(|(vector, buffer, side)| {
+                    let block = self.previews[side].small.block(area, vector, buffer);
+                    (block.samples, block.stride)
+                });
+                let mut both = [0; 256];
+                inter::combine_luma(sources, (8, 8), None, &mut both);
                 let prediction = Block {
-                    samples: &first,
+                    samples: &both,
                     stride: 16,
                 };
-                let source = self.block_of(&preview.small, place);
+                let source = preview.small.whole((area.x as i32, area.y as i32));
                 consider(satd(source, prediction, (8, 8)) + bits[2], 3);
             }
             best

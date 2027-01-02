@@ -1,7 +1,10 @@
 //! Chooses how to code each macroblock, and does so.
 
+use std::sync::Arc;
+
 use super::cost::{Block, Lambda, satd, satd_8x8, vector_cost};
 use super::headers::Level;
+use super::interpolated::Interpolated;
 use super::quantize::{Quantizer, transform_4x4, transform_8x8};
 use super::search::Search;
 use super::syntax::{Coded, Entropy, MacroblockWriter, Shape, has_levels, predicted_mode};
@@ -42,6 +45,15 @@ const LIST_BITS: [u32; 2] = [2, 4];
 /// The same for direct prediction.
 const DIRECT_BITS: u32 = 1;
 
+/// A picture that others can be predicted from.
+#[derive(Clone)]
+pub(super) struct Origin {
+    /// As the decoder will have it.
+    pub reference: Reference,
+    /// Its luma once more.
+    pub luma: Arc<Interpolated>,
+}
+
 /// Codes the macroblocks of a picture that is a single slice.
 pub(super) struct PictureCoder<'a> {
     /// Y, Cb and Cr in whole macroblocks.
@@ -53,7 +65,7 @@ pub(super) struct PictureCoder<'a> {
     /// What the decoder makes of the slice header.
     pub context: SliceContext,
     /// The reference lists. Slices that do not use them have empty ones.
-    pub references: &'a [Vec<Reference>; 2],
+    pub references: &'a [Vec<Origin>; 2],
     pub entropy: Entropy,
     pub slice: u32,
     /// The quantizer of each macroblock.
@@ -72,6 +84,7 @@ pub(super) struct PictureCoder<'a> {
     pub has_8x8: bool,
     /// Whether only the size matters, and that only roughly.
     pub is_fast: bool,
+    pub effort: super::effort::Effort,
     /// How many motion vectors the last macroblock of a P slice has.
     pub vectors_before: usize,
 }
@@ -96,9 +109,6 @@ struct Candidates {
 /// How many vectors a macroblock may have. Then there are always enough left for four
 /// blocks in the next one.
 const MOST_VECTORS: usize = 12;
-
-/// How often the vectors of a prediction from both lists are refined.
-const BOTH_ROUNDS: usize = 2;
 
 /// Takes the motion of an 8x8 block from another macroblock.
 fn copy_motion(from: &Macroblock, to: &mut Macroblock, part: Partition) {
@@ -198,7 +208,10 @@ impl PictureCoder<'_> {
         motion: Option<(usize, MotionVector)>,
     ) {
         let (index, id, vector) = match motion {
-            Some((index, vector)) => (index as i8, self.references[list][index].id, vector),
+            Some((index, vector)) => {
+                let id = self.references[list][index].reference.id;
+                (index as i8, id, vector)
+            }
             None => (-1, 0, MotionVector::default()),
         };
         part.fill_8x8(&mut mb.ref_idx[list], index);
@@ -214,12 +227,13 @@ impl PictureCoder<'_> {
             self.set_motion(&mut mb, 0, WHOLE, Some((0, around.skip_vector())));
             return mb;
         }
-        let colocated = self.references[1][0].view.picture.macroblock(address);
+        let picture = &self.references[1][0].reference.view.picture;
+        let colocated = picture.macroblock(address);
         predict_direct(&self.picture, neighbours, &mut mb, colocated);
         for list in 0..2 {
             for block in 0..4 {
                 if let Ok(index) = usize::try_from(mb.ref_idx[list][block]) {
-                    mb.ref_ids[list][block] = self.references[list][index].id;
+                    mb.ref_ids[list][block] = self.references[list][index].reference.id;
                 }
             }
         }
@@ -239,13 +253,14 @@ impl PictureCoder<'_> {
         let lambda = self.lambda();
         let shape_bits = SHAPE_BITS[usize::from(self.is_b())];
         // Where the macroblock at the same place of the nearest picture came from.
-        let nearest = &self.references[0][0].view.picture;
+        let nearest = &self.references[0][0].reference.view.picture;
         let before = match nearest.macroblock(address).motion(0, 0) {
             (0.., vector) => Some(vector),
             _ => None,
         };
         let whole = Candidates {
-            indices: [0, 1].map(|list| (0..self.references[list].len()).collect()),
+            indices: [0, 1]
+                .map(|list| (0..self.references[list].len().min(self.effort.references)).collect()),
             starts: [before, None],
             is_half: false,
             counts_lists: true,
@@ -275,7 +290,11 @@ impl PictureCoder<'_> {
             (costs.map(|cost| cost + bits), whole)
         });
 
-        let shapes: &[usize] = if self.is_fast { &[] } else { &[3, 1, 2] };
+        let shapes: &[usize] = if self.is_fast {
+            &[]
+        } else {
+            self.effort.shapes
+        };
         for &shape in shapes {
             let (parts, shape_of) = match shape {
                 3 => (
@@ -321,7 +340,7 @@ impl PictureCoder<'_> {
                 best = (direct, Shape::Large(0), cost);
             }
         }
-        if matches!(best.1, Shape::Small(_)) && !self.is_b() {
+        if matches!(best.1, Shape::Small(_)) && !self.is_b() && self.effort.divides {
             best = self.divide_further(place, best.0);
         }
         best
@@ -398,7 +417,7 @@ impl PictureCoder<'_> {
             .map(|list| Surroundings::new(&self.picture, place.neighbours, mb, list, done, part));
         let search = |list: usize, index: usize| Search {
             source: self.source_at(0, at),
-            reference: &self.references[list][index].view,
+            reference: &self.references[list][index].luma,
             area,
             lambda,
             vertical_range: self.level.vertical_range,
@@ -416,7 +435,7 @@ impl PictureCoder<'_> {
                     search.weights = self.luma_weights([index as i8, -1]);
                 }
                 let starts = around[list].vectors().chain(candidates.starts[list]);
-                let (vector, cost) = search.run(starts, &[2, 1]);
+                let (vector, cost) = search.run(starts, self.effort.distances);
                 let cost = cost + lambda.cost(index_bits(list, index));
                 if cost < costs[list] {
                     (found[list], costs[list]) = (Some((index, vector)), cost);
@@ -441,12 +460,12 @@ impl PictureCoder<'_> {
             let weights = self.luma_weights([first.0 as i8, second.0 as i8]);
             let mut cost = u32::MAX;
             // One list after the other gets better while the other one stays.
-            for round in 0..BOTH_ROUNDS {
+            for round in 0..self.effort.both_rounds {
                 let list = (round + 1) % 2;
                 let mut other = [0; 256];
                 let (index, vector) = both[1 - list];
-                let view = &self.references[1 - list][index].view;
-                inter::predict_luma(view, area, vector, None, 1 - list, &mut other);
+                let luma = &self.references[1 - list][index].luma;
+                luma.copy(area, vector, &mut other);
                 let (index, vector) = both[list];
                 let mut search = search(list, index);
                 search.weights = weights.clone();
@@ -489,26 +508,53 @@ impl PictureCoder<'_> {
         let size = (area.width, area.height);
         let motions = [0, 1].map(|list| mb.motion(list, part.block()));
         let weights = self.luma_weights(motions.map(|(index, _)| index));
-        let mut predictions = [[0; 256]; 2];
-        for (list, prediction) in predictions.iter_mut().enumerate() {
-            let (index, vector) = motions[list];
-            if let Ok(index) = usize::try_from(index) {
-                let view = &self.references[list][index].view;
-                inter::predict_luma(view, area, vector, None, list, prediction);
+        let mut buffer = [0; 256];
+        let prediction = self.predict_luma(area, motions, weights.as_ref(), &mut buffer);
+        let at = area.y * self.picture.stride(0) + area.x;
+        satd(self.source_at(0, at), prediction, size)
+    }
+
+    /// Predicts luma of a partition.
+    fn predict_luma<'a>(
+        &'a self,
+        area: Area,
+        motions: [(i8, MotionVector); 2],
+        weights: Option<&Weights>,
+        buffer: &'a mut [u8; 256],
+    ) -> Block<'a> {
+        let size = (area.width, area.height);
+        let luma_of = |list: usize| {
+            let index = usize::try_from(motions[list].0).ok()?;
+            Some(&*self.references[list][index].luma)
+        };
+        match [luma_of(0), luma_of(1)] {
+            [Some(first), Some(second)] => {
+                let mut buffers = [[0; 256]; 2];
+                let [a, b] = &mut buffers;
+                let blocks = [
+                    first.block(area, motions[0].1, a),
+                    second.block(area, motions[1].1, b),
+                ];
+                let sources = blocks.map(|block| (block.samples, block.stride));
+                inter::combine_luma(sources, size, weights, buffer);
+            }
+            [first, second] => {
+                let list = usize::from(first.is_none());
+                let Some(luma) = first.or(second) else {
+                    unreachable!("each partition is predicted from a picture");
+                };
+                let vector = motions[list].1;
+                let Some(weights) = weights else {
+                    return luma.block(area, vector, buffer);
+                };
+                luma.copy(area, vector, buffer);
+                inter::weight_luma(buffer, size, weights, list);
             }
         }
-        let [mut first, second] = predictions;
-        match motions {
-            [(..0, _), _] => first = second,
-            [_, (..0, _)] => {}
-            _ => inter::combine_luma(&mut first, &second, size, weights.as_ref()),
-        }
-        let at = area.y * self.picture.stride(0) + area.x;
-        let prediction = Block {
-            samples: &first,
+        Block {
+            samples: buffer,
             stride: 16,
-        };
-        satd(self.source_at(0, at), prediction, size)
+        }
     }
 
     /// Where a partition is in the picture.
@@ -633,10 +679,8 @@ impl PictureCoder<'_> {
         allows_8x8: bool,
         quantizers: Quantizers,
     ) -> Coded {
-        let lines = Lines {
-            start: 0,
-            stride: self.picture.stride(0),
-        };
+        let stride = self.picture.stride(0);
+        let lines = Lines { start: 0, stride };
         // This is for the deblocking filter as well.
         mb.is_uniform = (0..2).all(|list| {
             mb.ref_idx[list] == [mb.ref_idx[list][0]; 4]
@@ -650,16 +694,30 @@ impl PictureCoder<'_> {
         };
         for part in parts.partitions() {
             let motions = [0, 1].map(|list| mb.motion(list, part.block()));
+            let weights = self.context.weights(motions.map(|(index, _)| index));
+            let weights = weights.as_ref();
+            let area = self.area(address, part);
+            let mut buffer = [0; 256];
+            let mut luma = std::mem::take(&mut self.planes[0]);
+            let block = self.predict_luma(area, motions, weights, &mut buffer);
+            let rows = luma[area.y * stride + area.x..].chunks_mut(stride);
+            for (row, samples) in rows
+                .zip(block.samples.chunks(block.stride))
+                .take(area.height)
+            {
+                row[..area.width].copy_from_slice(&samples[..area.width]);
+            }
+            self.planes[0] = luma;
             let sources = [0, 1].map(|list| {
                 let (index, vector) = motions[list];
                 let index = usize::try_from(index).ok()?;
-                Some((&self.references[list][index].view, vector, 0))
+                let reference = &self.references[list][index].reference;
+                Some((&reference.view, vector, 0))
             });
-            let weights = self.context.weights(motions.map(|(index, _)| index));
-            let area = self.area(address, part);
             let format = self.picture.format;
-            let planes = &mut self.planes;
-            inter::predict_planes(planes, format, lines, area, sources, weights.as_ref());
+            for (plane, samples) in self.planes.iter_mut().enumerate().skip(1) {
+                inter::predict_samples(samples, plane, format, lines, area, sources, weights);
+            }
         }
 
         let at = self.block_at(address, 0, 0);
