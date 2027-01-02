@@ -42,6 +42,7 @@ mod cost;
 mod headers;
 mod lookahead;
 mod macroblock;
+mod passes;
 mod quantize;
 mod rate;
 mod search;
@@ -72,6 +73,8 @@ use cavlc::CavlcEncoder;
 use headers::{Headers, PPS_HEADER, SPS_HEADER, SliceKind, SliceStart};
 use lookahead::{Lookahead, Plan, Role};
 use macroblock::PictureCoder;
+use passes::Measured;
+pub use passes::{Analysis, FirstPass};
 use quantize::{Quantizer, all_quantizers};
 use rate::{Expected, Rate};
 use syntax::Entropy;
@@ -116,6 +119,11 @@ pub enum EncodeError {
     InvalidSetting(&'static str),
     /// A plane of an image has fewer samples than it needs.
     ImageTooSmall,
+    /// The text is not that of an [`Analysis`], or a part is missing.
+    InvalidAnalysis,
+    /// The [`Analysis`] is for a shorter video, or for one with another size or other
+    /// settings for the kinds of frames.
+    OtherVideo,
 }
 
 impl fmt::Display for EncodeError {
@@ -125,6 +133,10 @@ impl fmt::Display for EncodeError {
             EncodeError::TooLarge => f.write_str("size or frame rate is too large"),
             EncodeError::InvalidSetting(what) => write!(f, "invalid setting: {what}"),
             EncodeError::ImageTooSmall => f.write_str("a plane of the image is too small"),
+            EncodeError::InvalidAnalysis => f.write_str("the result of the first pass is damaged"),
+            EncodeError::OtherVideo => {
+                f.write_str("the first pass had another video or other settings")
+            }
         }
     }
 }
@@ -145,7 +157,8 @@ pub enum RateControl {
     /// next frames a macroblock is used for.
     Quality(f32),
     /// Bits in a second on average. The quality only changes slowly, so complex parts
-    /// get more bits than others. This needs [`Settings::frame_rate`].
+    /// get more bits than others. This needs [`Settings::frame_rate`]. With a
+    /// [`FirstPass`] the quality is about the same everywhere.
     Bitrate(u32),
 }
 
@@ -431,6 +444,8 @@ struct Waiting {
     timestamp: i64,
     /// How many there are since the last flush.
     number: u64,
+    /// How many there are in all.
+    total: usize,
 }
 
 /// A picture that later ones can be predicted from.
@@ -459,6 +474,8 @@ pub struct Encoder {
     rate: Rate,
     /// How many images there are since the last flush.
     number: u64,
+    /// And how many in all.
+    total: usize,
     /// The number of the last key frame.
     key_number: u64,
     is_odd_idr: bool,
@@ -476,6 +493,8 @@ pub struct Encoder {
     next_id: u32,
     packets: VecDeque<Packet>,
     decoding_times: DecodingTimes,
+    /// What a first pass has found out so far.
+    measured: Option<Vec<Measured>>,
     /// All pictures as they should come out of the decoder, by their timestamps.
     #[cfg(test)]
     results: std::collections::HashMap<i64, View>,
@@ -514,6 +533,7 @@ impl Encoder {
             pps,
             scale,
             number: 0,
+            total: 0,
             key_number: 0,
             is_odd_idr: false,
             waiting: VecDeque::new(),
@@ -523,9 +543,22 @@ impl Encoder {
             next_id: 0,
             packets: VecDeque::new(),
             decoding_times: DecodingTimes::default(),
+            measured: None,
             #[cfg(test)]
             results: Default::default(),
         })
+    }
+
+    /// Prepares the second of two passes, in which the video reaches
+    /// [`RateControl::Bitrate`] with about the same quality everywhere. The images have to
+    /// be those of the [`FirstPass`]. So do the settings for their size, the lookahead,
+    /// key frames and B-frames.
+    pub fn with_analysis(settings: Settings, analysis: &Analysis) -> Result<Encoder, EncodeError> {
+        settings.check()?;
+        let rate = Rate::with_analysis(&settings, analysis)?;
+        let mut encoder = Encoder::new(settings)?;
+        encoder.rate = rate;
+        Ok(encoder)
     }
 
     /// What files have to tell decoders before the first packet, if the stream has
@@ -540,6 +573,9 @@ impl Encoder {
     /// only [`Packet::decoding_timestamp`] depends on that.
     pub fn encode(&mut self, image: &Image, timestamp: i64) -> Result<(), EncodeError> {
         let Settings { width, height, .. } = self.settings;
+        if !self.rate.knows(self.total) {
+            return Err(EncodeError::OtherVideo);
+        }
         let planes = image.to_macroblocks(width, height)?;
         let brightness = Brightness::of(&planes);
         let masks = self.settings.masking && !self.is_even();
@@ -549,9 +585,11 @@ impl Encoder {
             brightness,
             timestamp,
             number: self.number,
+            total: self.total,
         });
         self.decoding_times.timestamps.push_back(timestamp);
         self.number += 1;
+        self.total += 1;
         let needed = usize::from(self.settings.lookahead).max(self.headers.b_frames);
         while self.waiting.len() > needed {
             self.encode_next();
@@ -702,6 +740,7 @@ impl Encoder {
         let expected: Vec<Expected> = (plan.steps[step..].iter())
             .zip(&plan.differences[step..])
             .map(|(step, &difference)| Expected {
+                number: image.total + step.index - place,
                 role: step.role,
                 difference: difference * f64::from(-role_offset(step.role) / 6.0).exp2(),
             })
@@ -735,6 +774,14 @@ impl Encoder {
             tries += 1;
         };
         self.rate.add(&expected[0], quantizer, data.len() * 8);
+        if let Some(measured) = &mut self.measured {
+            measured.push(Measured {
+                number: image.total,
+                role,
+                quantizer: quantizer as f32,
+                bits: (data.len() * 8) as u32,
+            });
+        }
         if role == Role::Key {
             self.is_odd_idr = !self.is_odd_idr;
         }
@@ -844,6 +891,7 @@ impl Encoder {
             scale: &self.scale,
             level: self.headers.level,
             has_8x8,
+            is_fast: self.measured.is_some(),
             vectors_before: 0,
         };
         coder.run();
