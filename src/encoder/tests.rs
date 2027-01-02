@@ -272,6 +272,19 @@ fn noise_does_not_get_larger() {
     check(&settings, images());
 }
 
+/// This needs the right images around each one, and how everything moves between them.
+#[test]
+fn noise_does_not_cost_much() {
+    let [with_noise, without] = [false, true].map(|denoise| {
+        let mut settings = Settings::new(96, 64);
+        settings.rate_control = RateControl::Quality(16.0);
+        settings.denoise = denoise;
+        settings.key_frame_interval = 20;
+        check(&settings, (0..50).map(|i| picture(96, 64, i, 6)))
+    });
+    assert!(4 * without < 3 * with_noise, "{without} and {with_noise}");
+}
+
 #[test]
 fn many_frames_without_a_key_frame() {
     // More than frame_num can count to.

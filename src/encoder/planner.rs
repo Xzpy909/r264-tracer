@@ -6,9 +6,10 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use super::clean::Other;
 use super::in_order::InOrder;
 use super::job::Task;
-use super::lookahead::{Hints, Lookahead, Preview, Role};
+use super::lookahead::{Hints, Lookahead, Preview, Role, Step};
 use super::rate::Expected;
 use super::role_offset;
 use super::weights::Brightness;
@@ -17,6 +18,14 @@ use crate::pool::Pool;
 /// The place of a picture in the order in which they are shown has to fit into 31
 /// bits, and each one counts twice.
 const LONGEST_INTERVAL: u32 = 1 << 29;
+
+/// How much the images around a picture count compared to the picture itself when its noise is taken
+/// out. Those next to it come first.
+const SHARES: [f32; 2] = [0.8, 0.64];
+
+/// The same for B-frames. They also lose some of their details, and fewer frames are predicted from
+/// them.
+const B_SHARES: [f32; 1] = [0.4];
 
 /// An image as it arrives.
 pub(super) struct Arrived {
@@ -50,16 +59,20 @@ pub(super) struct Planned {
     pub hints: Hints,
     /// What is known about it, and then about those that are likely to follow it.
     pub expected: Vec<Expected>,
+    /// Those that help to take noise out of it.
+    pub others: Arc<[Other]>,
 }
 
 /// Plans pictures in the order in which they are encoded.
 pub(super) struct Planner {
-    /// The images that are not planned yet. If `has_first` is set, they come after one
-    /// that is.
+    /// The images that are not planned yet.
     waiting: VecDeque<Waiting>,
-    has_first: bool,
+    /// The one before them, if it is planned already.
+    first: Option<Arc<[Vec<u8>; 3]>>,
     /// Has the same images.
     lookahead: Lookahead,
+    /// The pictures that lose their noise.
+    cleans: &'static [Role],
     /// How many of them have to wait for others.
     needed: usize,
     key_frame_interval: u32,
@@ -70,11 +83,17 @@ pub(super) struct Planner {
 }
 
 impl Planner {
-    pub fn new(lookahead: Lookahead, needed: usize, key_frame_interval: u32) -> Planner {
+    pub fn new(
+        lookahead: Lookahead,
+        needed: usize,
+        key_frame_interval: u32,
+        cleans: &'static [Role],
+    ) -> Planner {
         Planner {
             waiting: VecDeque::new(),
-            has_first: false,
+            first: None,
             lookahead,
+            cleans,
             needed,
             key_frame_interval: key_frame_interval.min(LONGEST_INTERVAL),
             number: 0,
@@ -106,7 +125,7 @@ impl Planner {
     }
 
     fn forget_first(&mut self) {
-        if std::mem::take(&mut self.has_first) {
+        if self.first.take().is_some() {
             self.lookahead.drop_first(1);
         }
     }
@@ -114,10 +133,10 @@ impl Planner {
     /// The place in the lookahead of the next key frame after the first image, or the
     /// number of images if it is not among them.
     fn next_key_frame(&mut self) -> usize {
-        let coded = usize::from(self.has_first);
-        let last = match self.has_first {
-            true => self.key_number,
-            false => self.waiting[0].number,
+        let coded = usize::from(self.first.is_some());
+        let last = match self.first {
+            Some(_) => self.key_number,
+            None => self.waiting[0].number,
         };
         let interval = self.key_frame_interval;
         let end = coded + self.waiting.len();
@@ -135,12 +154,12 @@ impl Planner {
     /// to be images.
     fn plan_next(&mut self, results: &Results) {
         let mut end = self.next_key_frame();
-        if self.has_first && end == 1 {
+        if self.first.is_some() && end == 1 {
             self.forget_first();
             end = self.next_key_frame();
         }
-        let coded = usize::from(self.has_first);
-        let mut plan = self.lookahead.plan(end, !self.has_first);
+        let coded = usize::from(self.first.is_some());
+        let mut plan = self.lookahead.plan(end, self.first.is_none());
         let steps = plan.steps.iter().zip(&plan.differences);
         let expected: Vec<Expected> = steps
             .map(|(step, &difference)| Expected {
@@ -155,6 +174,7 @@ impl Planner {
             if i > 0 && matches!(step.role, Role::Key | Role::P) {
                 break;
             }
+            let others = self.others(step, end);
             let waiting = &self.waiting[step.index - coded];
             if step.role == Role::Key {
                 self.key_number = waiting.number;
@@ -169,13 +189,39 @@ impl Planner {
                 offsets: std::mem::take(&mut plan.offsets[step.index]),
                 hints: std::mem::take(&mut plan.hints[i]),
                 expected: expected[i..].to_vec(),
+                others,
             }));
             count += 1;
         }
-        self.waiting.drain(..count);
         // The last one of them stays in the lookahead.
+        let last = self.waiting.drain(..count).next_back();
+        self.first = last.map(|waiting| waiting.image.planes);
         self.lookahead.drop_first(coded + count - 1);
-        self.has_first = true;
+    }
+
+    /// The images around one of those before `end` that help to take noise out of it.
+    fn others(&mut self, step: &Step, end: usize) -> Arc<[Other]> {
+        let shares: &[f32] = match step.role {
+            role if !self.cleans.contains(&role) => &[],
+            Role::Key | Role::P => &SHARES,
+            Role::BReference if step.reach() > 2 => &B_SHARES,
+            Role::BReference | Role::B => &[],
+        };
+        let index = step.index;
+        let near = index.saturating_sub(shares.len())..(index + shares.len() + 1).min(end);
+        let others = near.filter(|&other| other != index).map(|other| {
+            let planes = match &self.first {
+                Some(first) if other == 0 => first,
+                Some(_) => &self.waiting[other - 1].image.planes,
+                None => &self.waiting[other].image.planes,
+            };
+            Other {
+                planes: planes.clone(),
+                motions: self.lookahead.motions(index, other),
+                weight: shares[index.abs_diff(other) - 1],
+            }
+        });
+        others.collect()
     }
 }
 
@@ -284,7 +330,7 @@ mod tests {
     #[should_panic(expected = "a thread of the encoder has failed")]
     fn a_lost_preview_is_noticed() {
         let lookahead = Lookahead::new((1, 1), 3, 1, true, false);
-        let mut background = Background::new(Planner::new(lookahead, 4, 250), 4, (1, 1), true);
+        let mut background = Background::new(Planner::new(lookahead, 4, 250, &[]), 4, (1, 1), true);
         let image = Arrived {
             planes: Arc::new([vec![0; 256], vec![0; 64], vec![0; 64]]),
             timestamp: 0,

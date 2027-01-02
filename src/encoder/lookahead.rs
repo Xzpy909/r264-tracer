@@ -56,6 +56,14 @@ pub(super) struct Step {
     sides: [usize; 2],
 }
 
+impl Step {
+    /// How far away those are at most.
+    pub fn reach(&self) -> usize {
+        let [before, after] = self.sides.map(|side| side.abs_diff(self.index));
+        before.max(after)
+    }
+}
+
 /// What the cost of a picture counts for choosing the places of P-frames, in a group between
 /// two of them. B-frames get a coarser quantizer, and with fewer P-frames more bits are left for
 /// each. Without this there are too few of them.
@@ -295,7 +303,7 @@ impl Lookahead {
     }
 
     /// How each block of an image moved from another one.
-    fn motions(&mut self, index: usize, other: usize) -> Arc<Motions> {
+    pub fn motions(&mut self, index: usize, other: usize) -> Arc<Motions> {
         let distance = other as isize - index as isize;
         if let Some(motions) = self.previews[index].motions.get(&distance) {
             return motions.clone();
