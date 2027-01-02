@@ -1,6 +1,6 @@
 //! Writing levels with CAVLC (clause 9.2), the reverse of [`crate::cavlc`].
 
-use super::bits::BitWriter;
+use super::bits::{self, BitWriter};
 use crate::cavlc::{
     COEFF_TOKEN, COEFF_TOKEN_CHROMA_DC, Context, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC,
     Vlc,
@@ -70,7 +70,26 @@ pub(super) struct CavlcEncoder {
     pub is_impossible: bool,
 }
 
+/// A place to go back to.
+pub(super) struct Mark {
+    place: bits::Mark,
+    skip_run: u32,
+}
+
 impl CavlcEncoder {
+    pub fn mark(&self) -> Mark {
+        Mark {
+            place: self.writer.mark(),
+            skip_run: self.skip_run,
+        }
+    }
+
+    pub fn go_back(&mut self, mark: Mark) {
+        self.writer.go_back(mark.place);
+        self.skip_run = mark.skip_run;
+        self.is_impossible = false;
+    }
+
     /// Continues after a slice header.
     pub fn new(writer: BitWriter, is_high: bool) -> CavlcEncoder {
         CavlcEncoder {

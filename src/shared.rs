@@ -4,9 +4,10 @@
 //! decoded. Its samples come in chunks for that, which never change once they
 //! are there. Reading from a later one waits until it is.
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use crate::layers::Area;
+use crate::parts::Parts;
 use crate::picture::Macroblock;
 use crate::recovery::Damage;
 use crate::sample::{Format, Planes, Sample};
@@ -40,13 +41,11 @@ pub(crate) struct SharedPicture {
     pub format: Format,
     chunk_lines: usize,
     overlap: usize,
-    chunks: Vec<OnceLock<Chunk>>,
-    outcome: OnceLock<Outcome>,
+    chunks: Parts<Chunk>,
+    /// This is the only one of these.
+    outcome: Parts<Outcome>,
     /// What the lower layer covers of a picture in an SVC stream.
     pub area: OnceLock<Area>,
-    /// For waiting until one of these is there.
-    lock: Mutex<()>,
-    changed: Condvar,
 }
 
 impl SharedPicture {
@@ -65,13 +64,9 @@ impl SharedPicture {
             format,
             chunk_lines,
             overlap: if has_fields { FIELD_OVERLAP } else { OVERLAP },
-            chunks: (0..height.div_ceil(chunk_lines))
-                .map(|_| OnceLock::new())
-                .collect(),
-            outcome: OnceLock::new(),
+            chunks: Parts::new(height.div_ceil(chunk_lines)),
+            outcome: Parts::new(1),
             area: OnceLock::new(),
-            lock: Mutex::new(()),
-            changed: Condvar::new(),
         }
     }
 
@@ -97,60 +92,28 @@ impl SharedPicture {
     #[inline]
     pub fn samples<S: Sample>(&self, plane: usize, y: usize) -> &[S] {
         let chunk_lines = self.chunk_lines >> self.format.shifts(plane).1;
-        let chunk = self.wait_for(&self.chunks[y / chunk_lines]);
+        let chunk = self.chunks.get(y / chunk_lines);
         &S::planes(&chunk.planes)[plane][y % chunk_lines * self.stride(plane)..]
     }
 
     pub fn macroblock(&self, address: usize) -> &Macroblock {
         let chunk_size = self.chunk_lines / 16 * (self.width / 16);
-        &self
-            .wait_for(&self.chunks[address / chunk_size])
-            .macroblocks[address % chunk_size]
+        &self.chunks.get(address / chunk_size).macroblocks[address % chunk_size]
     }
 
     /// See [`Publisher::publish_motion`].
     fn has_only_motion(&self) -> bool {
-        let planes = &self.wait_for(&self.chunks[0]).planes;
+        let planes = &self.chunks.get(0).planes;
         matches!(planes, Planes::Eight([luma, ..]) if luma.is_empty())
     }
 
     /// Waits for the end of decoding.
     pub fn outcome(&self) -> Outcome {
-        *self.wait_for(&self.outcome)
+        *self.outcome.get(0)
     }
 
     pub fn is_complete(&self) -> bool {
-        self.outcome.get().is_some()
-    }
-
-    #[inline]
-    fn wait_for<'a, T>(&'a self, part: &'a OnceLock<T>) -> &'a T {
-        match part.get() {
-            Some(part) => part,
-            None => self.wait_longer_for(part),
-        }
-    }
-
-    #[cold]
-    fn wait_longer_for<'a, T>(&'a self, part: &'a OnceLock<T>) -> &'a T {
-        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(part) = part.get() {
-                return part;
-            }
-            let woken = self.changed.wait(guard);
-            guard = woken.unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn set<T>(&self, part: &OnceLock<T>, value: T) {
-        if part.set(value).is_err() {
-            unreachable!("each part is only set once");
-        }
-        // Whoever has just found the part missing holds the lock until they
-        // can be notified.
-        drop(self.lock.lock());
-        self.changed.notify_all();
+        self.outcome.has(0)
     }
 }
 
@@ -287,7 +250,7 @@ impl Publisher {
     /// Publishes the chunks that lie within the first `lines` luma lines.
     pub fn publish(&mut self, planes: &Planes, macroblocks: &[Macroblock], lines: usize) {
         let picture = &*self.picture;
-        while let Some(chunk) = picture.chunks.get(self.published) {
+        while self.published < picture.chunks.len() {
             let start = self.published * picture.chunk_lines;
             let next = (start + picture.chunk_lines).min(picture.height);
             let end = (next + picture.overlap).min(picture.height);
@@ -310,20 +273,42 @@ impl Publisher {
                 planes: part,
                 macroblocks: chunk_macroblocks.to_vec(),
             };
-            picture.set(chunk, value);
+            picture.chunks.set(self.published, value);
+            self.published += 1;
+        }
+    }
+
+    /// Publishes the next chunks without their samples, as long as all of their macroblocks are
+    /// there. Those are taken out.
+    #[cfg(feature = "unstable-encoder")]
+    pub fn publish_macroblocks(&mut self, macroblocks: &mut Vec<Macroblock>) {
+        let picture = &*self.picture;
+        while self.published < picture.chunks.len() {
+            let start = self.published * picture.chunk_lines;
+            let lines = picture.chunk_lines.min(picture.height - start);
+            let count = lines / 16 * (picture.width / 16);
+            if macroblocks.len() < count {
+                break;
+            }
+            let rest = macroblocks.split_off(count);
+            let value = Chunk {
+                planes: Planes::Eight(Default::default()),
+                macroblocks: std::mem::replace(macroblocks, rest),
+            };
+            picture.chunks.set(self.published, value);
             self.published += 1;
         }
     }
 
     /// Publishes what is left of the picture.
     pub fn publish_rest(&mut self, planes: Planes, macroblocks: Vec<Macroblock>) {
-        if let [chunk] = &self.picture.chunks[..] {
+        if self.picture.chunks.len() == 1 {
             // No need for copies.
             let value = Chunk {
                 planes,
                 macroblocks,
             };
-            self.picture.set(chunk, value);
+            self.picture.chunks.set(0, value);
             self.published = 1;
         } else {
             self.publish(&planes, &macroblocks, self.picture.height);
@@ -340,7 +325,7 @@ impl Publisher {
     }
 
     pub fn finish(self, outcome: Outcome) {
-        self.picture.set(&self.picture.outcome, outcome);
+        self.picture.outcome.set(0, outcome);
     }
 }
 
@@ -359,6 +344,6 @@ impl Drop for Publisher {
             missing_macroblocks: count,
             damage: self.damage,
         };
-        self.picture.set(&self.picture.outcome, outcome);
+        self.picture.outcome.set(0, outcome);
     }
 }

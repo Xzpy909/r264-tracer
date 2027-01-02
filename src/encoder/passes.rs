@@ -9,9 +9,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use super::effort::Effort;
+use super::effort::EFFORTS;
 use super::lookahead::Role;
-use super::rate::{LARGEST, RESERVE, kind, step};
+use super::rate::{LARGEST, Past, RESERVE, Rate, kind, step};
 use super::{EncodeError, Encoder, Image, RateControl, Settings};
 
 /// How many steps of the quantizer a picture may be away from what is right for the whole
@@ -241,12 +241,13 @@ impl FirstPass {
             return Err(EncodeError::InvalidSetting("rate_control"));
         }
         let structure = Structure::of(&settings);
-        let mut encoder = Encoder::new(Settings {
+        let settings = Settings {
             max_bitrate: None,
             ..settings
-        })?;
-        encoder.effort = Effort::ROUGH;
-        encoder.rate.coarsest = COARSEST;
+        };
+        let rate = Rate::new(&settings, COARSEST);
+        let effort = EFFORTS[usize::from(settings.speed)].rough();
+        let mut encoder = Encoder::with(settings, rate, effort)?;
         encoder.measured = Some(Vec::new());
         Ok(FirstPass { encoder, structure })
     }
@@ -263,7 +264,7 @@ impl FirstPass {
         self.encoder.flush();
         Analysis {
             structure: self.structure,
-            frames: self.encoder.measured.unwrap_or_default(),
+            frames: self.encoder.measured.take().unwrap_or_default(),
         }
     }
 }
@@ -278,6 +279,12 @@ pub(super) struct Buffer {
     pub per_frame: f64,
 }
 
+/// Of the frames so far for each kind: real bits, and expected ones.
+pub(super) type Sums = [(f64, f64); 4];
+
+/// The quantizer, and the place from which on it has to be found again.
+pub(super) type Plan = (f64, usize);
+
 /// What the second pass knows about the video.
 pub(super) struct Budget {
     frames: Vec<Measured>,
@@ -285,20 +292,17 @@ pub(super) struct Budget {
     places: Vec<usize>,
     /// The bits that the video should have.
     wanted: f64,
-    /// Of the frames so far for each kind: real bits, and expected ones.
-    sums: [(f64, f64); 4],
     buffer_at_start: Option<Buffer>,
-    /// The quantizer, and the place from which on it has to be found again.
-    plan: Option<(f64, usize)>,
 }
 
 impl Budget {
+    /// Returns what stands for the frames so far as well.
     pub fn new(
         analysis: &Analysis,
         settings: &Settings,
         per_frame: f64,
         buffer: Option<Buffer>,
-    ) -> Result<Budget, EncodeError> {
+    ) -> Result<(Budget, Sums), EncodeError> {
         if analysis.structure != Structure::of(settings) {
             return Err(EncodeError::OtherVideo);
         }
@@ -307,26 +311,25 @@ impl Budget {
         for (place, frame) in frames.iter().enumerate() {
             places[frame.number] = place;
         }
-        let mut budget = Budget {
+        let budget = Budget {
             places,
             wanted: per_frame * frames.len() as f64,
-            // At first only the relation between the two matters.
-            sums: REST.map(|rest| (rest, 1.0)),
             buffer_at_start: buffer,
-            plan: None,
             frames,
         };
-        let step = step(budget.solve(0, budget.wanted, buffer));
+        // At first only the relation between the two matters.
+        let mut sums = REST.map(|rest| (rest, 1.0));
+        let step = step(budget.solve(&sums, 0, budget.wanted, buffer));
         let (mut counts, mut sizes) = ([0.0; 4], [0.0; 4]);
         for frame in &budget.frames {
             counts[kind(frame.role)] += 1.0;
             sizes[kind(frame.role)] += frame.need() / step;
         }
-        for (i, sums) in budget.sums.iter_mut().enumerate() {
+        for (i, sums) in sums.iter_mut().enumerate() {
             let average = f64::max(sizes[i] / f64::max(counts[i], 1.0), 1.0);
             *sums = (TRUST * average * sums.0, TRUST * average * sums.1);
         }
-        Ok(budget)
+        Ok((budget, sums))
     }
 
     pub fn has(&self, number: usize) -> bool {
@@ -335,36 +338,32 @@ impl Budget {
 
     /// Bits that an image is likely to have with a step of 1, if it has the same role as in
     /// the first pass.
-    pub fn bits(&self, number: usize, role: Role) -> Option<f64> {
+    pub fn bits(&self, sums: &Sums, number: usize, role: Role) -> Option<f64> {
         let frame = &self.frames[*self.places.get(number)?];
-        (frame.role == role).then(|| self.need(frame))
+        (frame.role == role).then(|| need(sums, frame))
     }
 
-    fn need(&self, frame: &Measured) -> f64 {
-        let (real, expected) = self.sums[kind(frame.role)];
-        frame.need() * real / expected
-    }
-
-    /// The quantizer for an image, after frames with `spent` bits.
-    pub fn choose(&mut self, number: usize, spent: f64, buffer: Option<Buffer>) -> Option<f64> {
+    /// The quantizer for an image.
+    pub fn choose(&self, plan: &mut Option<Plan>, number: usize, past: &Past) -> Option<f64> {
         let place = *self.places.get(number)?;
-        if let Some((quantizer, end)) = self.plan {
+        if let Some((quantizer, end)) = *plan {
             if place < end {
                 return Some(quantizer);
             }
         }
-        let right = self.solve(0, self.wanted, self.buffer_at_start);
-        let exact = self.solve(place, self.wanted - spent, buffer);
+        let right = self.solve(&past.sums, 0, self.wanted, self.buffer_at_start);
+        let exact = self.solve(&past.sums, place, self.wanted - past.spent, past.buffer);
         let quantizer = exact.clamp(right - TOLERANCE, right + TOLERANCE);
         let quantizer = quantizer.clamp(0.0, LARGEST);
         let rest = self.frames.len() - place;
-        self.plan = Some((quantizer, place + 1 + rest / REPLANNING));
+        *plan = Some((quantizer, place + 1 + rest / REPLANNING));
         Some(quantizer)
     }
 
     /// Finds the quantizer with which the frames from a place on have a number of bits.
-    fn solve(&self, from: usize, wanted: f64, buffer: Option<Buffer>) -> f64 {
-        let needs: Vec<f64> = self.frames[from..].iter().map(|f| self.need(f)).collect();
+    fn solve(&self, sums: &Sums, from: usize, wanted: f64, buffer: Option<Buffer>) -> f64 {
+        let frames = self.frames[from..].iter();
+        let needs: Vec<f64> = frames.map(|frame| need(sums, frame)).collect();
         let (mut low, mut high) = (0.0, LARGEST);
         while high - low > 0.02 {
             let middle = (low + high) / 2.0;
@@ -377,17 +376,23 @@ impl Budget {
     }
 
     /// Learns from a picture.
-    pub fn add(&mut self, number: usize, role: Role, quantizer: f64, bits: f64) {
+    pub fn learn(&self, sums: &mut Sums, number: usize, role: Role, quantizer: f64, bits: f64) {
         let Some(&place) = self.places.get(number) else {
             return;
         };
         let frame = &self.frames[place];
         if frame.role == role {
-            let sums = &mut self.sums[kind(role)];
+            let sums = &mut sums[kind(role)];
             sums.0 += bits;
             sums.1 += frame.need() / step(quantizer);
         }
     }
+}
+
+/// The bits of a frame with a step of 1, after those so far.
+fn need(sums: &Sums, frame: &Measured) -> f64 {
+    let (real, expected) = sums[kind(frame.role)];
+    frame.need() * real / expected
 }
 
 /// The size of pictures with a quantizer. Where the buffer does not have enough for them,

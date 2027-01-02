@@ -13,7 +13,28 @@ pub(super) struct BitWriter {
     count: u32,
 }
 
+/// A place to go back to.
+pub(super) struct Mark {
+    bytes: usize,
+    rest: u64,
+    count: u32,
+}
+
 impl BitWriter {
+    pub fn mark(&self) -> Mark {
+        Mark {
+            bytes: self.bytes.len(),
+            rest: self.rest,
+            count: self.count,
+        }
+    }
+
+    pub fn go_back(&mut self, mark: Mark) {
+        self.bytes.truncate(mark.bytes);
+        self.rest = mark.rest;
+        self.count = mark.count;
+    }
+
     /// `u(n)` for `n` up to 32.
     #[inline]
     pub fn bits(&mut self, count: u32, value: u32) -> &mut Self {

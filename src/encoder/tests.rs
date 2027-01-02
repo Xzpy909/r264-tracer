@@ -3,6 +3,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 
+use super::interpolated::Margins;
 use super::*;
 use crate::cavlc::LONGEST_PREFIX;
 use crate::nal::annex_b_units;
@@ -44,7 +45,7 @@ fn packets(encoder: &mut Encoder) -> Vec<Packet> {
 
 /// Encodes some images. Their timestamps count from 0.
 fn encode(encoder: &mut Encoder, images: impl Iterator<Item = Vec<u8>>) -> Vec<Packet> {
-    let Settings { width, height, .. } = encoder.settings;
+    let Settings { width, height, .. } = encoder.common.settings;
     for (i, image) in images.enumerate() {
         let image = Image::from_i420(&image, width, height).unwrap();
         encoder.encode(&image, i as i64).unwrap();
@@ -63,7 +64,7 @@ fn check(settings: &Settings, images: impl Iterator<Item = Vec<u8>>) -> usize {
 /// The same with an encoder that is ready. Returns the packets.
 fn checked(mut encoder: Encoder, images: impl Iterator<Item = Vec<u8>>) -> Vec<Packet> {
     let packets = encode(&mut encoder, images);
-    let settings = &encoder.settings;
+    let settings = &encoder.common.settings;
     let Settings { width, height, .. } = *settings;
     let mut decoder = Decoder::new();
     let mut frames: Vec<Frame> = Vec::new();
@@ -84,12 +85,20 @@ fn checked(mut encoder: Encoder, images: impl Iterator<Item = Vec<u8>>) -> Vec<P
         let expected = &encoder.results[&(i as i64)];
         assert!(!frame.is_damaged());
         assert_eq!((frame.width(), frame.height()), (width, height));
-        for plane in 0..3 {
+        let Margins {
+            luma,
+            chroma: [cb, cr],
+        } = &*expected.margins;
+        let planes: [Vec<&[u8]>; 3] = [
+            luma.rows().collect(),
+            cb.rows().collect(),
+            cr.rows().collect(),
+        ];
+        for (plane, expected) in planes.iter().enumerate() {
             let rows = frame.rows(plane).unwrap();
             for (y, row) in rows.enumerate() {
-                let reference = &expected.samples::<u8>(plane, y)[..row.len()];
                 assert!(
-                    row == reference,
+                    *row == expected[y][..row.len()],
                     "{settings:?}, frame {i}, plane {plane}, row {y}"
                 );
             }
@@ -184,9 +193,10 @@ fn all_kinds_of_macroblocks_are_used() {
         settings.speed = 0;
         let mut encoder = Encoder::new(settings).unwrap();
         encode(&mut encoder, (0..9).map(|i| picture(320, 176, i, noise)));
-        for (number, view) in &encoder.results {
+        for (number, origin) in &encoder.results {
             let is_b = number % (i64::from(b_frames) + 1) > 0;
-            for mb in (0..220).map(|i| view.picture.macroblock(i)) {
+            let picture = &origin.reference.view.picture;
+            for mb in (0..220).map(|i| picture.macroblock(i)) {
                 let is_inter = mb.kind == Kind::Inter;
                 let is_divided = |block: usize| {
                     let vectors = &mb.vectors[0];
@@ -252,7 +262,7 @@ fn two_macroblocks_do_not_have_too_many_vectors() {
     settings.rate_control = RateControl::Quantizer(2);
     settings.b_frames = 1;
     let encoder = Encoder::new(settings.clone()).unwrap();
-    assert_eq!(encoder.headers.level.vectors_in_two(), 16);
+    assert_eq!(encoder.common.headers.level.vectors_in_two(), 16);
     check(&settings, (0..5).map(|i| picture(64, 48, i * i, 9)));
 }
 
@@ -266,7 +276,8 @@ fn noise_does_not_get_larger() {
     let images = || (0..5).map(|i| picture(64, 64, i, 127));
     for packet in encode(&mut encoder, images()) {
         assert!(packet.data.len() < 16 * 400 + 64);
-        let picture = &encoder.results[&packet.timestamp].picture;
+        let origin = &encoder.results[&packet.timestamp];
+        let picture = &origin.reference.view.picture;
         assert!((0..16).any(|i| picture.macroblock(i).kind == Kind::Pcm));
     }
     check(&settings, images());
@@ -321,7 +332,7 @@ fn streams_say_what_they_are() {
     let mut settings = Settings::new(1918, 1078);
     settings.frame_rate = Some((60000, 1001));
     let encoder = Encoder::new(settings).unwrap();
-    let sps = [&[0x67], &*encoder.headers.sps].concat();
+    let sps = [&[0x67], &*encoder.common.headers.sps].concat();
     let info = StreamInfo::from_nal(&sps).unwrap();
     assert_eq!((info.width(), info.height()), (1918, 1078));
     assert_eq!(info.frame_rate(), Some((60000, 1001)));
@@ -436,13 +447,13 @@ fn simple_profiles_only_have_simple_tools() {
         settings.cabac = cabac;
         let mut encoder = Encoder::new(settings).unwrap();
         let is_baseline = profile == Profile::Baseline;
-        let pps = &encoder.pps;
+        let pps = &encoder.common.pps;
         assert_eq!(pps.entropy_coding_mode_flag, cabac && !is_baseline);
         assert_eq!(pps.weighted_pred_flag, !is_baseline);
         assert_eq!(pps.weighted_bipred_idc, if is_baseline { 0 } else { 2 });
         assert_eq!(pps.transform_8x8_mode_flag, profile == Profile::High);
         let idc = [66, 77, 100][profile as usize];
-        assert_eq!(encoder.sps.profile_idc, idc);
+        assert_eq!(encoder.common.sps.profile_idc, idc);
         assert_eq!(encoder.config()[1], idc);
         let packets = encode(&mut encoder, (0..6).map(|i| picture(64, 48, i, 3)));
         let has_b_frames = packets.iter().any(|packet| packet.is_discardable);
@@ -700,8 +711,9 @@ fn new_scenes_start_with_key_frames() {
 
 #[test]
 fn packets_wait_for_the_lookahead() {
-    // Other threads get time for the next group of pictures.
-    for (threads, wait) in [(1, 9), (3, 9 + 4)] {
+    // With several threads, one group of pictures is planned in advance, and others are still at
+    // work: 3 and 8 more.
+    for (threads, wait) in [(1, 9), (3, 9 + 4 + 11)] {
         let mut settings = Settings::new(16, 16);
         settings.lookahead = 9;
         settings.b_frames = 3;
@@ -713,9 +725,10 @@ fn packets_wait_for_the_lookahead() {
             let image = Image::from_i420(&image, 16, 16).unwrap();
             encoder.encode(&image, number as i64).unwrap();
         }
-        assert_eq!(packets(&mut encoder).len(), 1);
+        let first = packets(&mut encoder).len();
+        assert!((1..=4).contains(&first), "{threads} and {first}");
         encoder.flush();
-        assert_eq!(packets(&mut encoder).len(), wait);
+        assert_eq!(packets(&mut encoder).len(), wait + 1 - first);
         // Nothing is left that could come twice.
         encoder.flush();
         assert_eq!(packets(&mut encoder).len(), 0);
@@ -788,7 +801,8 @@ fn no_thread_waits_for_one_that_failed() {
             settings.lookahead = 0;
             let mut encoder = Encoder::new(settings).unwrap();
             // Only some of the macroblocks need one of the others.
-            Arc::get_mut(&mut encoder.quantizers).unwrap().truncate(20);
+            let common = Arc::get_mut(&mut encoder.common).unwrap();
+            common.quantizers.truncate(20);
             let images = [picture(64, 160, number, 10)];
             let result = || encode(&mut encoder, images.into_iter());
             assert!(panic::catch_unwind(AssertUnwindSafe(result)).is_err());
@@ -971,6 +985,25 @@ fn other_settings_in_the_second_pass() {
     let mut encoder = Encoder::with_analysis(settings, &nothing).unwrap();
     encoder.flush();
     assert_eq!(encoder.encode(&image, 0), Err(EncodeError::OtherVideo));
+}
+
+/// Which groups of pictures there are depends on the speed, but the first pass is as quick as
+/// possible in all other ways.
+#[test]
+fn the_first_pass_plans_like_the_second() {
+    let roles = [2, 5].map(|speed| {
+        let mut settings = with_bit_rate(200_000);
+        settings.speed = speed;
+        let roles = first_pass(&settings, mixed_scenes()).roles();
+        let mut alone = Encoder::new(settings).unwrap();
+        for packet in encode(&mut alone, mixed_scenes()) {
+            let role = roles[packet.timestamp as usize];
+            assert_eq!(packet.is_key_frame, role == Role::Key);
+            assert_eq!(packet.is_discardable, role == Role::B);
+        }
+        roles
+    });
+    assert_ne!(roles[0], roles[1]);
 }
 
 #[test]

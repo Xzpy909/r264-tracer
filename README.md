@@ -243,8 +243,8 @@ maximum bit rate. For that it looks ahead to find new scenes, the parts that lat
 reuse, and how many B-frames in a row are good. Frames that others are predicted from lose
 most of their noise, so that noisy videos get much smaller. Errors in fine detail may be larger
 than others, because they are harder to see. In two passes, it reaches a bit rate with about the
-same quality everywhere. It uses all cores of the processor. The
-[milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
+same quality everywhere. It encodes several frames at once, one on each core of the processor.
+The [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
 
 There are six speeds to choose from. All but the fastest compare ways to code a macroblock by
 what they really cost, in errors and in bits, and choose the levels of the transform in the

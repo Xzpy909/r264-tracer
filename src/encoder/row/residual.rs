@@ -34,14 +34,9 @@ pub(super) fn put_dc(coefficients: &mut Values, dc: [i32; 4]) {
 /// bits, without any loss, and the standard does not allow more than 3200.
 const MANY_BITS: u32 = 2900;
 
-/// Whether a macroblock is likely to have that many bits. The cost of each level was found by
+/// About how many bits the levels of a macroblock have. The cost of each level was found by
 /// comparing with real sizes, from which the estimate is about 75 bits off.
-pub(super) fn is_too_large(coded: &Coded, has_cabac: bool) -> bool {
-    let counts = coded.macroblock.total_coeff.iter();
-    // Even the largest levels have less than 20 bits, and there are 24 more at most.
-    if counts.map(|&count| u32::from(count)).sum::<u32>() < MANY_BITS / 20 - 24 {
-        return false;
-    }
+fn bits_of_levels(coded: &Coded, has_cabac: bool) -> u32 {
     let levels = &coded.levels;
     let levels = (levels.luma.as_flattened().iter())
         .chain(levels.chroma_ac.as_flattened())
@@ -57,7 +52,27 @@ pub(super) fn is_too_large(coded: &Coded, has_cabac: bool) -> bool {
         true => 26 * count + 12 * doublings,
         false => 24 * count + 15 * doublings,
     };
-    eighths / 8 > MANY_BITS
+    eighths / 8
+}
+
+/// Whether a macroblock can have that many bits. Even the largest levels have less than 20,
+/// and there are 24 more levels at most than the sum of these counts.
+fn has_enough_levels(coded: &Coded, bits: u32) -> bool {
+    let counts = coded.macroblock.total_coeff.iter();
+    counts.map(|&count| u32::from(count)).sum::<u32>() >= bits / 20 - 24
+}
+
+/// Whether a macroblock is likely to be better stored as I_PCM.
+pub(super) fn is_too_large(coded: &Coded, has_cabac: bool) -> bool {
+    has_enough_levels(coded, MANY_BITS) && bits_of_levels(coded, has_cabac) > MANY_BITS
+}
+
+/// Whether a macroblock could have more bits than allowed with CABAC. The estimate is too low
+/// while contexts are not used to so many levels yet, but each of them only takes about 20 bits
+/// to adapt.
+pub(in crate::encoder) fn can_be_too_large(coded: &Coded) -> bool {
+    let bits = MANY_BITS / 4;
+    has_enough_levels(coded, bits) && bits_of_levels(coded, true) > bits
 }
 
 impl RowCoder<'_> {
@@ -112,7 +127,7 @@ impl RowCoder<'_> {
 
     /// Whether the 8x8 transform can be used with partitions like these.
     pub(super) fn has_8x8(&self, shape: Shape) -> bool {
-        self.input.has_8x8 && shape.allows_8x8()
+        self.input.has_8x8() && shape.allows_8x8()
     }
 
     /// Whether the 8x8 transform looks better for the luma of a macroblock. The prediction is
@@ -247,7 +262,11 @@ impl RowCoder<'_> {
             }
             mb.coded_dc |= u8::from(has_dc) << plane;
             let dc_levels = dc_levels.map(i32::from);
-            let dc = chroma_dc(&dc_levels, &self.input.scale.scale_4x4[0], self.qp[1]);
+            let dc = chroma_dc(
+                &dc_levels,
+                &self.input.common.scale.scale_4x4[0],
+                self.qp[1],
+            );
             put_dc(&mut coefficients, dc);
             let stride = self.picture.stride(plane);
             restore(&coefficients, false, &mut self.planes[plane][at..], stride);

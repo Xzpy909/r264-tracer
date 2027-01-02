@@ -1,10 +1,11 @@
 //! Weights for the prediction of P-frames from darker or brighter pictures, as in
 //! fades (clause 8.4.2.3).
 
+use std::sync::Arc;
+
 use super::cost::{Block, sad};
 use super::interpolated::Interpolated;
 use crate::inter::Weights;
-use crate::shared::View;
 use crate::slice::PredWeightTable;
 
 /// The most that `luma_log2_weight_denom` and its counterpart for chroma get here.
@@ -54,14 +55,16 @@ impl Brightness {
     }
 }
 
-/// Finds the weights for predicting a picture, which is given in whole macroblocks,
-/// from each of these. Most pictures get none.
-pub(super) fn choose_weights<'a>(
-    source: &[Vec<u8>; 3],
-    brightness: &Brightness,
-    references: impl Iterator<Item = (&'a View, &'a Brightness)>,
+/// An image in whole macroblocks.
+pub(super) type Graded = (Arc<[Vec<u8>; 3]>, Brightness);
+
+/// Finds the weights for predicting a picture from others. This compares the images that they
+/// are made from, whose luma has rows of `width` samples. Most pictures get none.
+pub(super) fn choose_weights(
+    (source, brightness): &Graded,
+    references: &[Graded],
+    width: usize,
 ) -> PredWeightTable {
-    let references: Vec<_> = references.collect();
     let denominators = [0..1, 1..3].map(|planes| {
         let contrasts = planes.flat_map(|plane| {
             (references.iter()).map(move |(_, other)| brightness.contrast(other, plane))
@@ -70,7 +73,7 @@ pub(super) fn choose_weights<'a>(
         let fits = |denominator: &u8| most * f64::from(1 << denominator) < 127.5;
         (0..=LARGEST_DENOMINATOR).rev().find(fits).unwrap_or(0)
     });
-    let weights = references.iter().map(|(view, other)| {
+    let weights = references.iter().map(|(image, other)| {
         let mut weights = [0, 1, 2]
             .map(|plane| brightness.weight(other, plane, denominators[usize::from(plane > 0)]));
         let (luma, chroma) = weights.split_at_mut(1);
@@ -84,9 +87,10 @@ pub(super) fn choose_weights<'a>(
             let (mut with, mut without) = (0, 0);
             for (i, &mut weight) in weights.iter_mut().enumerate() {
                 let plane = first + i;
+                let stride = if plane == 0 { width } else { width / 2 };
                 let rows = || {
-                    let source = source[plane].chunks_exact(view.stride(plane));
-                    source.zip(view.samples(plane, 0).chunks_exact(view.stride(plane)))
+                    let source = source[plane].chunks_exact(stride);
+                    source.zip(image[plane].chunks_exact(stride))
                 };
                 without += difference(rows(), none, denominator);
                 with += difference(rows(), weight, denominator);

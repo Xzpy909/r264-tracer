@@ -133,7 +133,7 @@ impl RowCoder<'_> {
                 y: vector.y.saturating_mul(2),
             })
         };
-        let most = self.input.effort.references[usize::from(self.is_b())];
+        let most = self.input.effort().references[usize::from(self.is_b())];
         let whole = Candidates {
             indices: [0, 1].map(|list| (0..self.input.references[list].len().min(most)).collect()),
             starts: [hint(0).or(before), hint(1)],
@@ -177,7 +177,7 @@ impl RowCoder<'_> {
         }
         ways.push(whole);
 
-        for &shape in self.input.effort.shapes {
+        for &shape in self.input.effort().shapes {
             let (parts, shape_of) = match shape {
                 3 => (
                     [0, 1, 2, 3].map(Partition::of_8x8).to_vec(),
@@ -209,11 +209,11 @@ impl RowCoder<'_> {
                 }
                 cost += part_cost;
                 mark_done(&mut done, part);
-                if cost >= self.input.effort.most(lowest) {
+                if cost >= self.input.effort().most(lowest) {
                     break;
                 }
             }
-            if cost < self.input.effort.most(lowest) {
+            if cost < self.input.effort().most(lowest) {
                 lowest = lowest.min(cost);
                 ways.push(Way {
                     macroblock: mb,
@@ -222,8 +222,8 @@ impl RowCoder<'_> {
                 });
             }
         }
-        if !self.is_b() && self.input.effort.divides {
-            let most = self.input.effort.most(lowest);
+        if !self.is_b() && self.input.effort().divides {
+            let most = self.input.effort().most(lowest);
             let mut all = ways.iter();
             let small = all.find(|way| matches!(way.shape, Shape::Small(_)) && way.cost <= most);
             let small = small.map(|way| way.macroblock.clone());
@@ -239,7 +239,7 @@ impl RowCoder<'_> {
         let mut shapes = [0; 4];
         let mut done = 0;
         // One has to be left for each block after this one.
-        let allowed = self.input.level.vectors_in_two() - self.vectors_before;
+        let allowed = self.input.level().vectors_in_two() - self.vectors_before;
         let mut allowed = allowed.min(MOST_VECTORS) - 3;
         for (i, chosen) in shapes.iter_mut().enumerate() {
             let block = Partition::of_8x8(i);
@@ -312,13 +312,13 @@ impl RowCoder<'_> {
                 &self.input.references[list][index].margins.luma,
                 area,
                 lambda,
-                self.input.level.vertical_range,
+                self.input.level().vertical_range,
                 predicted,
             );
             search.list = list;
             search
         };
-        let method = match self.input.effort.searches_thoroughly {
+        let method = match self.input.effort().searches_thoroughly {
             true => Method::Thorough,
             false => Method::Quick,
         };
@@ -358,7 +358,7 @@ impl RowCoder<'_> {
             let weights = self.input.weights([first.0 as i8, second.0 as i8], 0);
             let mut cost = u32::MAX;
             // One list after the other gets better while the other one stays.
-            for round in 0..self.input.effort.both_rounds {
+            for round in 0..self.input.effort().both_rounds {
                 let list = (round + 1) % 2;
                 let mut other = [0; 256];
                 let (index, vector) = both[1 - list];

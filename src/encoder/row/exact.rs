@@ -152,7 +152,7 @@ impl RowCoder<'_> {
             picture: &self.picture,
             neighbours,
             slice_type: self.input.context.slice_type,
-            has_8x8: self.input.has_8x8,
+            has_8x8: self.input.has_8x8(),
             references: [0, 1].map(|list| self.input.references[list].len()),
             last_qp: self.last_qp,
             last_qp_changed: false,
@@ -165,7 +165,7 @@ impl RowCoder<'_> {
 
     /// How far some samples are off: the sum of the squares, where fine detail can count less.
     fn errors(&self, source: Block, decoded: Block, size: (usize, usize)) -> f32 {
-        match self.input.weighs_detail {
+        match self.input.common.settings.weighs_detail() {
             true => visible_squares(source, decoded, size),
             false => squares(source, decoded, size) as f32,
         }
@@ -228,7 +228,7 @@ impl RowCoder<'_> {
         let mut ways = self.choose_motion(&place, expected);
         ways.sort_by_key(|way| way.cost);
         let lowest = ways[0].cost;
-        ways.retain(|way| way.cost <= self.input.effort.most(lowest));
+        ways.retain(|way| way.cost <= self.input.effort().most(lowest));
         for way in ways {
             self.try_inter(all, way.macroblock, way.shape, None, quantizers);
         }
@@ -331,7 +331,7 @@ impl RowCoder<'_> {
                         x: vector.x + x,
                         y: vector.y + y,
                     };
-                    let range = self.input.level.vertical_range * 4;
+                    let range = self.input.level().vertical_range * 4;
                     if !(-range..range).contains(&vector.y) || !(-8192..8192).contains(&vector.x) {
                         continue;
                     }
@@ -353,7 +353,7 @@ impl RowCoder<'_> {
         let address = all.address;
         let usable = Usable::new(all.neighbours, |_| true);
         let (mode, cost) = self.predict_16x16(address, &usable);
-        if cost > self.input.effort.most_intra(lowest) {
+        if cost > self.input.effort().most_intra(lowest) {
             return;
         }
         // Chroma is the same for all of them.
@@ -370,8 +370,8 @@ impl RowCoder<'_> {
         let is_i = self.input.context.slice_type == SliceType::I;
         for kind in [Kind::Intra8x8, Kind::Intra4x4] {
             let is_tried = match kind {
-                Kind::Intra8x8 => self.input.has_8x8,
-                _ => is_i || self.input.effort.has_intra_4x4,
+                Kind::Intra8x8 => self.input.has_8x8(),
+                _ => is_i || self.input.effort().has_intra_4x4,
             };
             if !is_tried {
                 continue;

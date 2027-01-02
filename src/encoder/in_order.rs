@@ -2,7 +2,6 @@
 //! threads at any time.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Something that changes with each item. The items have numbers, and have to come in that
@@ -10,35 +9,20 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub(super) struct InOrder<S, T>(Mutex<Progress<S, T>>);
 
 struct Progress<S, T> {
-    /// `None` while a thread is at work with it, if that has failed, and at the end.
+    /// `None` while a thread is at work with it, and if that has failed.
     state: Option<S>,
     /// The number of the next item.
     next: usize,
     /// Those that are there already.
     items: BTreeMap<usize, T>,
-    /// How many items there are going to be, and who gets the state then.
-    end: Option<(usize, Sender<S>)>,
 }
 
 impl<S, T> InOrder<S, T> {
-    /// For any number of items.
-    pub fn endless(state: S) -> InOrder<S, T> {
-        InOrder::with(state, None)
-    }
-
-    /// The receiver gets the state after this number of items. It gets an error if all others
-    /// are gone before that.
-    pub fn new(state: S, count: usize) -> (InOrder<S, T>, Receiver<S>) {
-        let (sender, receiver) = mpsc::channel();
-        (InOrder::with(state, Some((count, sender))), receiver)
-    }
-
-    fn with(state: S, end: Option<(usize, Sender<S>)>) -> InOrder<S, T> {
+    pub fn new(state: S) -> InOrder<S, T> {
         InOrder(Mutex::new(Progress {
             state: Some(state),
             next: 0,
             items: BTreeMap::new(),
-            end,
         }))
     }
 
@@ -60,13 +44,7 @@ impl<S, T> InOrder<S, T> {
             work(&mut state, item);
             progress = self.lock();
         }
-        match &progress.end {
-            Some((count, receiver)) if *count == progress.next => {
-                // If nobody waits for it any more, something has failed.
-                let _ = receiver.send(state);
-            }
-            _ => progress.state = Some(state),
-        }
+        progress.state = Some(state);
     }
 
     /// Nobody works while holding the lock, so a panic does no harm to what is in it.
@@ -80,13 +58,14 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::thread;
 
     #[test]
     fn items_of_several_threads_come_in_order() {
         const COUNT: usize = 1000;
-        let (steps, end) = InOrder::new(Vec::new(), COUNT);
-        let shared = Arc::new((steps, AtomicUsize::new(0)));
+        let (sender, results) = mpsc::channel();
+        let shared = Arc::new((InOrder::new(sender), AtomicUsize::new(0)));
         for _ in 0..4 {
             let shared = shared.clone();
             thread::spawn(move || {
@@ -97,26 +76,27 @@ mod tests {
                     if number >= COUNT {
                         return;
                     }
-                    steps.add(number, number * number, |all, item| all.push(item));
+                    steps.add(number, number * number, |sender, item| {
+                        sender.send(item).unwrap();
+                    });
                 }
             });
         }
-        let all = end.recv().unwrap();
-        assert!(all.into_iter().eq((0..COUNT).map(|i| i * i)));
+        drop(shared);
+        assert!(results.into_iter().eq((0..COUNT).map(|i| i * i)));
     }
 
-    /// Whoever waits for the result notices.
+    /// Whoever waits for results notices.
     #[test]
     fn nothing_is_left_after_a_panic() {
-        let (steps, end) = InOrder::new((), 2);
-        let steps = Arc::new(steps);
+        let (sender, results) = mpsc::channel::<()>();
+        let steps = Arc::new(InOrder::new(sender));
         let other = steps.clone();
         let thread = thread::spawn(move || {
             other.add(0, (), |_, ()| std::panic::resume_unwind(Box::new(())));
         });
         assert!(thread.join().is_err());
         steps.add(1, (), |_, ()| ());
-        drop(steps);
-        assert!(end.recv().is_err());
+        assert!(results.recv().is_err());
     }
 }

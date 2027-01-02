@@ -1,5 +1,4 @@
-//! Chooses how to code the macroblocks of a row. Several threads can do that with rows
-//! of the same picture, as long as each stays a little ahead of the one below.
+//! Chooses how to code the macroblocks of a picture, one row after the other.
 
 mod exact;
 mod intra;
@@ -7,17 +6,16 @@ mod motion;
 mod residual;
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
 
 use super::cost::{Block, Lambda, satd, satd_8x8};
 use super::count::BitCounter;
 use super::effort::Effort;
-use super::finish::Margins;
 use super::headers::Level;
+use super::interpolated::Margins;
 use super::lookahead::Hints;
-use super::quantize::Quantizer;
 use super::syntax::{Coded, Shape, follow_qp};
 use super::trellis::AllPrices;
+use super::{Common, Profile};
 use crate::dpb::{OrderCount, Reference};
 use crate::inter::{Area, MotionVector};
 use crate::macroblock::slice_contexts;
@@ -26,13 +24,12 @@ use crate::neighbours::{Neighbours, Usable};
 use crate::picture::{Kind, Macroblock, Picture};
 use crate::recovery::Trust;
 use crate::sample::Planes;
-use crate::scaling::LevelScale;
 use crate::slice::{SliceHeader, SliceType};
 use crate::slice_context::SliceContext;
-use crate::sps::Sps;
 use crate::transform::chroma_qp;
 use motion::Place;
 use residual::Quantizers;
+pub(super) use residual::can_be_too_large;
 
 /// How many vectors a macroblock may have. Then there are always enough left for four
 /// blocks in the next one.
@@ -48,10 +45,8 @@ pub(super) struct Origin {
 
 /// What it takes to choose how to code a picture, which is a single slice.
 pub(super) struct Input {
-    /// How many rows of macroblocks it has.
-    pub rows: usize,
-    /// What the decoder makes of the headers, but for a picture of two rows.
-    pub sps: Arc<Sps>,
+    pub common: Arc<Common>,
+    /// What the decoder makes of the headers.
     pub header: SliceHeader,
     pub started: (OrderCount, Trust),
     /// Y, Cb and Cr in whole macroblocks.
@@ -60,61 +55,29 @@ pub(super) struct Input {
     /// The reference lists. Slices that do not use them have empty ones.
     pub references: [Vec<Origin>; 2],
     /// The quantizer of each macroblock.
-    pub qps: Arc<[u8]>,
-    /// See [`all_quantizers`](super::quantize::all_quantizers).
-    pub quantizers: Arc<Vec<[Quantizer; 2]>>,
-    /// What the decoder multiplies levels with.
-    pub scale: Arc<LevelScale>,
-    /// See [`Settings::frequency_weighting`](super::Settings::frequency_weighting).
-    pub weighs_detail: bool,
-    pub level: Level,
-    /// Whether the profile has the 8x8 transform.
-    pub has_8x8: bool,
-    pub has_cabac: bool,
-    pub effort: Effort,
+    pub qps: Vec<u8>,
     /// From the nearest picture of each list.
     pub hints: Hints,
-    /// The macroblocks that have to be I_PCM, because they are too large otherwise.
-    pub raw: Vec<usize>,
 }
 
 impl Input {
     /// An empty picture with room for two rows of macroblocks.
     pub fn two_rows(&self) -> Picture {
-        Picture::new(self.sps.clone(), self.header.clone(), self.started, false)
+        let sps = self.common.sps_of_two_rows.clone();
+        Picture::new(sps, self.header.clone(), self.started, false)
     }
-}
 
-/// What the row below needs of a macroblock.
-pub(super) struct Bottom {
-    macroblock: Macroblock,
-    /// The last line of its samples before deblocking. Chroma has half as many.
-    samples: [[u8; 16]; 3],
-    /// Where the row below starts to count bits. Only the second macroblock has this, like
-    /// when newer standards code rows side by side.
-    counter: Option<Box<BitCounter>>,
-}
+    /// Whether the profile has the 8x8 transform.
+    pub fn has_8x8(&self) -> bool {
+        self.common.settings.profile == Profile::High
+    }
 
-/// A row to code, and the connections to those above and below. The first one and the last
-/// one only have one.
-pub(super) struct Task {
-    pub number: usize,
-    pub above: Option<Receiver<Bottom>>,
-    pub below: Option<Sender<Bottom>>,
-}
+    pub fn effort(&self) -> &Effort {
+        &self.common.effort
+    }
 
-/// A row with all decisions made.
-pub(super) struct Row {
-    pub coded: Vec<Coded>,
-    /// The samples before deblocking, after the place of the row above.
-    planes: [Vec<u8>; 3],
-}
-
-impl Row {
-    /// The samples of a plane.
-    pub fn samples(&self, plane: usize) -> &[u8] {
-        let plane = &self.planes[plane];
-        &plane[plane.len() / 2..]
+    pub fn level(&self) -> &Level {
+        &self.common.headers.level
     }
 }
 
@@ -132,12 +95,16 @@ pub(super) struct RowCoder<'a> {
     qp: [u8; 2],
     /// How many motion vectors the last macroblock of a P slice has.
     vectors_before: usize,
-    /// Knows the contexts after the last macroblock, roughly. Those of the real encoder are
-    /// not known before the rows above are complete. This is only used if levels are chosen
-    /// by what they cost, and so are the next two.
+    /// Knows the contexts after the last macroblock, roughly. This is only used if levels are
+    /// chosen by what they cost, and so are the next ones.
     counter: BitCounter,
     /// The quantizer of the last macroblock.
     last_qp: i8,
+    /// Both before it.
+    before: (BitCounter, i8),
+    /// Where the next row starts to count bits, like when newer standards code rows side by
+    /// side.
+    counter_below: Option<BitCounter>,
     /// What levels cost in the current macroblock.
     prices: Option<Box<AllPrices>>,
 }
@@ -148,6 +115,7 @@ impl<'a> RowCoder<'a> {
         let Planes::Eight(planes) = &mut picture.planes else {
             unreachable!("the encoder only makes 8-bit pictures");
         };
+        let counter = BitCounter::new(&slice_contexts(&input.header));
         RowCoder {
             planes: std::mem::take(planes),
             input,
@@ -155,77 +123,39 @@ impl<'a> RowCoder<'a> {
             row: 0,
             qp: [0; 2],
             vectors_before: 0,
-            counter: BitCounter::new(&slice_contexts(&input.header)),
+            before: (counter.clone(), 0),
+            counter_below: None,
+            counter,
             last_qp: 0,
             prices: None,
         }
     }
 
-    /// Codes a row. Returns `None` if the thread with the row above has failed.
-    pub fn run(&mut self, task: Task) -> Option<Row> {
+    /// Goes to the start of a row, which has to be the next one.
+    pub fn start_row(&mut self, row: usize) {
         let width = self.picture.width_in_mbs;
-        self.row = task.number;
-        // How many the last macroblock of the row above has is not known yet.
-        self.vectors_before = if self.row > 0 { MOST_VECTORS } else { 0 };
-        self.last_qp = self.input.qps[self.row * width] as i8;
-        let mut coded = Vec::with_capacity(width);
-        let mut known = 0;
-        for x in 0..width {
-            if let Some(above) = &task.above {
-                // The one to the right matters as well.
-                while known < (x + 2).min(width) {
-                    self.put_above(known, above.recv().ok()?);
-                    known += 1;
-                }
-            }
-            coded.push(self.macroblock(width + x));
-            if let Some(below) = &task.below {
-                // If that thread has failed, others notice as well.
-                let _ = below.send(self.bottom(width + x));
-            }
+        self.row = row;
+        self.last_qp = self.input.qps[row * width] as i8;
+        if row == 0 {
+            return;
         }
-        let planes = [0, 1, 2].map(|plane| vec![0; self.planes[plane].len()]);
-        Some(Row {
-            coded,
-            planes: std::mem::replace(&mut self.planes, planes),
-        })
-    }
-
-    /// Takes over a macroblock of the row above.
-    fn put_above(&mut self, x: usize, bottom: Bottom) {
-        for (plane, samples) in bottom.samples.iter().enumerate() {
-            let (at, width) = self.last_line(x, plane);
-            self.planes[plane][at..at + width].copy_from_slice(&samples[..width]);
+        self.vectors_before = MOST_VECTORS;
+        if let Some(counter) = self.counter_below.take() {
+            self.counter = counter;
         }
-        self.picture.macroblocks[x] = bottom.macroblock;
-        if let Some(counter) = bottom.counter {
-            self.counter = *counter;
+        let (above, below) = self.picture.macroblocks.split_at_mut(width);
+        above.swap_with_slice(below);
+        for (plane, samples) in self.planes.iter_mut().enumerate() {
+            let end = samples.len();
+            let stride = self.picture.stride(plane);
+            samples.copy_within(end - stride.., end / 2 - stride);
         }
     }
 
-    /// The same for the row below.
-    fn bottom(&self, address: usize) -> Bottom {
-        let samples = [0, 1, 2].map(|plane| {
-            let (at, width) = self.last_line(address, plane);
-            let mut samples = [0; 16];
-            samples[..width].copy_from_slice(&self.planes[plane][at..at + width]);
-            samples
-        });
-        let width = self.picture.width_in_mbs;
-        let is_second = address % width == 1.min(width - 1);
-        let has_counter = self.input.effort.exact.is_some() && is_second;
-        Bottom {
-            macroblock: self.picture.macroblocks[address].clone(),
-            samples,
-            counter: has_counter.then(|| Box::new(self.counter.clone())),
-        }
-    }
-
-    /// Where the last line of a macroblock starts in a plane, and how long it is.
-    fn last_line(&self, address: usize, plane: usize) -> (usize, usize) {
-        let (at, stride) = self.picture.origin(address, plane);
-        let (width, height) = self.picture.format.macroblock_size(plane);
-        (at + (height - 1) * stride, width)
+    /// The samples of a plane in the current row, before deblocking.
+    pub fn row(&self, plane: usize) -> &[u8] {
+        let plane = &self.planes[plane];
+        &plane[plane.len() / 2..]
     }
 
     /// The address in the whole picture of a macroblock in the row.
@@ -233,39 +163,63 @@ impl<'a> RowCoder<'a> {
         self.row * self.picture.width_in_mbs + address % self.picture.width_in_mbs
     }
 
-    /// Codes a macroblock and adds it to the picture. Here and below, addresses are those
-    /// in the two rows.
-    fn macroblock(&mut self, address: usize) -> Coded {
-        let whole_address = self.whole_address(address);
-        let qp = self.input.qps[whole_address];
+    /// Codes the next macroblock of the row.
+    pub fn macroblock(&mut self, x: usize) -> Coded {
+        // Here and below, addresses are those in the two rows.
+        let address = self.picture.width_in_mbs + x;
+        let qp = self.input.qps[self.whole_address(address)];
         self.qp = [qp, chroma_qp(qp as i8, 0, 8) as u8];
-        let [luma, chroma] = self.qp.map(|qp| &self.input.quantizers[usize::from(qp)]);
+        let [luma, chroma] = self
+            .qp
+            .map(|qp| &self.input.common.quantizers[usize::from(qp)]);
         let quantizers = [0, 1].map(|i| Quantizers {
             luma: &luma[i],
             chroma: &chroma[i],
         });
-        let mut coded = match self.input.effort.exact {
+        let coded = match self.input.effort().exact {
             Some(exact) => self.choose_exactly(address, quantizers, exact),
             None => self.choose(address, quantizers),
         };
-        if self.input.raw.contains(&whole_address)
-            || residual::is_too_large(&coded, self.input.has_cabac)
-        {
-            coded = Coded::new(self.pcm(address), Shape::Large(0));
+        if residual::is_too_large(&coded, self.input.common.headers.has_cabac) {
+            return self.stored(x);
         }
         let vectors = match coded.macroblock.kind {
             Kind::Inter if !self.is_b() => coded.shape.partitions().count(),
             Kind::Skipped => 1,
             _ => 0,
         };
-        let allowed = self.input.level.vectors_in_two() - self.vectors_before;
+        let allowed = self.input.level().vectors_in_two() - self.vectors_before;
         debug_assert!(vectors <= allowed.min(MOST_VECTORS));
         self.vectors_before = vectors;
-        self.picture.macroblocks[address] = match self.input.effort.exact {
-            Some(_) => self.count_all(address, &coded),
+        self.add(address, &coded);
+        coded
+    }
+
+    /// Takes the samples of a macroblock as they are, without any loss.
+    fn stored(&mut self, x: usize) -> Coded {
+        let address = self.picture.width_in_mbs + x;
+        let coded = Coded::new(self.pcm(address), Shape::Large(0));
+        self.vectors_before = 0;
+        self.add(address, &coded);
+        coded
+    }
+
+    /// The same in place of the last macroblock, which turned out too large.
+    pub fn stored_instead(&mut self, x: usize) -> Coded {
+        (self.counter, self.last_qp) = self.before.clone();
+        self.stored(x)
+    }
+
+    /// Adds a macroblock to the picture.
+    fn add(&mut self, address: usize, coded: &Coded) {
+        self.picture.macroblocks[address] = match self.input.effort().exact {
+            Some(_) => self.count_all(address, coded),
             None => coded.macroblock.clone(),
         };
-        coded
+        let width = self.picture.width_in_mbs;
+        if self.input.effort().exact.is_some() && address == width + 1.min(width - 1) {
+            self.counter_below = Some(self.counter.clone());
+        }
     }
 
     /// Goes on with the contexts after a macroblock. Returns it with what those after it need
@@ -275,7 +229,7 @@ impl<'a> RowCoder<'a> {
         let mut mb = coded.macroblock.clone();
         let mut last_qp = self.last_qp;
         follow_qp(&mut mb, &mut last_qp);
-        self.counter = self.count(&neighbours, |writer| {
+        let counter = self.count(&neighbours, |writer| {
             writer.skip_flag(mb.kind == Kind::Skipped);
             match mb.kind {
                 Kind::Skipped => (),
@@ -283,7 +237,10 @@ impl<'a> RowCoder<'a> {
                 _ => writer.macroblock(&mut mb, coded),
             }
         });
-        self.last_qp = last_qp;
+        self.before = (
+            std::mem::replace(&mut self.counter, counter),
+            std::mem::replace(&mut self.last_qp, last_qp),
+        );
         mb
     }
 

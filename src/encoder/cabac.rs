@@ -118,7 +118,34 @@ pub(super) struct CabacEncoder {
     full_bytes: usize,
 }
 
+/// A place to go back to.
+pub(super) struct Mark {
+    /// How many bytes there are. They do not change any more.
+    len: usize,
+    /// All but the bytes.
+    encoder: CabacEncoder,
+}
+
 impl CabacEncoder {
+    pub fn mark(&self) -> Mark {
+        Mark {
+            len: self.bytes.len(),
+            encoder: CabacEncoder {
+                bytes: Vec::new(),
+                ..*self
+            },
+        }
+    }
+
+    pub fn go_back(&mut self, mark: Mark) {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.truncate(mark.len);
+        *self = CabacEncoder {
+            bytes,
+            ..mark.encoder
+        };
+    }
+
     /// Continues after `bytes`.
     pub fn new(bytes: Vec<u8>, contexts: Contexts) -> CabacEncoder {
         CabacEncoder {

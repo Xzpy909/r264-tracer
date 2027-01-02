@@ -11,6 +11,10 @@
     `Settings::frequency_weighting` and `--frequency-weighting false` turn that off
   - In calm scenes there are up to 7 B-frames in a row in place of 3. The faster speeds take up to
     20% longer for that
+- The encoder can keep many more cores busy. Each thread encodes a frame of its own now, in place of
+  several for each frame, and the search for motion in the lookahead uses all of them as well. The
+  stream still does not depend on the number of threads. With more than one, packets come later than
+  before, and the encoder takes more memory. `Settings::threads` tells how much
 
 ## 0.1.0 "Sunrise" (2027-01-02)
 

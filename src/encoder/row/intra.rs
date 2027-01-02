@@ -65,7 +65,7 @@ impl RowCoder<'_> {
     ) -> Option<Coded> {
         let (at, stride) = self.picture.origin(address, 0);
         let mut best_mode = self.predict_16x16(address, usable);
-        if best_mode.1 > self.input.effort.most_intra(limit) {
+        if best_mode.1 > self.input.effort().most_intra(limit) {
             return None;
         }
         let is_i = self.input.context.slice_type == SliceType::I;
@@ -75,8 +75,8 @@ impl RowCoder<'_> {
         let mut best = None;
         let mut best_cost = limit.min(best_mode.1);
         let kinds = [Kind::Intra8x8, Kind::Intra4x4];
-        for &kind in &kinds[usize::from(!self.input.has_8x8)..] {
-            if kind == Kind::Intra4x4 && !is_i && !self.input.effort.has_intra_4x4 {
+        for &kind in &kinds[usize::from(!self.input.has_8x8())..] {
+            if kind == Kind::Intra4x4 && !is_i && !self.input.effort().has_intra_4x4 {
                 continue;
             }
             let blocks = self.small_intra(address, neighbours, usable, quantizers, kind, best_cost);
@@ -311,7 +311,7 @@ impl RowCoder<'_> {
         let dc = luma_dc(
             &levels.luma_dc.map(i32::from),
             Scan::new(false),
-            &self.input.scale.scale_4x4[0],
+            &self.input.common.scale.scale_4x4[0],
             self.qp[0],
         );
         for (i, coefficients) in coefficients.iter_mut().enumerate() {
