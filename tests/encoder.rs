@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{decode, raw};
-use r264_tracer::encoder::{Encoder, Image, RateControl, Settings};
+use r264_tracer::encoder::{Encoder, Image, Profile, RateControl, Settings};
 
 /// Size, and a source for FFmpeg.
 const SOURCES: [((usize, usize), &str); 6] = [
@@ -71,6 +71,14 @@ fn ffmpeg_decodes_the_same() {
             settings.key_frame_interval = 14;
             // 0 to 7, and different ones for each source.
             settings.b_frames = ((usize::from(quantizer) + width / 16) % 8) as u8;
+            // Each source has all of these.
+            (settings.profile, settings.cabac) = match quantizer % 5 {
+                0 => (Profile::Baseline, false),
+                1 => (Profile::Main, true),
+                2 => (Profile::High, false),
+                3 => (Profile::Main, false),
+                _ => (Profile::High, true),
+            };
             let mut encoder = Encoder::new(settings).unwrap();
             let mut stream = Vec::new();
             for image in video.chunks_exact(size) {

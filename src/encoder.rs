@@ -1,10 +1,14 @@
 //! An H.264 encoder. **Unfinished**: only there with the Cargo feature
 //! `unstable-encoder`, and anything here can change in any release.
 //!
-//! It makes streams of the High profile from progressive 8-bit 4:2:0 video: key
-//! frames, P-frames and B-frames, each a single slice. [`RateControl`] sets their
-//! quality or the bit rate. Every key frame is an IDR picture with parameter sets
-//! before it, so that decoding can start there.
+//! It makes streams of the High profile or a simpler one from progressive 8-bit 4:2:0
+//! video: key frames, P-frames and B-frames, each a single slice. [`RateControl`] sets
+//! their quality or the bit rate. Every key frame is an IDR picture, so that decoding can
+//! start there.
+//!
+//! The stream can be stored as it is, see [`StreamFormat::StartCodes`]. This module does
+//! not write other files, but has what programs for MP4 and MKV need:
+//! [`StreamFormat::Lengths`], [`Encoder::config`] and the times in [`Packet`].
 //!
 //! ```no_run
 //! use r264_tracer::encoder::{Encoder, Image, Settings};
@@ -33,6 +37,7 @@
 
 mod bits;
 mod cabac;
+mod cavlc;
 mod cost;
 mod headers;
 mod lookahead;
@@ -60,14 +65,16 @@ use crate::scaling::LevelScale;
 use crate::shared::{SharedPicture, View};
 use crate::slice::SliceHeader;
 use crate::slice_context::SliceContext;
-use crate::sps::Sps;
+use crate::sps::{ColourDescription, Sps};
 use bits::write_nal;
 use cabac::CabacEncoder;
-use headers::{Headers, SliceKind, SliceStart};
+use cavlc::CavlcEncoder;
+use headers::{Headers, PPS_HEADER, SPS_HEADER, SliceKind, SliceStart};
 use lookahead::{Lookahead, Plan, Role};
 use macroblock::PictureCoder;
 use quantize::{Quantizer, all_quantizers};
 use rate::{Expected, Rate};
+use syntax::Entropy;
 use weights::{Brightness, choose_weights};
 
 /// How much finer the quantizer of key frames is. All frames after them gain from
@@ -155,6 +162,32 @@ pub struct MaxBitrate {
     pub buffer: u32,
 }
 
+/// Which tools of the standard the encoder can use. Players have to know them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Profile {
+    /// For the simplest players (Constrained Baseline). There are no B-frames, no CABAC
+    /// and no weights for fades, whatever the other settings say. Files get much
+    /// larger.
+    Baseline,
+    /// Everything but the 8x8 transform. Only old players need this.
+    Main,
+    /// What nearly all players can show.
+    High,
+}
+
+/// How [`Packet::data`] is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StreamFormat {
+    /// Each NAL unit has a start code, and parameter sets come before each key frame
+    /// (Annex B). The data of all packets in a row is a complete `.h264` file.
+    StartCodes,
+    /// Each NAL unit comes after its length in four bytes. Parameter sets are only in
+    /// [`Encoder::config`]. MP4 (as `avc1`) and MKV need this.
+    Lengths,
+}
+
 /// What to encode and how.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -166,6 +199,20 @@ pub struct Settings {
     /// Frames in a number of seconds, such as (30000, 1001) for 29.97 per second.
     /// The stream then says so, and decoders can tell whether they are fast enough.
     pub frame_rate: Option<(u32, u32)>,
+    /// Width and height of a sample if they are not the same, such as (64, 45) for a
+    /// widescreen DVD with 720x576. `None` says nothing about it.
+    pub sample_aspect_ratio: Option<(u16, u16)>,
+    /// Which colours the samples stand for. Without it, players guess from the size.
+    pub colour_description: Option<ColourDescription>,
+    /// Whether samples use all values from 0 to 255. Usually black is 16 and white is 235.
+    pub is_full_range: bool,
+    /// For a file of its own, or for MP4 and MKV.
+    pub stream_format: StreamFormat,
+    /// What players have to know.
+    pub profile: Profile,
+    /// Whether to use arithmetic coding (CABAC). Without it (CAVLC), files are larger, but
+    /// simple players have less work.
+    pub cabac: bool,
     /// Quality or bit rate.
     pub rate_control: RateControl,
     /// Needs [`Settings::frame_rate`], and goes with any [`RateControl`].
@@ -198,6 +245,12 @@ impl Settings {
             width,
             height,
             frame_rate: None,
+            sample_aspect_ratio: None,
+            colour_description: None,
+            is_full_range: false,
+            stream_format: StreamFormat::StartCodes,
+            profile: Profile::High,
+            cabac: true,
             rate_control: RateControl::Quality(23.0),
             max_bitrate: None,
             lookahead: 40,
@@ -218,6 +271,14 @@ impl Settings {
             if frames == 0 || seconds == 0 || frames > u32::MAX / 2 {
                 return Err(EncodeError::InvalidSetting("frame_rate"));
             }
+        }
+        if matches!(self.sample_aspect_ratio, Some((0, _) | (_, 0))) {
+            return Err(EncodeError::InvalidSetting("sample_aspect_ratio"));
+        }
+        // 0 stands for RGB, which needs 4:4:4.
+        let colours = self.colour_description;
+        if colours.is_some_and(|colours| colours.matrix_coefficients == 0) {
+            return Err(EncodeError::InvalidSetting("colour_description"));
         }
         let (is_valid, needs_frame_rate) = match self.rate_control {
             RateControl::Quantizer(quantizer) => (quantizer <= 51, false),
@@ -307,13 +368,59 @@ impl<'a> Image<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Packet {
-    /// NAL units with start codes (Annex B). Those of all packets in a row are a
-    /// complete stream.
+    /// NAL units, see [`StreamFormat`].
     pub data: Vec<u8>,
     /// What came with the image.
     pub timestamp: i64,
+    /// When to decode it, which files have to tell if there are B-frames. It is never
+    /// after `timestamp` and always after that of the packet before, as long as the
+    /// timestamps of the images increase. That of the first packets is below the
+    /// timestamp of the first image.
+    pub decoding_timestamp: i64,
     /// Whether decoding can start here.
     pub is_key_frame: bool,
+    /// Whether no other frame needs this one, so that slow players can skip it.
+    pub is_discardable: bool,
+}
+
+/// Finds out when to decode each packet.
+#[derive(Default)]
+struct DecodingTimes {
+    /// The timestamps of images that did not serve for this yet.
+    timestamps: VecDeque<i64>,
+    /// The time for the next packet before the first image, and how far they are apart.
+    early: Option<(i64, i64)>,
+    /// How many packets there were, up to the number of those.
+    count: u32,
+}
+
+impl DecodingTimes {
+    /// `reordered` is how many frames can come before one that is shown before them.
+    /// There has to be an image for each packet.
+    fn next(&mut self, reordered: u32) -> i64 {
+        if self.count == reordered {
+            return self.timestamps.pop_front().unwrap_or(0);
+        }
+        // The times are those of the images, but later by that many packets. Those before
+        // them go on in the same way.
+        let (time, step) = self.early.unwrap_or_else(|| {
+            let last = self.timestamps.len().saturating_sub(1);
+            let last = last.min(reordered as usize);
+            let [first, last] =
+                [0, last].map(|i| (self.timestamps.get(i).copied().unwrap_or(0), i));
+            let step = last.0.saturating_sub(first.0) / (last.1 as i64).max(1);
+            let step = step.max(1);
+            (
+                first
+                    .0
+                    .saturating_sub(step.saturating_mul(reordered.into())),
+                step,
+            )
+        });
+        self.early = Some((time.saturating_add(step), step));
+        self.count += 1;
+        time
+    }
 }
 
 /// An image that waits for its turn.
@@ -368,6 +475,7 @@ pub struct Encoder {
     /// For the next picture.
     next_id: u32,
     packets: VecDeque<Packet>,
+    decoding_times: DecodingTimes,
     /// All pictures as they should come out of the decoder, by their timestamps.
     #[cfg(test)]
     results: std::collections::HashMap<i64, View>,
@@ -414,13 +522,22 @@ impl Encoder {
             frame_number: 0,
             next_id: 0,
             packets: VecDeque::new(),
+            decoding_times: DecodingTimes::default(),
             #[cfg(test)]
             results: Default::default(),
         })
     }
 
+    /// What files have to tell decoders before the first packet, if the stream has
+    /// [`StreamFormat::Lengths`]: the contents of the `avcC` box in MP4, or of
+    /// `CodecPrivate` in MKV (an `AVCDecoderConfigurationRecord`).
+    pub fn config(&self) -> Vec<u8> {
+        self.headers.config(self.settings.profile)
+    }
+
     /// Takes the next image in the order in which they are shown. `timestamp` comes
-    /// back with its packet and has no other use.
+    /// back with its packet, in any unit. It should be above that of the last image, but
+    /// only [`Packet::decoding_timestamp`] depends on that.
     pub fn encode(&mut self, image: &Image, timestamp: i64) -> Result<(), EncodeError> {
         let Settings { width, height, .. } = self.settings;
         let planes = image.to_macroblocks(width, height)?;
@@ -433,6 +550,7 @@ impl Encoder {
             timestamp,
             number: self.number,
         });
+        self.decoding_times.timestamps.push_back(timestamp);
         self.number += 1;
         let needed = usize::from(self.settings.lookahead).max(self.headers.b_frames);
         while self.waiting.len() > needed {
@@ -546,14 +664,13 @@ impl Encoder {
             },
             Role::P => {
                 let references = sides[0].iter();
+                let references = references.map(|kept| (&kept.reference.view, &kept.brightness));
+                let has_weights = self.settings.profile != Profile::Baseline;
                 SliceKind::P {
                     references: sides[0].len() as u32,
                     first: self.changed_order(&sides[0]),
-                    weights: choose_weights(
-                        &image.planes,
-                        &brightness,
-                        references.map(|kept| (&kept.reference.view, &kept.brightness)),
-                    ),
+                    weights: has_weights
+                        .then(|| choose_weights(&image.planes, &brightness, references)),
                 }
             }
             Role::B | Role::BReference => SliceKind::B {
@@ -579,6 +696,7 @@ impl Encoder {
             unused: (dropped.filter(|&place| place > 0)).map(|place| self.kept[place].frame_number),
             qp: 0,
             default_references: self.headers.references,
+            has_cabac: self.headers.has_cabac,
         };
 
         let expected: Vec<Expected> = (plan.steps[step..].iter())
@@ -603,9 +721,10 @@ impl Encoder {
             let sum: usize = qps.iter().map(|&qp| usize::from(qp)).sum();
             start.qp = (sum / qps.len()) as u8;
             let mut data = Vec::new();
-            if role == Role::Key {
-                write_nal(&mut data, 0x67, &self.headers.sps);
-                write_nal(&mut data, 0x68, &self.headers.pps);
+            let format = self.settings.stream_format;
+            if role == Role::Key && format == StreamFormat::StartCodes {
+                write_nal(&mut data, format, SPS_HEADER, &self.headers.sps);
+                write_nal(&mut data, format, PPS_HEADER, &self.headers.pps);
             }
             let shared = self.slice(&image.planes, &start, &qps, &lists, &mut data);
             let bits = data.len() * 8;
@@ -625,7 +744,9 @@ impl Encoder {
         self.packets.push_back(Packet {
             data,
             timestamp: image.timestamp,
+            decoding_timestamp: self.decoding_times.next(self.headers.reordered()),
             is_key_frame: role == Role::Key,
+            is_discardable: role == Role::B,
         });
         if role == Role::B {
             return;
@@ -698,14 +819,22 @@ impl Encoder {
             unreachable!("the encoder only makes 8-bit pictures");
         };
 
-        let bytes = start.write().align_with_ones();
+        let has_8x8 = self.settings.profile == Profile::High;
+        let writer = start.write();
+        let entropy = match self.headers.has_cabac {
+            true => Entropy::Cabac(CabacEncoder::new(
+                writer.align_with_ones(),
+                slice_contexts(&header),
+            )),
+            false => Entropy::Cavlc(CavlcEncoder::new(writer, has_8x8)),
+        };
         let mut coder = PictureCoder {
             source,
             planes,
             picture,
             context,
             references: lists,
-            cabac: CabacEncoder::new(bytes, slice_contexts(&header)),
+            entropy,
             slice,
             qps,
             qp: [0; 2],
@@ -714,16 +843,22 @@ impl Encoder {
             quantizers: &self.quantizers,
             scale: &self.scale,
             level: self.headers.level,
+            has_8x8,
             vectors_before: 0,
         };
         coder.run();
         let PictureCoder {
             planes,
             mut picture,
-            cabac,
+            entropy,
             ..
         } = coder;
-        write_nal(data, start.nal_header(), &cabac.finish());
+        write_nal(
+            data,
+            self.settings.stream_format,
+            start.nal_header(),
+            &entropy.finish(),
+        );
 
         picture.planes = Planes::Eight(planes);
         let shared = picture.shared();

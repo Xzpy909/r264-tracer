@@ -16,6 +16,11 @@
 //! - `--masking false` to treat smooth and noisy areas alike
 //! - `--lookahead 0` to encode each frame as soon as possible
 //! - `--key-frames 60` for a key frame at least every 60 frames
+//! - `--profile baseline` or `main` for simple players
+//! - `--cabac false` for less work in players, but larger files
+//! - `--colours 1:1:1` to tell primaries, transfer function and matrix, here BT.709
+//! - `--full-range true` if black is 0 and white is 255
+//! - `--sample-size 64:45` for pixels that are wider than high, unless the file tells
 //! - `--references 1` and `--b-frames 0`, which are faster than the usual 3
 
 use std::error::Error;
@@ -25,7 +30,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use r264_tracer::encoder::{Encoder, Image, MaxBitrate, RateControl, Settings};
+use r264_tracer::ColourDescription;
+use r264_tracer::encoder::{Encoder, Image, MaxBitrate, Profile, RateControl, Settings};
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -34,6 +40,8 @@ fn main() -> ExitCode {
             "usage: encode <input.y4m> <output.h264> [--quality <0 to 51>] \
              [--bitrate <kbit/s>] [--max-bitrate <kbit/s>[:<kbit>]] [--quantizer <0 to 51>] \
              [--masking <true or false>] [--lookahead <frames>] [--key-frames <interval>] \
+             [--profile <baseline, main or high>] [--cabac <true or false>] \
+             [--colours <n:n:n>] [--full-range <true or false>] [--sample-size <w:h>] \
              [--references <1 to 16>] [--b-frames <0 to 16>]"
         );
         return ExitCode::FAILURE;
@@ -75,6 +83,30 @@ fn encode(input: &str, output: &OsStr, options: &[String]) -> Result<(), Box<dyn
             [name, value] if name == "--masking" => settings.masking = value.parse()?,
             [name, value] if name == "--key-frames" => {
                 settings.key_frame_interval = value.parse()?;
+            }
+            [name, value] if name == "--profile" => {
+                settings.profile = match value.as_str() {
+                    "baseline" => Profile::Baseline,
+                    "main" => Profile::Main,
+                    "high" => Profile::High,
+                    _ => return Err(format!("unknown profile: {value}").into()),
+                };
+            }
+            [name, value] if name == "--cabac" => settings.cabac = value.parse()?,
+            [name, value] if name == "--colours" => {
+                let codes: Result<Vec<u8>, _> = value.split(':').map(str::parse).collect();
+                let [primaries, transfer, matrix] = codes?[..] else {
+                    return Err("colours need three numbers".into());
+                };
+                settings.colour_description = Some(ColourDescription {
+                    colour_primaries: primaries,
+                    transfer_characteristics: transfer,
+                    matrix_coefficients: matrix,
+                });
+            }
+            [name, value] if name == "--full-range" => settings.is_full_range = value.parse()?,
+            [name, value] if name == "--sample-size" => {
+                settings.sample_aspect_ratio = Some(ratio(value).ok_or("invalid sample size")?);
             }
             [name, value] if name == "--references" => {
                 settings.reference_frames = value.parse()?;
@@ -122,6 +154,12 @@ fn kilobits(value: &str) -> Result<u32, Box<dyn Error>> {
     bits.ok_or_else(|| "too many kilobits".into())
 }
 
+/// Reads two numbers with a colon between them.
+fn ratio(value: &str) -> Option<(u16, u16)> {
+    let (first, second) = value.split_once(':')?;
+    Some((first.parse().ok()?, second.parse().ok()?))
+}
+
 /// Reads a line, which is empty only at the end.
 fn read_line(input: &mut dyn BufRead) -> io::Result<String> {
     let mut line = Vec::new();
@@ -137,6 +175,7 @@ fn read_header(input: &mut dyn BufRead) -> Result<Settings, Box<dyn Error>> {
         return Err("this is not a YUV4MPEG2 file".into());
     }
     let (mut width, mut height, mut rate) = (0, 0, None);
+    let (mut sample_size, mut is_full_range) = (None, false);
     for field in fields {
         let (name, value) = field.split_at_checked(1).ok_or("invalid header")?;
         match name {
@@ -148,6 +187,9 @@ fn read_header(input: &mut dyn BufRead) -> Result<Settings, Box<dyn Error>> {
                 // 0:0 stands for an unknown one.
                 rate = (frames != 0 && seconds != 0).then_some((frames, seconds));
             }
+            // 0:0 stands for an unknown one here, too.
+            "A" => sample_size = ratio(value).filter(|size| size.0 != 0 && size.1 != 0),
+            "X" => is_full_range |= value == "COLORRANGE=FULL",
             "C" if !matches!(value, "420" | "420jpeg" | "420mpeg2" | "420paldv") => {
                 return Err(format!("only 4:2:0 with 8 bits is possible, not {value}").into());
             }
@@ -159,5 +201,7 @@ fn read_header(input: &mut dyn BufRead) -> Result<Settings, Box<dyn Error>> {
     }
     let mut settings = Settings::new(width, height);
     settings.frame_rate = rate;
+    settings.sample_aspect_ratio = sample_size;
+    settings.is_full_range = is_full_range;
     Ok(settings)
 }

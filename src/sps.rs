@@ -389,27 +389,27 @@ impl SpsExtension {
     }
 }
 
-fn parse_vui(r: &mut BitReader) -> Result<Vui> {
-    /// Table E-1, from `aspect_ratio_idc` 1.
-    const ASPECT_RATIOS: [(u16, u16); 16] = [
-        (1, 1),
-        (12, 11),
-        (10, 11),
-        (16, 11),
-        (40, 33),
-        (24, 11),
-        (20, 11),
-        (32, 11),
-        (80, 33),
-        (18, 11),
-        (15, 11),
-        (64, 33),
-        (160, 99),
-        (4, 3),
-        (3, 2),
-        (2, 1),
-    ];
+/// Table E-1, from `aspect_ratio_idc` 1.
+pub(crate) const ASPECT_RATIOS: [(u16, u16); 16] = [
+    (1, 1),
+    (12, 11),
+    (10, 11),
+    (16, 11),
+    (40, 33),
+    (24, 11),
+    (20, 11),
+    (32, 11),
+    (80, 33),
+    (18, 11),
+    (15, 11),
+    (64, 33),
+    (160, 99),
+    (4, 3),
+    (3, 2),
+    (2, 1),
+];
 
+fn parse_vui(r: &mut BitReader) -> Result<Vui> {
     let mut vui = Vui::default();
     if r.flag()? {
         vui.sample_aspect_ratio = match r.bits(8)? as usize {
