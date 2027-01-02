@@ -45,6 +45,8 @@ pub(super) enum Method {
     /// Like the quick one for the small images of the lookahead, where motion is found first. It
     /// goes further, but not to quarters of a sample.
     Preview,
+    /// The same if something is known about the motion. It does not go further then.
+    PreviewNearby,
 }
 
 /// A position and its cost.
@@ -127,7 +129,7 @@ impl<'a> Search<'a> {
         }
         // The others were near the last place as well.
         let is_new = |i: usize, last: usize| [0, 1, 5].contains(&((i + 6 - last) % 6));
-        if !matches!(method, Method::Quick | Method::Simple) {
+        if matches!(method, Method::Thorough | Method::Preview) {
             self.walk(&HEXAGON, is_new, &mut best);
         }
         if method == Method::Thorough {
@@ -138,7 +140,7 @@ impl<'a> Search<'a> {
         // Here the last place is next to the new one.
         self.walk(&DIAMOND, |i, last| i + last != 3, &mut best);
         let distances: &[i32] = match method {
-            Method::Preview => &[2],
+            Method::Preview | Method::PreviewNearby => &[2],
             _ => &[2, 1],
         };
         let ((x, y), cost) = best;

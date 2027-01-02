@@ -102,10 +102,10 @@ impl Planner {
     }
 
     /// Adds the next image, and plans pictures as long as more than enough images wait.
-    fn add(&mut self, image: Arrived, preview: Preview, results: &Results) {
+    fn add(&mut self, image: Arrived, preview: Arc<Preview>, results: &Results) {
         self.waiting.push_back(Waiting {
             image,
-            brightness: preview.brightness,
+            brightness: preview.brightness(),
             number: self.number,
         });
         self.number += 1;
@@ -227,8 +227,7 @@ impl Planner {
 
 /// Something that happens to the planner.
 enum Event {
-    /// The preview is missing if that has failed, which would be a bug.
-    Image(Arrived, Option<Box<Preview>>),
+    Image(Arrived, Arc<Preview>),
     Flush,
 }
 
@@ -238,6 +237,8 @@ type Results = Sender<Option<Planned>>;
 /// Lets other threads plan while pictures are encoded.
 pub(super) struct Background {
     planner: Arc<InOrder<(Planner, Results), Event>>,
+    /// The last images, which the next one is compared with.
+    recent: Lookahead,
     results: Receiver<Option<Planned>>,
     /// How many events there are so far.
     events: usize,
@@ -257,6 +258,7 @@ impl Background {
     pub fn new(planner: Planner, delay: usize, size: (usize, usize), masks: bool) -> Background {
         let (sender, results) = mpsc::channel();
         Background {
+            recent: planner.lookahead.clone(),
             planner: Arc::new(InOrder::endless((planner, sender))),
             results,
             events: 0,
@@ -271,10 +273,14 @@ impl Background {
     /// Adds the next image. Without a delay, this thread does all of it at once.
     pub fn add(&mut self, image: Arrived, pool: Option<&Pool<Task>>) {
         let (planner, number) = (self.planner.clone(), self.events);
-        let (size, masks) = (self.size, self.masks);
+        let preview = Preview::new(image.planes.clone(), self.size, self.masks, image.role);
+        let preview = Arc::new(preview);
+        self.recent.push(preview.clone());
+        self.recent.keep_last();
+        let recent = self.recent.clone();
         let task = move || {
-            let preview = || Box::new(Preview::new(&image.planes, size, masks, image.role));
-            let preview = panic::catch_unwind(AssertUnwindSafe(preview)).ok();
+            // If this fails, which would be a bug, the planner does so as well.
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| recent.prepare()));
             happen(&planner, number, Event::Image(image, preview));
         };
         match pool.filter(|_| self.delay > 0) {
@@ -288,6 +294,7 @@ impl Background {
 
     /// Plans all images that are left. The next one starts with a key frame.
     pub fn flush(&mut self) {
+        self.recent.clear();
         happen(&self.planner, self.events, Event::Flush);
         self.events += 1;
         self.open += 1;
@@ -311,10 +318,7 @@ impl Background {
 fn happen(planner: &InOrder<(Planner, Results), Event>, number: usize, event: Event) {
     planner.add(number, event, |(planner, results), event| {
         match event {
-            Event::Image(image, preview) => {
-                let preview = preview.expect("there is a preview for each image");
-                planner.add(image, *preview, results);
-            }
+            Event::Image(image, preview) => planner.add(image, preview, results),
             Event::Flush => planner.flush(results),
         }
         let _ = results.send(None);
@@ -328,17 +332,21 @@ mod tests {
     /// See also [`no_thread_waits_for_one_that_failed`](super::super::tests).
     #[test]
     #[should_panic(expected = "a thread of the encoder has failed")]
-    fn a_lost_preview_is_noticed() {
+    fn a_failure_is_noticed() {
         let lookahead = Lookahead::new((1, 1), 3, 1, true, false);
         let mut background = Background::new(Planner::new(lookahead, 4, 250, &[]), 4, (1, 1), true);
+        // There cannot be an image without samples.
+        let planes: Arc<[Vec<u8>; 3]> = Default::default();
+        let preview = Arc::new(Preview::new(planes.clone(), (1, 1), true, None));
         let image = Arrived {
-            planes: Arc::new([vec![0; 256], vec![0; 64], vec![0; 64]]),
+            planes,
             timestamp: 0,
             total: 0,
             role: None,
         };
         let planner = background.planner.clone();
-        let thread = std::thread::spawn(move || happen(&planner, 0, Event::Image(image, None)));
+        let event = Event::Image(image, preview);
+        let thread = std::thread::spawn(move || happen(&planner, 0, event));
         assert!(thread.join().is_err());
         background.events += 1;
         background.open += 1;

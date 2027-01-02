@@ -5,8 +5,8 @@
 //! too much or too little in quality passes on to all blocks that are predicted from
 //! it, so it is worth more bits the more there are.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::approximate::{exp2, log2};
 use super::cost::{Block, Lambda, satd};
@@ -140,38 +140,83 @@ pub(super) type Motions = Vec<(MotionVector, u32)>;
 /// How the blocks of a picture moved from the one before and from the one after it.
 pub(super) type Hints = [Option<Arc<Motions>>; 2];
 
-/// What is known about an image.
+/// How far away an image can be that another one is predicted from.
+const FARTHEST: usize = 17;
+
+/// An image, and what is known about it. Whichever thread needs to know something first finds it
+/// out.
 pub(super) struct Preview {
+    /// In whole macroblocks.
+    planes: Arc<[Vec<u8>; 3]>,
+    /// In macroblocks.
+    size: (usize, usize),
+    /// Whether the variance matters.
+    masks: bool,
     /// What it is going to be, if a first pass has decided about that.
     role: Option<Role>,
-    small: Interpolated,
-    /// The average of each column and of each row, in units of 1/32.
-    profiles: [Vec<i16>; 2],
-    pub brightness: Brightness,
-    /// The cost of each block with intra prediction.
-    intra: Vec<u32>,
-    intra_sum: u64,
+    content: OnceLock<Content>,
     /// See [`Lookahead::novelty_without_motion`].
-    novelty_without_motion: Option<f64>,
-    /// How much coarser the quantizer should be because of what hides errors.
-    masking: Vec<f32>,
-    /// What each block has to pass on to others: the cost of intra prediction, or more
-    /// where the quantizer is finer.
-    worth: Vec<f32>,
-    /// By how far away the other image is.
-    motions: HashMap<isize, Arc<Motions>>,
-    costs: HashMap<[isize; 2], Arc<Costs>>,
+    novelty_without_motion: OnceLock<f64>,
+    /// How it moved since those before it, and since those after it, by how far away they are.
+    motions: [[OnceLock<Arc<Motions>>; FARTHEST]; 2],
+    /// By the distances.
+    costs: Mutex<HashMap<[isize; 2], Arc<Costs>>>,
 }
 
 impl Preview {
     /// The image is given in whole macroblocks, and `size` as well. `role` is known in the
     /// second of two passes. `masks` tells whether the variance matters.
     pub fn new(
-        planes: &[Vec<u8>; 3],
+        planes: Arc<[Vec<u8>; 3]>,
         size: (usize, usize),
         masks: bool,
         role: Option<Role>,
     ) -> Preview {
+        Preview {
+            planes,
+            size,
+            masks,
+            role,
+            content: OnceLock::new(),
+            novelty_without_motion: OnceLock::new(),
+            motions: Default::default(),
+            costs: Mutex::default(),
+        }
+    }
+
+    fn content(&self) -> &Content {
+        let content = || Content::new(&self.planes, self.size, self.masks);
+        self.content.get_or_init(content)
+    }
+
+    pub fn brightness(&self) -> Brightness {
+        self.content().brightness
+    }
+
+    /// Where the motion from an image belongs that is this far away.
+    fn motions(&self, distance: isize) -> &OnceLock<Arc<Motions>> {
+        &self.motions[usize::from(distance > 0)][distance.unsigned_abs() - 1]
+    }
+}
+
+/// What an image shows without a look at others.
+struct Content {
+    small: Interpolated,
+    /// The average of each column and of each row, in units of 1/32.
+    profiles: [Vec<i16>; 2],
+    brightness: Brightness,
+    /// The cost of each block with intra prediction.
+    intra: Vec<u32>,
+    intra_sum: u64,
+    /// How much coarser the quantizer should be because of what hides errors.
+    masking: Vec<f32>,
+    /// What each block has to pass on to others: the cost of intra prediction, or more
+    /// where the quantizer is finer.
+    worth: Vec<f32>,
+}
+
+impl Content {
+    fn new(planes: &[Vec<u8>; 3], size: (usize, usize), masks: bool) -> Content {
         let (width, height) = size;
         let samples = shrink(&planes[0], width * 16);
         let profiles = profiles(&samples, width * 8);
@@ -182,8 +227,7 @@ impl Preview {
             false => vec![0.0; width * height],
         };
         let worth = intra.iter().zip(&masking);
-        Preview {
-            role,
+        Content {
             small,
             profiles,
             brightness: Brightness::of(planes),
@@ -192,10 +236,7 @@ impl Preview {
                 .map(|(&intra, masking)| intra.max(1) as i32 as f32 * exp2(-masking / 6.0))
                 .collect(),
             intra,
-            novelty_without_motion: None,
             masking,
-            motions: HashMap::new(),
-            costs: HashMap::new(),
         }
     }
 }
@@ -256,8 +297,9 @@ pub(super) struct Plan {
 }
 
 /// The images that wait to be encoded, after the last one that is not a B-frame.
+#[derive(Clone)]
 pub(super) struct Lookahead {
-    previews: VecDeque<Preview>,
+    previews: Vec<Arc<Preview>>,
     /// In macroblocks. Each is a block of 8x8 samples in the small image.
     width: usize,
     height: usize,
@@ -278,7 +320,7 @@ impl Lookahead {
         compares_groups: bool,
     ) -> Lookahead {
         Lookahead {
-            previews: VecDeque::new(),
+            previews: Vec::new(),
             width,
             height,
             b_frames,
@@ -289,8 +331,8 @@ impl Lookahead {
     }
 
     /// Adds the next image.
-    pub fn push(&mut self, preview: Preview) {
-        self.previews.push_back(preview);
+    pub fn push(&mut self, preview: Arc<Preview>) {
+        self.previews.push(preview);
     }
 
     /// Forgets the first images.
@@ -298,17 +340,72 @@ impl Lookahead {
         self.previews.drain(..count);
     }
 
+    pub fn clear(&mut self) {
+        self.previews.clear();
+    }
+
+    /// Forgets all but the last ones that [`Self::prepare`] needs.
+    pub fn keep_last(&mut self) {
+        let needed = self.b_frames + 2;
+        self.drop_first(self.previews.len().saturating_sub(needed));
+    }
+
+    /// Finds out in advance what is going to be needed about the last image, and how those
+    /// before it moved. Any number of threads can do this at the same time, each for
+    /// another image.
+    pub fn prepare(&self) {
+        let last = self.previews.len() - 1;
+        self.previews[last].content();
+        let steps =
+            || (1..=last.min(self.b_frames + 1)).map(|steps| (last - steps, steps as isize));
+        for (before, _) in steps().filter(|&(_, steps)| self.is_certain(-steps)) {
+            self.motions(last, before);
+        }
+        for (before, _) in steps().filter(|&(_, steps)| self.is_certain(steps)) {
+            self.motions(before, last);
+        }
+    }
+
+    /// Whether the places of P-frames come from a comparison of all possible ones.
+    fn compares_groups(&self) -> bool {
+        self.is_far && self.compares_groups && self.previews[0].role.is_none()
+    }
+
+    /// Whether the motion since another image is needed for each one, if it is this far away. The
+    /// threads find that out in any order, so only these decide where a search starts.
+    fn is_certain(&self, distance: isize) -> bool {
+        let (steps, longest) = (distance.unsigned_abs(), self.b_frames + 1);
+        let is_needed = match distance > 0 {
+            true => steps.is_power_of_two() && 2 * steps <= longest,
+            false => is_regular(steps) && steps <= longest,
+        };
+        is_needed && self.compares_groups()
+    }
+
     fn blocks(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
         blocks((self.width, self.height))
     }
 
     /// How each block of an image moved from another one.
-    pub fn motions(&mut self, index: usize, other: usize) -> Arc<Motions> {
-        let distance = other as isize - index as isize;
-        if let Some(motions) = self.previews[index].motions.get(&distance) {
-            return motions.clone();
+    pub fn motions(&self, index: usize, other: usize) -> Arc<Motions> {
+        let cell = self.previews[index].motions(other as isize - index as isize);
+        cell.get_or_init(|| Arc::new(self.search(index, other)))
+            .clone()
+    }
+
+    /// The same if it is known already, or needed anyway.
+    fn known_motions(&self, index: usize, distance: isize) -> Option<Arc<Motions>> {
+        let other = index.checked_add_signed(distance);
+        match (self.compares_groups(), other) {
+            (true, _) if !self.is_certain(distance) => None,
+            (true, Some(other)) => Some(self.motions(index, other)),
+            // The other image can be gone by now.
+            _ => self.previews[index].motions(distance).get().cloned(),
         }
-        let (preview, from) = (&self.previews[index], &self.previews[other]);
+    }
+
+    fn search(&self, index: usize, other: usize) -> Motions {
+        let (preview, from) = (self.content(index), self.content(other));
         let weights = fade(
             (&preview.small, &preview.brightness),
             (&from.small, &from.brightness),
@@ -317,12 +414,18 @@ impl Lookahead {
         let [x, y] = [0, 1].map(|i| shift(&preview.profiles[i], &from.profiles[i]));
         let whole = MotionVector { x: 4 * x, y: 4 * y };
         // The motion to the last image on the way for which it is known.
+        let distance = other as isize - index as isize;
         let steps = distance.abs() as i32;
         let nearer = (1..steps).rev().find_map(|nearer| {
-            let motions = preview.motions.get(&(nearer as isize * distance.signum()));
+            let motions = self.known_motions(index, nearer as isize * distance.signum());
             Some((motions?, nearer))
         });
-        let opposite = preview.motions.get(&-distance);
+        let opposite = (distance > 0).then(|| self.known_motions(index, -distance));
+        let opposite = opposite.flatten();
+        let method = match nearer.is_some() || opposite.is_some() {
+            true => Method::PreviewNearby,
+            false => Method::Preview,
+        };
         let mut motions: Motions = Vec::with_capacity(self.width * self.height);
         for (i, (x, y)) in self.blocks().enumerate() {
             let left = (x > 0).then(|| motions[i - 1].0);
@@ -344,7 +447,7 @@ impl Lookahead {
             );
             search.weights = weights.as_ref();
             // Most things go on in the same direction.
-            let nearer = nearer.map(|(motions, nearer)| {
+            let nearer = nearer.as_ref().map(|(motions, nearer)| {
                 let longer = |value: i16| (i32::from(value) * steps / nearer) as i16;
                 let MotionVector { x, y } = motions[i].0;
                 MotionVector {
@@ -352,16 +455,13 @@ impl Lookahead {
                     y: longer(y),
                 }
             });
-            let opposite = opposite.map(|motions| MotionVector {
+            let opposite = opposite.as_ref().map(|motions| MotionVector {
                 x: -motions[i].0.x,
                 y: -motions[i].0.y,
             });
             let starts = [Some(whole), nearer, opposite].into_iter().flatten();
-            motions.push(search.run(around.into_iter().chain(starts), Method::Preview));
+            motions.push(search.run(around.into_iter().chain(starts), method));
         }
-        let motions = Arc::new(motions);
-        let cache = &mut self.previews[index].motions;
-        cache.insert(distance, motions.clone());
         motions
     }
 
@@ -375,16 +475,18 @@ impl Lookahead {
     }
 
     /// The costs of a picture. See [`Step::sides`].
-    fn costs(&mut self, index: usize, sides: [usize; 2]) -> Arc<Costs> {
+    fn costs(&self, index: usize, sides: [usize; 2]) -> Arc<Costs> {
         let distances = sides.map(|side| side as isize - index as isize);
-        if let Some(costs) = self.previews[index].costs.get(&distances) {
+        let costs = &self.previews[index].costs;
+        let lock = || costs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(costs) = lock().get(&distances) {
             return costs.clone();
         }
         let is_key = sides == [index; 2];
         let is_single = sides[0] == sides[1];
         let first = (!is_key).then(|| self.motions(index, sides[0]));
         let second = (!is_single).then(|| self.motions(index, sides[1]));
-        let preview = &self.previews[index];
+        let preview = self.content(index);
         let bits = MODE_BITS.map(|bits| Lambda::new(QUANTIZER).cost(bits));
         let blocks = self.blocks().enumerate().map(|(i, place)| {
             let mut best = Choice {
@@ -408,7 +510,7 @@ impl Lookahead {
                 let [first, second] = &mut buffers;
                 let sources = [(a, first, sides[0]), (b, second, sides[1])];
                 let sources = sources.map(|(vector, buffer, side)| {
-                    let block = self.previews[side].small.block(area, vector, buffer);
+                    let block = self.content(side).small.block(area, vector, buffer);
                     (block.samples, block.stride)
                 });
                 let mut both = [0; 256];
@@ -425,37 +527,39 @@ impl Lookahead {
         let blocks: Vec<Choice> = blocks.collect();
         let sum = blocks.iter().map(|choice| u64::from(choice.cost)).sum();
         let costs = Arc::new(Costs { blocks, sum });
-        let cache = &mut self.previews[index].costs;
-        cache.insert(distances, costs.clone());
+        lock().insert(distances, costs.clone());
         costs
     }
 
+    fn content(&self, index: usize) -> &Content {
+        self.previews[index].content()
+    }
+
     /// What is left at most of [`Self::novelty`], which takes a motion search.
-    fn novelty_without_motion(&mut self, index: usize) -> f64 {
-        if let Some(novelty) = self.previews[index].novelty_without_motion {
-            return novelty;
-        }
-        let (preview, before) = (&self.previews[index], &self.previews[index - 1]);
-        let costs = self.blocks().zip(&preview.intra).map(|((x, y), &intra)| {
-            let place = (x as i32 * 8, y as i32 * 8);
-            let [a, b] = [preview, before].map(|preview| preview.small.whole(place));
-            u64::from(satd(a, b, (8, 8)).min(intra))
-        });
-        let novelty = costs.sum::<u64>() as f64 / preview.intra_sum.max(1) as f64;
-        self.previews[index].novelty_without_motion = Some(novelty);
-        novelty
+    fn novelty_without_motion(&self, index: usize) -> f64 {
+        let find_out = || {
+            let (preview, before) = (self.content(index), self.content(index - 1));
+            let costs = self.blocks().zip(&preview.intra).map(|((x, y), &intra)| {
+                let place = (x as i32 * 8, y as i32 * 8);
+                let [a, b] = [preview, before].map(|preview| preview.small.whole(place));
+                u64::from(satd(a, b, (8, 8)).min(intra))
+            });
+            costs.sum::<u64>() as f64 / preview.intra_sum.max(1) as f64
+        };
+        let novelty = &self.previews[index].novelty_without_motion;
+        *novelty.get_or_init(find_out)
     }
 
     /// How much of the cost of intra prediction is left with prediction from the
     /// image before.
-    fn novelty(&mut self, index: usize) -> f64 {
+    fn novelty(&self, index: usize) -> f64 {
         let cost = self.costs(index, [index - 1; 2]).sum;
-        cost as f64 / self.previews[index].intra_sum.max(1) as f64
+        cost as f64 / self.content(index).intra_sum.max(1) as f64
     }
 
     /// Whether an image other than the first starts a new scene. `age` is how long
     /// ago the last key frame was, from 0 to 1 for the longest time there can be.
-    pub fn is_new_scene(&mut self, index: usize, age: f64) -> bool {
+    pub fn is_new_scene(&self, index: usize, age: f64) -> bool {
         if let Some(role) = self.previews[index].role {
             return role == Role::Key;
         }
@@ -480,7 +584,7 @@ impl Lookahead {
     /// Plans the images up to `end`, where the next key frame is or where there are no
     /// more. The first one is a key frame that is next or the last one that was
     /// encoded.
-    pub fn plan(&mut self, end: usize, starts_with_key: bool) -> Plan {
+    pub fn plan(&self, end: usize, starts_with_key: bool) -> Plan {
         let mut steps_of_all = Vec::new();
         if starts_with_key {
             steps_of_all.push(Step {
@@ -521,7 +625,7 @@ impl Lookahead {
     }
 
     /// The motion from the pictures that one can be predicted from.
-    fn sides(&mut self, step: &Step) -> Hints {
+    fn sides(&self, step: &Step) -> Hints {
         [0, 1].map(|side| {
             let other = step.sides[side];
             let is_used = other != step.index && (side == 0 || step.role != Role::P);
@@ -530,12 +634,12 @@ impl Lookahead {
     }
 
     /// Finds good places for P-frames after the first image. The last one is one of them.
-    fn ends(&mut self, end: usize) -> Vec<usize> {
-        let longest = self.b_frames + 1;
-        let is_known = self.previews[0].role.is_some();
-        if self.is_far && self.compares_groups && !is_known {
+    fn ends(&self, end: usize) -> Vec<usize> {
+        if self.compares_groups() {
             return self.best_ends(end);
         }
+        let longest = self.b_frames + 1;
+        let is_known = self.previews[0].role.is_some();
         // Before a key frame, all groups but the first one are complete. That is better than a
         // short one at the end.
         let first = match end < self.previews.len() {
@@ -561,7 +665,7 @@ impl Lookahead {
     }
 
     /// The costs of the pictures in a group with one P-frame.
-    fn group_cost(&mut self, before: usize, after: usize) -> f64 {
+    fn group_cost(&self, before: usize, after: usize) -> f64 {
         let steps = steps(before, after, self.levels).into_iter();
         let costs = steps.map(|step| {
             let costs = self.costs(step.index, step.sides);
@@ -572,10 +676,10 @@ impl Lookahead {
 
     /// Divides a group into smaller ones where it is hard to predict and that helps. Returns
     /// the cost and the places of the P-frames.
-    fn divide(&mut self, before: usize, after: usize) -> (f64, Vec<usize>) {
+    fn divide(&self, before: usize, after: usize) -> (f64, Vec<usize>) {
         let cost = self.group_cost(before, after);
         let of_last = self.costs(after, [before; 2]).sum as f64;
-        if after - before == 1 || of_last < MUCH * self.previews[after].intra_sum as f64 {
+        if after - before == 1 || of_last < MUCH * self.content(after).intra_sum as f64 {
             return (cost, vec![after]);
         }
         let middle = before + (after - before).div_ceil(2);
@@ -589,7 +693,7 @@ impl Lookahead {
     }
 
     /// Finds the best places for P-frames among all that are possible.
-    fn best_ends(&mut self, end: usize) -> Vec<usize> {
+    fn best_ends(&self, end: usize) -> Vec<usize> {
         // For each image the lowest cost of all up to there if it is a P-frame, and
         // the P-frame before it.
         let mut best = vec![(0.0, 0)];
@@ -618,9 +722,9 @@ impl Lookahead {
     }
 
     /// How much coarser the quantizer should be for each macroblock of each image.
-    fn offsets(&mut self, steps: &[Step]) -> Vec<Vec<f32>> {
+    fn offsets(&self, steps: &[Step]) -> Vec<Vec<f32>> {
         let mut offsets: Vec<Vec<f32>> = (self.previews.iter())
-            .map(|preview| preview.masking.clone())
+            .map(|preview| preview.content().masking.clone())
             .collect();
         if !self.is_far {
             return offsets;
@@ -631,7 +735,7 @@ impl Lookahead {
         for step in steps.iter().rev() {
             let costs = self.costs(step.index, step.sides);
             let uses = self.sides(step);
-            let preview = &self.previews[step.index];
+            let preview = self.content(step.index);
             let own = std::mem::take(&mut reused[step.index]);
             // With a finer quantizer, a block has more to pass on.
             let values = own.iter().zip(&preview.worth);

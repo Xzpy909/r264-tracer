@@ -7,7 +7,7 @@
 - Files from the encoder are 7% smaller on average at the same quality, and 24% for a noisy video.
   Frames that others are predicted from lose most of their noise. `Settings::denoise` and
   `--denoise false` turn that off, which keeps film grain. In calm scenes there are up to 7 B-frames
-  in a row in place of 3. Encoding takes 10 to 30% longer
+  in a row in place of 3. The faster speeds take up to 20% longer for that
 
 ## 0.1.0 "Sunrise" (2027-01-02)
 

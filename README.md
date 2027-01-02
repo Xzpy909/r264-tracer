@@ -253,14 +253,14 @@ per second on four cores, and how large the files are at the same quality:
 | Speed | Frames per second | Size |
 |---|---|---|
 | 0 | 6 | 96% |
-| 1 | 7 | 97% |
-| 2 (usual) | 13 | 100% |
-| 3 | 17 | 105% |
+| 1 | 8 | 97% |
+| 2 (usual) | 14 | 100% |
+| 3 | 19 | 105% |
 | 4 | 32 | 109% |
-| 5 | 38 | 122% |
+| 5 | 41 | 122% |
 | x264 `veryslow` | 5 | 121% |
-| x264 `medium` | 31 | 123% |
-| x264 `veryfast` | 99 | 138% |
+| x264 `medium` | 24 | 123% |
+| x264 `veryfast` | 81 | 138% |
 
 Quality here is the average of SSIMULACRA2 and Butteraugli over all frames, which is also what
 the encoder was tuned for. The sizes are averages of eight short videos with up to 704x576
