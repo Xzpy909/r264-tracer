@@ -4,10 +4,13 @@
 
 ## Unreleased
 
-- Files from the encoder are 7% smaller on average at the same quality, and 24% for a noisy video.
-  Frames that others are predicted from lose most of their noise. `Settings::denoise` and
-  `--denoise false` turn that off, which keeps film grain. In calm scenes there are up to 7 B-frames
-  in a row in place of 3. The faster speeds take up to 20% longer for that
+- Files from the encoder are 16% smaller on average at the same quality:
+  - Frames that others are predicted from lose most of their noise. `Settings::denoise` and
+    `--denoise false` turn that off, which keeps film grain
+  - Errors in fine detail may be larger than others, because they are harder to see.
+    `Settings::frequency_weighting` and `--frequency-weighting false` turn that off
+  - In calm scenes there are up to 7 B-frames in a row in place of 3. The faster speeds take up to
+    20% longer for that
 
 ## 0.1.0 "Sunrise" (2027-01-02)
 

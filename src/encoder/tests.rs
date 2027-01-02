@@ -177,7 +177,7 @@ fn large_pictures_have_fewer_b_frames() {
 #[test]
 fn all_kinds_of_macroblocks_are_used() {
     let mut found = [false; 18];
-    for (noise, b_frames) in [(0, 0), (12, 0), (0, 3), (12, 3)] {
+    for (noise, b_frames) in [(0, 0), (12, 0), (0, 3), (12, 3), (12, 7)] {
         let mut settings = Settings::new(320, 176);
         settings.b_frames = b_frames;
         settings.lookahead = 0;
@@ -185,7 +185,7 @@ fn all_kinds_of_macroblocks_are_used() {
         let mut encoder = Encoder::new(settings).unwrap();
         encode(&mut encoder, (0..9).map(|i| picture(320, 176, i, noise)));
         for (number, view) in &encoder.results {
-            let is_b = b_frames > 0 && number % 4 > 0;
+            let is_b = number % (i64::from(b_frames) + 1) > 0;
             for mb in (0..220).map(|i| view.picture.macroblock(i)) {
                 let is_inter = mb.kind == Kind::Inter;
                 let is_divided = |block: usize| {

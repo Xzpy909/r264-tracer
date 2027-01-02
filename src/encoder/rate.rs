@@ -3,7 +3,7 @@
 
 use super::lookahead::Role;
 use super::passes::{Analysis, Budget, Buffer};
-use super::{EncodeError, MaxBitrate, RateControl, Settings};
+use super::{EncodeError, MaxBitrate, Profile, RateControl, Settings};
 
 /// How full the buffer of the decoder is when it starts (the rest arrives while it
 /// shows the first frames).
@@ -30,6 +30,10 @@ const TOLERANCE: f64 = 2.0;
 /// picture, because others reuse them. With this, a number means about the same quality as
 /// in other encoders.
 const BEST_QUALITY: f64 = 5.0;
+
+/// How much finer the quantizer has to be for the same quality if errors in fine detail count
+/// less, with the larger steps that the High profile has for them, and without those.
+const FOR_DETAIL: [f64; 2] = [1.75, 1.0];
 
 /// The coarsest quantizer of a picture. Above 51, more and more of its macroblocks have
 /// the coarsest one there is.
@@ -90,7 +94,14 @@ impl Rate {
         });
         let (quantizer, target) = match settings.rate_control {
             RateControl::Quantizer(quantizer) => (quantizer.into(), None),
-            RateControl::Quality(quality) => (f64::from(quality) + BEST_QUALITY, None),
+            RateControl::Quality(quality) => {
+                let finer = match (settings.weighs_detail(), settings.profile) {
+                    (false, _) => 0.0,
+                    (true, Profile::High) => FOR_DETAIL[0],
+                    (true, _) => FOR_DETAIL[1],
+                };
+                (f64::from(quality) + BEST_QUALITY - finer, None)
+            }
             RateControl::Bitrate(bits) => (26.0, Some((f64::from(bits) / per_second, per_second))),
         };
         let buffer = settings.max_bitrate.map(|limit| {

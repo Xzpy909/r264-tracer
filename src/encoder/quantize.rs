@@ -1,6 +1,7 @@
 //! Quantization. The standard only defines the way back (clause 8.5), and this is its
 //! reverse.
 
+use super::detail::{weight_4x4, weight_8x8};
 use super::transform::{Values, place_4x4, place_8x8};
 use crate::scaling::{LevelScale, Scale4x4, Scale8x8};
 use crate::transform::{ZIGZAG_4X4, ZIGZAG_8X8, hadamard};
@@ -39,12 +40,14 @@ pub(super) struct Quantizer {
     /// What is added before rounding down. One half would give the nearest level,
     /// but lower ones are cheaper.
     rounding: i32,
-    /// What the decoder multiplies levels with.
+    /// What the decoder multiplies levels with, in units of 2^-`scale_shift`.
     scale: [i32; 16],
+    scale_shift: u32,
     /// For four 4x4 blocks and for an 8x8 block.
     wide: [Wide; 2],
     /// What the square of an error of one level at each place of these adds to the sum of the
-    /// squares of all errors in samples. They are in scanning order.
+    /// squares of all errors in samples, where those in fine detail can count less. They are
+    /// in scanning order.
     energies: [[f32; 64]; 2],
 }
 
@@ -166,34 +169,36 @@ const fn reverse(scan: &[u8; 64]) -> [u8; 64] {
     places
 }
 
-/// Those for each `QP`, for inter and intra macroblocks.
-pub(super) fn all_quantizers(scale: &LevelScale) -> Vec<[Quantizer; 2]> {
-    (0..52)
-        .map(|qp| [false, true].map(|is_intra| Quantizer::new(scale, qp, is_intra)))
-        .collect()
+/// Those for each `QP`, for inter and intra macroblocks. `scale` has the factors of the decoder,
+/// which are the same for all of these and for all planes. `weighs_detail` tells whether errors
+/// in fine detail count less.
+pub(super) fn all_quantizers(scale: &LevelScale, weighs_detail: bool) -> Vec<[Quantizer; 2]> {
+    let of_qp =
+        |qp| [false, true].map(|is_intra| Quantizer::new(scale, weighs_detail, qp, is_intra));
+    (0..52).map(of_qp).collect()
 }
 
 impl Quantizer {
-    /// `scale` has the factors of the decoder without scaling lists.
-    fn new(scale: &LevelScale, qp: u8, is_intra: bool) -> Quantizer {
+    /// See [`all_quantizers`].
+    fn new(scale: &LevelScale, weighs_detail: bool, qp: u8, is_intra: bool) -> Quantizer {
         let remainder = usize::from(qp % 6);
         let scale_4x4: &Scale4x4 = &scale.scale_4x4[0];
         let scale_8x8: &Scale8x8 = &scale.scale_8x8[0];
         let (scale_4x4, scale_8x8) = (&scale_4x4[remainder], &scale_8x8[remainder]);
         // The two transforms together multiply each coefficient by 16, 20 or 25,
-        // and the decoder divides by 64.
+        // and the decoder divides by 64. Its factors are in units of 1/16.
         let factors = std::array::from_fn(|at| {
             let gain = [4, 5][at / 4 % 2] * [4, 5][at % 2];
-            let divisor = gain * scale_4x4[at] / 16;
-            ((64 << 15) + divisor / 2) / divisor
+            let divisor = gain * scale_4x4[at];
+            ((64 << 4 << 15) + divisor / 2) / divisor
         });
         // Here the gain is the product of two of these, in units of 1/32. Another
         // division by 4 is in the factors of the decoder.
         const GAINS: [u16; 8] = [256, 289, 160, 289, 256, 289, 160, 289];
         let factor_8x8 = |at: usize| {
             let gain = i64::from(GAINS[at / 8]) * i64::from(GAINS[at % 8]);
-            let divisor = gain * i64::from(scale_8x8[at] / 16);
-            (((256 << 16 << 10) + divisor / 2) / divisor) as i16
+            let divisor = gain * i64::from(scale_8x8[at]);
+            (((256 << 16 << 4 << 10) + divisor / 2) / divisor) as i16
         };
         let octave = u32::from(qp / 6);
         let shift = 15 + octave;
@@ -205,28 +210,32 @@ impl Quantizer {
             let place = place_4x4(i / 16, i % 16);
             small[place] = factors[i % 16] as i16;
             // The factors of the decoder are in units of 1/16 here, and of 1/64 there.
-            small_scale[place] = ((scale_4x4[i % 16] / 16) << octave) as i16;
+            small_scale[place] = (scale_4x4[i % 16] << octave.saturating_sub(4)) as i16;
             large[place_8x8(i)] = factor_8x8(i);
-            large_scale[place_8x8(i)] = ((scale_8x8[i] / 16) << octave.saturating_sub(2)) as i16;
+            large_scale[place_8x8(i)] = (scale_8x8[i] << octave.saturating_sub(6)) as i16;
         }
-        let large_shift = 2u32.saturating_sub(octave);
+        let [small_shift, large_shift] = [4, 6].map(|shift: u32| shift.saturating_sub(octave));
 
         // The sums of the squares of what one coefficient turns into, in units of 1/64.
-        let energy_4x4 = |at: usize| [4.0, 2.5][at / 4 % 2] * [4.0, 2.5][at % 2];
+        let energy_4x4 = |at: usize| {
+            let weight = if weighs_detail { weight_4x4(at) } else { 1.0 };
+            [4.0, 2.5][at / 4 % 2] * [4.0, 2.5][at % 2] * weight
+        };
         let energy_8x8 = |at: usize| {
+            let weight = if weighs_detail { weight_8x8(at) } else { 1.0 };
             let [column, row] = [at % 8, at / 8].map(|i| f32::from(GAINS[i]) / 32.0);
-            column * row
+            column * row * weight
         };
         let doublings = (1 << octave) as f32;
         let energies = [
             std::array::from_fn(|i| {
                 let at = ZIGZAG_4X4[i % 16];
-                let size = (scale_4x4[at] / 16) as f32 * doublings / 64.0;
+                let size = scale_4x4[at] as f32 / 16.0 * doublings / 64.0;
                 size * size * energy_4x4(at)
             }),
             std::array::from_fn(|i| {
                 let at = ZIGZAG_8X8[i];
-                let size = (scale_8x8[at] / 16) as f32 * doublings / 256.0;
+                let size = scale_8x8[at] as f32 / 16.0 * doublings / 256.0;
                 size * size * energy_8x8(at)
             }),
         ];
@@ -235,9 +244,10 @@ impl Quantizer {
             factors,
             shift,
             rounding,
-            scale: scale_4x4.map(|scale| (scale / 16) << octave),
+            scale: scale_4x4.map(|scale| scale << octave.saturating_sub(4)),
+            scale_shift: small_shift,
             wide: [
-                Wide::new(small, shift, rounding, small_scale, 0),
+                Wide::new(small, shift, rounding, small_scale, small_shift),
                 Wide::new(large, shift + 1, 2 * rounding, large_scale, large_shift),
             ],
             energies,
@@ -322,7 +332,7 @@ impl Quantizer {
             let size = value.abs() * self.factors[at] + self.rounding;
             let found = (size >> self.shift) * value.signum();
             *level = found as i16;
-            *value = found * self.scale[at];
+            *value = self.scale_one(found, at);
             count += u8::from(found != 0);
         }
         count
@@ -335,11 +345,17 @@ impl Quantizer {
         ZIGZAG_4X4.map(|at| (coefficients[at] * self.factors[at]) as f32 * unit)
     }
 
+    /// The coefficient that the decoder gets for a level at a place in raster order.
+    fn scale_one(&self, level: i32, at: usize) -> i32 {
+        let rounding = (1 << self.scale_shift) >> 1;
+        (level * self.scale[at] + rounding) >> self.scale_shift
+    }
+
     /// Like [`Quantizer::scale`] for such a block.
     pub fn scale_4x4(&self, levels: &[i16; 16]) -> [i32; 16] {
         let mut values = [0; 16];
         for (&level, at) in levels.iter().zip(ZIGZAG_4X4) {
-            values[at] = i32::from(level) * self.scale[at];
+            values[at] = self.scale_one(level.into(), at);
         }
         values
     }
@@ -399,24 +415,36 @@ fn transform_chroma_dc([a, b, c, d]: [i32; 4]) -> [i32; 4] {
 #[cfg(test)]
 mod tests {
     use super::super::cost::Block;
+    use super::super::detail::scaling_matrix;
     use super::super::transform::{forward, restore};
     use super::*;
     use crate::transform::{Scan, add_residual_4x4, add_residual_8x8, scale_4x4, scale_8x8};
 
+    /// The factors of the decoder without and with larger steps for fine detail.
+    fn scales() -> [LevelScale; 2] {
+        [None, Some(&scaling_matrix())].map(|matrix| LevelScale::new(None, matrix, false))
+    }
+
     /// The energies tell how much a level changes the samples.
     #[test]
     fn energies_are_those_of_samples() {
-        let scale = &LevelScale::new(None, None, false);
-        for (qp, is_8x8) in (42..48).flat_map(|qp| [(qp, false), (qp, true)]) {
-            let quantizer = Quantizer::new(scale, qp, false);
+        let cases = (30..36).flat_map(|qp| [(qp, false), (qp, true)]);
+        for (scale, (qp, is_8x8)) in scales()
+            .iter()
+            .flat_map(|s| cases.clone().map(move |c| (s, c)))
+        {
+            let quantizer = Quantizer::new(scale, false, qp, false);
+            let count = if is_8x8 { 64.0 } else { 16.0 };
             for (place, energy) in quantizer.energies(is_8x8).iter().enumerate() {
+                // The changes should be large enough for rounding, and small enough for samples.
+                let level = (40.0 * (count / energy).sqrt()) as i16;
                 let mut levels = [0; 64];
-                levels[place] = 2;
+                levels[place] = level;
                 let mut samples = [128u8; 64];
                 let coefficients = quantizer.scale(&levels, is_8x8);
                 restore(&coefficients, is_8x8, &mut samples, 8);
                 let squares = samples.map(|sample| f32::from(sample.abs_diff(128)).powi(2));
-                let ratio = squares.iter().sum::<f32>() / (4.0 * energy);
+                let ratio = squares.iter().sum::<f32>() / (f32::from(level).powi(2) * energy);
                 assert!(
                     (0.95..1.05).contains(&ratio),
                     "QP {qp}, place {place}: {ratio}"
@@ -425,10 +453,29 @@ mod tests {
         }
     }
 
+    /// Errors count less where the steps are larger, each time by the same factor.
+    #[test]
+    fn fine_detail_counts_less() {
+        let [even, scale] = scales();
+        for is_8x8 in [false, true] {
+            let energies = [(&even, false), (&scale, false), (&scale, true)]
+                .map(|(scale, weighs)| *Quantizer::new(scale, weighs, 30, false).energies(is_8x8));
+            let [even, larger, weighted] = energies;
+            assert_eq!([larger[0], weighted[0]], [even[0]; 2]);
+            for place in 0..64 {
+                let step = (larger[place] / even[place]).sqrt();
+                let weight = weighted[place] / larger[place];
+                assert!((1.0..4.01).contains(&step) && (step * weight - 1.0).abs() < 0.001);
+            }
+            let last = if is_8x8 { 63 } else { 15 };
+            assert!((larger[last] / even[last] - 16.0).abs() < 0.001);
+        }
+    }
+
     /// Blocks come back with an error that fits the quantizer, and as decoders have them.
     #[test]
     fn blocks_come_back() {
-        let scale = &LevelScale::new(None, None, false);
+        let scales = &scales();
         let scan = Scan::new(false);
         let noise = |i: usize| match i % 7 {
             0 => 255,
@@ -444,9 +491,14 @@ mod tests {
         fn block(samples: &[u8]) -> Block<'_> {
             Block { samples, stride: 8 }
         }
-        for (source, qp) in sources.iter().flat_map(|s| (0..=51).map(move |qp| (s, qp))) {
+        let cases = sources.iter().flat_map(|source| {
+            let qps = (0..=51).flat_map(|qp| [(qp, 0), (qp, 1)]);
+            qps.map(move |(qp, i)| (source, qp, i))
+        });
+        for (source, qp, i) in cases {
+            let scale = &scales[i];
             for (is_8x8, prediction) in [(false, 100), (true, 100), (false, 0), (true, 0)] {
-                let quantizer = Quantizer::new(scale, qp, true);
+                let quantizer = Quantizer::new(scale, true, qp, true);
                 let mut plane = [prediction; 64];
                 let mut coefficients = [0; 64];
                 let mut levels = [0; 64];
@@ -466,7 +518,8 @@ mod tests {
                 let coefficients = quantizer.scale(&nearest, is_8x8);
                 restore(&coefficients, is_8x8, &mut closer, 8);
 
-                let step = 0.625 * 2f64.powf(f64::from(qp) / 6.0);
+                let larger = [1.0, 2.5][i];
+                let step = larger * 0.625 * 2f64.powf(f64::from(qp) / 6.0);
                 for ((a, b), c) in source.iter().zip(plane).zip(closer) {
                     assert!(f64::from(a.abs_diff(b)) <= 1.0 + 2.0 * step, "QP {qp}");
                     assert!(f64::from(a.abs_diff(c)) <= 1.0 + 1.5 * step, "QP {qp}");

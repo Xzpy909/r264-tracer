@@ -103,6 +103,51 @@ fn squares_of_width<const W: usize>(a: Block, b: Block, height: usize) -> u32 {
     sum as u32
 }
 
+/// The same with less weight for errors in fine detail, which are harder to see: a part of it
+/// comes from the averages of 2x2 and of 4x4 samples, where such errors cancel each other out.
+pub(super) fn visible_squares(a: Block, b: Block, (width, height): (usize, usize)) -> f32 {
+    let [fine, medium, coarse] = match width {
+        16 => squares_by_scale::<16, 8>(a, b, height),
+        8 => squares_by_scale::<8, 4>(a, b, height),
+        _ => squares_by_scale::<4, 2>(a, b, height),
+    };
+    // The last two are for the sums of 4 and of 16 samples.
+    0.2 * fine as f32 + 0.5 / 4.0 * medium as f32 + 0.3 / 16.0 * coarse as f32
+}
+
+/// The sums of the squares of all differences, and of their sums for 2x2 and for 4x4 samples.
+#[inline(never)]
+fn squares_by_scale<const W: usize, const HALF: usize>(
+    a: Block,
+    b: Block,
+    height: usize,
+) -> [i32; 3] {
+    let square = |value: i16| i32::from(value) * i32::from(value);
+    let mut sums = [0; 3];
+    for y in (0..height).step_by(4) {
+        let mut coarse = [0; HALF];
+        for y in [y, y + 2] {
+            let mut medium = [0; HALF];
+            for y in [y, y + 1] {
+                let (a, b) = (a.row::<W>(y), b.row::<W>(y));
+                for (i, sum) in medium.iter_mut().enumerate() {
+                    let (even, odd) = even_and_odd(a, b, i);
+                    sums[0] += square(even) + square(odd);
+                    *sum += even + odd;
+                }
+            }
+            for i in 0..HALF {
+                sums[1] += square(medium[i]);
+                coarse[i] += medium[i];
+            }
+        }
+        for pair in coarse.chunks_exact(2) {
+            sums[2] += square(pair[0] + pair[1]);
+        }
+    }
+    sums
+}
+
 /// The same with the average of two blocks as the second one.
 pub(super) fn sad_of_average(a: Block, b: [Block; 2], (width, height): (usize, usize)) -> u32 {
     match width {
@@ -355,6 +400,35 @@ mod tests {
         assert_eq!(sad(block(&b), block(&a), (8, 1)), 0);
         assert_eq!(satd(block(&b), block(&a), (16, 16)), 80);
         assert_eq!(satd_8x8(block(&b), block(&a), (16, 16)), 160);
+    }
+
+    /// What changes the average of an area counts more than what does not.
+    #[test]
+    fn fine_detail_is_less_visible() {
+        let a = [100; 256];
+        let errors = |change: fn(usize, usize) -> bool, size| {
+            let b: [u8; 256] = std::array::from_fn(|i| 100 + 3 * u8::from(change(i % 16, i / 16)));
+            let squares = squares(block(&a), block(&b), size);
+            (squares as f32, visible_squares(block(&a), block(&b), size))
+        };
+        for (size, count) in [
+            ((16, 16), 256.0),
+            ((8, 16), 128.0),
+            ((8, 8), 64.0),
+            ((4, 4), 16.0),
+        ] {
+            let all = 9.0 * count;
+            let (squares, visible) = errors(|_, _| true, size);
+            assert_eq!(squares, all);
+            assert!((visible / all - 1.0).abs() < 1e-3);
+            // Here every other sample is off, and every other group of 2x2. The average of all
+            // is half as large.
+            let share = |change| errors(change, size).1 / all;
+            let by_sample = share(|x, y| (x + y) % 2 == 0);
+            assert!((by_sample - (0.2 / 2.0 + 0.5 / 4.0 + 0.3 / 4.0)).abs() < 1e-3);
+            let by_four = share(|x, y| (x / 2 + y / 2) % 2 == 0);
+            assert!((by_four - (0.2 / 2.0 + 0.5 / 2.0 + 0.3 / 4.0)).abs() < 1e-3);
+        }
     }
 
     #[test]

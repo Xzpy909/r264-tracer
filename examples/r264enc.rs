@@ -46,6 +46,9 @@ Quality and size
   --quantizer 0-51    The same quantizer everywhere, in place of a quality
   --masking true|false
                       Whether noisy areas may lose more. Default: true
+  --frequency-weighting true|false
+                      Whether the finest detail may lose more, which is hard
+                      to see. Default: true
   --denoise true|false
                       Whether frames that others depend on lose noise, which
                       makes noisy videos smaller. Default: true
@@ -219,6 +222,7 @@ fn set(settings: &mut Settings, option: &str, value: &str) -> Result<(), Box<dyn
         }
         "--lookahead" => settings.lookahead = value.parse()?,
         "--masking" => settings.masking = value.parse()?,
+        "--frequency-weighting" => settings.frequency_weighting = value.parse()?,
         "--denoise" => settings.denoise = value.parse()?,
         "--key-frames" => settings.key_frame_interval = value.parse()?,
         "--references" => settings.reference_frames = value.parse()?,
