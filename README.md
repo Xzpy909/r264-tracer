@@ -239,9 +239,10 @@ progressive 8-bit 4:2:0 video, with key frames, P-frames and B-frames. It has al
 blocks for intra prediction and motion, several reference frames, weighted prediction for
 fades, both transforms, CABAC and CAVLC, motion vectors in quarters of a sample and
 deblocking. It can aim for a constant quality or an average bit rate, and keep to a
-maximum bit rate. For that it looks ahead to find new scenes and the parts that later
-frames reuse. In two passes, it reaches a bit rate with about the same quality
-everywhere. It uses all cores of the processor. The
+maximum bit rate. For that it looks ahead to find new scenes, the parts that later frames
+reuse, and how many B-frames in a row are good. Frames that others are predicted from lose
+most of their noise, so that noisy videos get much smaller. In two passes, it reaches a bit
+rate with about the same quality everywhere. It uses all cores of the processor. The
 [milestones](https://github.com/Xzpy909/r264-tracer/milestones) have the plan.
 
 There are six speeds to choose from. All but the fastest compare ways to code a macroblock by
@@ -251,20 +252,21 @@ per second on four cores, and how large the files are at the same quality:
 
 | Speed | Frames per second | Size |
 |---|---|---|
-| 0 | 7 | 96% |
-| 1 | 10 | 97% |
-| 2 (usual) | 15 | 100% |
-| 3 | 21 | 106% |
-| 4 | 34 | 111% |
-| 5 | 43 | 123% |
-| x264 `veryslow` | 5 | 113% |
-| x264 `medium` | 25 | 117% |
-| x264 `veryfast` | 74 | 131% |
+| 0 | 6 | 96% |
+| 1 | 7 | 97% |
+| 2 (usual) | 13 | 100% |
+| 3 | 17 | 105% |
+| 4 | 32 | 109% |
+| 5 | 38 | 122% |
+| x264 `veryslow` | 5 | 121% |
+| x264 `medium` | 31 | 123% |
+| x264 `veryfast` | 99 | 138% |
 
-Quality here is the average of SSIMULACRA2 and Butteraugli, which is also what the encoder was
-tuned for. The sizes are averages of eight short videos with up to 704x576 samples, over a range
-of qualities. x264 (version 0.164) keeps more detail than is good for these scores. Without
-that (`--no-psy`), `veryslow` has 99%.
+Quality here is the average of SSIMULACRA2 and Butteraugli over all frames, which is also what
+the encoder was tuned for. The sizes are averages of eight short videos with up to 704x576
+samples, over a range of qualities. Four of them are noisy or calm, where the encoder is at its
+best. With the other four, `medium` has 107%. x264 (version 0.164) keeps more detail than is good
+for these scores. Without that (`--no-psy`), `veryslow` has 105%.
 
 It does not write MP4 or MKV files, but gives programs for them all they need: packets
 with lengths in place of start codes, the contents of `avcC` or `CodecPrivate`, and when

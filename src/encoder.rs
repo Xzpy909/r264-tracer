@@ -276,7 +276,7 @@ pub struct Settings {
     pub b_frames: u8,
     /// How fast to encode, from 0 for the smallest files to [`Settings::MAX_SPEED`]. The
     /// usual 2 takes less than half as long as 0, and makes files 4% larger at the same
-    /// quality. The fastest takes about a third of that, and files are another 23% larger.
+    /// quality. The fastest takes about a third of that, and files are another 22% larger.
     pub speed: u8,
     /// How many threads to use at most, by default one for each core of the processor. With
     /// 1, only the one that calls does all the work. The stream does not depend on this, but
