@@ -74,22 +74,30 @@ impl Layout {
         limit(y, self.height) * self.stride + limit(x, self.width)
     }
 
-    /// Adds the margins to a plane.
-    fn surround(self, samples: &[u8]) -> Vec<u8> {
+    /// Adds lines to a plane with margins, as soon as the first `count` of the picture are
+    /// complete. `samples` are those of the picture without any padding.
+    fn extend(self, plane: &mut Vec<u8>, samples: &[u8], count: usize) {
         let Layout {
             width,
             height,
             stride,
         } = self;
-        let mut out = Vec::with_capacity(stride * self.lines());
-        for line in 0..self.lines() {
+        let end = match count == height {
+            true => self.lines(),
+            false => MARGIN + count,
+        };
+        for line in plane.len() / stride..end {
             let y = line.saturating_sub(MARGIN).min(height - 1);
             let row = &samples[y * width..][..width];
-            out.resize(line * stride + MARGIN, row[0]);
-            out.extend_from_slice(row);
-            out.resize((line + 1) * stride, row[width - 1]);
+            plane.resize(line * stride + MARGIN, row[0]);
+            plane.extend_from_slice(row);
+            plane.resize((line + 1) * stride, row[width - 1]);
         }
-        out
+    }
+
+    /// An empty plane with room for all lines.
+    fn plane(self) -> Vec<u8> {
+        Vec::with_capacity(self.stride * self.lines())
     }
 }
 
@@ -100,13 +108,18 @@ pub(super) struct Chroma {
 }
 
 impl Chroma {
-    /// `samples` are those of a plane without any padding.
-    pub fn new(samples: &[u8], width: usize, height: usize) -> Chroma {
+    /// One without any samples yet.
+    pub fn empty(width: usize, height: usize) -> Chroma {
         let layout = Layout::new(width, height);
         Chroma {
             layout,
-            samples: layout.surround(samples),
+            samples: layout.plane(),
         }
+    }
+
+    /// See [`Interpolated::extend`].
+    pub fn extend(&mut self, samples: &[u8], count: usize) {
+        self.layout.extend(&mut self.samples, samples, count);
     }
 
     /// Puts what a vector leads to from a block into rows of 16 samples. `area` is that of
@@ -170,26 +183,47 @@ pub(super) struct Interpolated {
 impl Interpolated {
     /// `samples` are those of a picture without any padding.
     pub fn new(samples: &[u8], width: usize, height: usize) -> Interpolated {
+        let mut interpolated = Interpolated::empty(width, height);
+        interpolated.extend(samples, height);
+        interpolated
+    }
+
+    /// One without any samples yet.
+    pub fn empty(width: usize, height: usize) -> Interpolated {
         let layout = Layout::new(width, height);
-        let (stride, lines) = (layout.stride, layout.lines());
-        let whole = layout.surround(samples);
-        let mut right = vec![0; stride * lines];
-        let mut below = vec![0; stride * lines];
-        let mut centre = vec![0; stride * lines];
+        Interpolated {
+            layout,
+            planes: [(); 4].map(|()| layout.plane()),
+        }
+    }
+
+    /// Takes over what is new since the last time. The first `count` lines of the picture
+    /// are complete, and do not change any more. All of them have to come in the end.
+    pub fn extend(&mut self, samples: &[u8], count: usize) {
+        let Layout { stride, .. } = self.layout;
+        let [whole, right, below, centre] = &mut self.planes;
+        self.layout.extend(whole, samples, count);
+        // The filter needs two rows before and three after each. No block gets so far out
+        // that it would matter at the edges.
+        let lines = whole.len() / stride;
+        let end = match lines == self.layout.lines() {
+            true => lines,
+            false => lines - 3,
+        };
         let mut sums = vec![0; stride];
-        // The filter needs two rows before and three after each. No block gets that far
-        // out.
-        for line in 2..lines - 3 {
+        for line in right.len() / stride..end {
+            for plane in [&mut *right, &mut *below, &mut *centre] {
+                plane.resize((line + 1) * stride, 0);
+            }
+            if line < 2 || line + 3 >= lines {
+                continue;
+            }
             let row = |y: usize| &whole[y * stride..][..stride];
             let out = line * stride..(line + 1) * stride;
             filter_row(row(line), &mut right[out.clone()]);
             let rows = [-2, -1, 0, 1, 2, 3].map(|y| row(line.wrapping_add_signed(y)));
             filter_column(rows, &mut sums, &mut below[out.clone()]);
             filter_sums(&sums, &mut centre[out]);
-        }
-        Interpolated {
-            layout,
-            planes: [whole, right, below, centre],
         }
     }
 
@@ -342,7 +376,8 @@ mod tests {
         };
         let chroma: Vec<u8> = (0..width * height / 4).map(|_| random() as u8).collect();
         let interpolated = Interpolated::new(&samples, width, height);
-        let bilinear = Chroma::new(&chroma, width / 2, height / 2);
+        let mut bilinear = Chroma::empty(width / 2, height / 2);
+        bilinear.extend(&chroma, height / 2);
         let picture = SharedPicture::new((width, height), format, false, false);
         let mut publisher = Publisher::new(Arc::new(picture), Damage::NONE);
         let view = View::whole(publisher.picture().clone());

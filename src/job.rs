@@ -1,9 +1,6 @@
 //! Decoding a whole picture, on this thread or on another one.
 
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
 
 use crate::bits::BitReader;
 use crate::dpb::Reference;
@@ -12,6 +9,7 @@ use crate::layers::LayerJob;
 use crate::macroblock;
 use crate::partitions::Partitions;
 use crate::picture::Picture;
+use crate::pool::Work;
 use crate::pps::Pps;
 use crate::shared::{Publisher, SharedPicture, join_fields};
 use crate::slice::SliceHeader;
@@ -91,8 +89,9 @@ pub(crate) enum Task {
     Complete(HalfFrame),
 }
 
-impl Task {
-    pub fn run(self) {
+impl Work for Task {
+    /// After a panic, which would be a bug, the picture is grey.
+    fn run(self) {
         match self {
             Task::Decode(job) => job.run(),
             Task::Complete(half) => half.complete(None),
@@ -132,58 +131,6 @@ impl Job {
         picture.finish(&references);
         if let Some(half) = frame {
             half.complete(Some(shared));
-        }
-    }
-}
-
-/// Threads that decode pictures.
-pub(crate) struct Pool {
-    /// `None` only while the pool is being dropped.
-    sender: Option<Sender<Task>>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-impl Pool {
-    pub fn new(count: usize) -> Pool {
-        let (sender, receiver) = mpsc::channel::<Task>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let work = |receiver: Arc<Mutex<mpsc::Receiver<Task>>>| {
-            move || loop {
-                let next = receiver.lock().unwrap_or_else(PoisonError::into_inner);
-                let Ok(task) = next.recv() else { return };
-                drop(next);
-                // After a panic, which would be a bug, the picture is grey.
-                // The thread goes on with the next one.
-                let _ = panic::catch_unwind(AssertUnwindSafe(|| task.run()));
-            }
-        };
-        Pool {
-            sender: Some(sender),
-            threads: (0..count)
-                .map(|_| thread::spawn(work(receiver.clone())))
-                .collect(),
-        }
-    }
-
-    pub fn size(&self) -> usize {
-        self.threads.len()
-    }
-
-    /// Tasks start in the order they come in. Each depends on earlier ones only,
-    /// so the threads can never all wait for each other.
-    pub fn submit(&self, task: Task) {
-        if let Some(sender) = &self.sender {
-            // Without a thread left, the task is dropped and its picture grey.
-            let _ = sender.send(task);
-        }
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        self.sender = None;
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
         }
     }
 }

@@ -125,13 +125,13 @@ pub(super) type Motions = Vec<(MotionVector, u32)>;
 pub(super) type Hints = [Option<Arc<Motions>>; 2];
 
 /// What is known about an image.
-struct Preview {
+pub(super) struct Preview {
     /// What it is going to be, if a first pass has decided about that.
     role: Option<Role>,
     small: Interpolated,
     /// The average of each column and of each row, in units of 1/32.
     profiles: [Vec<i16>; 2],
-    brightness: Brightness,
+    pub brightness: Brightness,
     /// The cost of each block with intra prediction.
     intra: Vec<u32>,
     intra_sum: u64,
@@ -145,6 +145,91 @@ struct Preview {
     /// By how far away the other image is.
     motions: HashMap<isize, Arc<Motions>>,
     costs: HashMap<[isize; 2], Arc<Costs>>,
+}
+
+impl Preview {
+    /// The image is given in whole macroblocks, and `size` as well. `role` is known in the
+    /// second of two passes. `masks` tells whether the variance matters.
+    pub fn new(
+        planes: &[Vec<u8>; 3],
+        size: (usize, usize),
+        masks: bool,
+        role: Option<Role>,
+    ) -> Preview {
+        let (width, height) = size;
+        let samples = shrink(&planes[0], width * 16);
+        let profiles = profiles(&samples, width * 8);
+        let small = Interpolated::new(&samples, width * 8, height * 8);
+        let intra = intra_costs(&small, size);
+        let masking = match masks {
+            true => masking(planes, size),
+            false => vec![0.0; width * height],
+        };
+        let worth = intra.iter().zip(&masking);
+        Preview {
+            role,
+            small,
+            profiles,
+            brightness: Brightness::of(planes),
+            intra_sum: intra.iter().map(|&cost| u64::from(cost)).sum(),
+            worth: worth
+                .map(|(&intra, masking)| intra.max(1) as i32 as f32 * exp2(-masking / 6.0))
+                .collect(),
+            intra,
+            novelty_without_motion: None,
+            masking,
+            motions: HashMap::new(),
+            costs: HashMap::new(),
+        }
+    }
+}
+
+/// The places of all macroblocks.
+fn blocks((width, height): (usize, usize)) -> impl Iterator<Item = (usize, usize)> {
+    (0..height).flat_map(move |y| (0..width).map(move |x| (x, y)))
+}
+
+/// Averages each four samples of an image.
+fn shrink(luma: &[u8], stride: usize) -> Vec<u8> {
+    let mut small = vec![0; luma.len() / 4];
+    let rows = small.chunks_exact_mut(stride / 2);
+    for (out, rows) in rows.zip(luma.chunks_exact(2 * stride)) {
+        let (above, below) = rows.split_at(stride);
+        average_pairs(above, below, out);
+    }
+    small
+}
+
+/// Tries a few modes with the samples of the image itself around each block.
+fn intra_costs(small: &Interpolated, size: (usize, usize)) -> Vec<u32> {
+    let bits = Lambda::new(QUANTIZER).cost(MODE_BITS[0]);
+    let costs = blocks(size).map(|(x, y)| {
+        let place = (x as i32 * 8, y as i32 * 8);
+        best_intra(small, place) + bits
+    });
+    costs.collect()
+}
+
+/// Errors are harder to see where there is much variance, and easier where everything is
+/// smooth.
+fn masking(planes: &[Vec<u8>; 3], size: (usize, usize)) -> Vec<f32> {
+    let [luma, chroma @ ..] = planes;
+    let stride = size.0 * 16;
+    let variances = blocks(size).map(|(x, y)| {
+        let samples = &luma[(y * stride + x) * 16..];
+        let mut variance = variance::<16>(Block { samples, stride });
+        for plane in chroma {
+            let stride = stride / 2;
+            let samples = &plane[(y * stride + x) * 8..];
+            variance += self::variance::<8>(Block { samples, stride });
+        }
+        variance as i32 as f32 / 256.0
+    });
+    let mut offsets: Vec<f32> = variances.collect();
+    for offset in &mut offsets {
+        *offset = MASKING_STRENGTH * (log2(*offset + 1.0) - MEDIUM_VARIANCE);
+    }
+    offsets
 }
 
 /// What to do with the images that are there.
@@ -192,39 +277,9 @@ impl Lookahead {
         }
     }
 
-    /// Adds the next image, which is given in whole macroblocks. Its role is known in the
-    /// second of two passes.
-    pub fn push(
-        &mut self,
-        planes: &[Vec<u8>; 3],
-        brightness: Brightness,
-        masks: bool,
-        role: Option<Role>,
-    ) {
-        let samples = self.shrink(&planes[0]);
-        let profiles = profiles(&samples, self.width * 8);
-        let small = Interpolated::new(&samples, self.width * 8, self.height * 8);
-        let intra = self.intra_costs(&small);
-        let masking = match masks {
-            true => self.masking(planes),
-            false => vec![0.0; self.width * self.height],
-        };
-        let worth = intra.iter().zip(&masking);
-        self.previews.push_back(Preview {
-            role,
-            small,
-            profiles,
-            brightness,
-            intra_sum: intra.iter().map(|&cost| u64::from(cost)).sum(),
-            worth: worth
-                .map(|(&intra, masking)| intra.max(1) as i32 as f32 * exp2(-masking / 6.0))
-                .collect(),
-            intra,
-            novelty_without_motion: None,
-            masking,
-            motions: HashMap::new(),
-            costs: HashMap::new(),
-        });
+    /// Adds the next image.
+    pub fn push(&mut self, preview: Preview) {
+        self.previews.push_back(preview);
     }
 
     /// Forgets the first images.
@@ -232,53 +287,8 @@ impl Lookahead {
         self.previews.drain(..count);
     }
 
-    /// Averages each four samples of an image.
-    fn shrink(&self, luma: &[u8]) -> Vec<u8> {
-        let stride = self.width * 16;
-        let mut small = vec![0; luma.len() / 4];
-        let rows = small.chunks_exact_mut(stride / 2);
-        for (out, rows) in rows.zip(luma.chunks_exact(2 * stride)) {
-            let (above, below) = rows.split_at(stride);
-            average_pairs(above, below, out);
-        }
-        small
-    }
-
     fn blocks(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
-        let (width, height) = (self.width, self.height);
-        (0..height).flat_map(move |y| (0..width).map(move |x| (x, y)))
-    }
-
-    /// Tries a few modes with the samples of the image itself around each block.
-    fn intra_costs(&self, small: &Interpolated) -> Vec<u32> {
-        let bits = Lambda::new(QUANTIZER).cost(MODE_BITS[0]);
-        let costs = self.blocks().map(|(x, y)| {
-            let place = (x as i32 * 8, y as i32 * 8);
-            best_intra(small, place) + bits
-        });
-        costs.collect()
-    }
-
-    /// Errors are harder to see where there is much variance, and easier where
-    /// everything is smooth.
-    fn masking(&self, planes: &[Vec<u8>; 3]) -> Vec<f32> {
-        let mut offsets = vec![0.0; self.width * self.height];
-        let [luma, chroma @ ..] = planes;
-        for ((x, y), sum) in self.blocks().zip(&mut offsets) {
-            let samples = &luma[(y * self.width * 16 + x) * 16..];
-            let stride = self.width * 16;
-            let mut variance = variance::<16>(Block { samples, stride });
-            for plane in chroma {
-                let samples = &plane[(y * self.width * 8 + x) * 8..];
-                let stride = self.width * 8;
-                variance += self::variance::<8>(Block { samples, stride });
-            }
-            *sum = variance as i32 as f32 / 256.0;
-        }
-        for offset in &mut offsets {
-            *offset = MASKING_STRENGTH * (log2(*offset + 1.0) - MEDIUM_VARIANCE);
-        }
-        offsets
+        blocks((self.width, self.height))
     }
 
     /// How each block of an image moved from another one.

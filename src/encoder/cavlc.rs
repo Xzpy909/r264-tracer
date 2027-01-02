@@ -1,6 +1,6 @@
 //! Writing levels with CAVLC (clause 9.2), the reverse of [`crate::cavlc`].
 
-use super::bits::{BitWriter, Mark};
+use super::bits::BitWriter;
 use crate::cavlc::{
     COEFF_TOKEN, COEFF_TOKEN_CHROMA_DC, Context, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CHROMA_DC,
     Vlc,
@@ -70,12 +70,6 @@ pub(super) struct CavlcEncoder {
     pub is_impossible: bool,
 }
 
-/// What it takes to go back to an earlier moment.
-pub(super) struct Checkpoint {
-    mark: Mark,
-    skip_run: u32,
-}
-
 impl CavlcEncoder {
     /// Continues after a slice header.
     pub fn new(writer: BitWriter, is_high: bool) -> CavlcEncoder {
@@ -86,19 +80,6 @@ impl CavlcEncoder {
             longest_prefix: if is_high { 25 } else { 15 },
             is_impossible: false,
         }
-    }
-
-    pub fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            mark: self.writer.mark(),
-            skip_run: self.skip_run,
-        }
-    }
-
-    pub fn go_back(&mut self, to: Checkpoint) {
-        self.writer.go_back(to.mark);
-        self.skip_run = to.skip_run;
-        self.is_impossible = false;
     }
 
     /// `mb_skip_run`, if there is one before the next macroblock or the end.
@@ -248,12 +229,8 @@ mod tests {
     fn simple_profiles_have_no_huge_levels() {
         for (level, is_impossible) in [(2063, false), (-2063, false), (2064, false), (2065, true)] {
             let mut encoder = CavlcEncoder::new(BitWriter::default(), false);
-            let before = encoder.checkpoint();
             encoder.residual_block(Context::Neighbours(0), &[level, 0, 0, 0, 0]);
             assert_eq!(encoder.is_impossible, is_impossible, "{level}");
-            encoder.go_back(before);
-            assert!(!encoder.is_impossible);
-            assert_eq!(encoder.writer.bit_count(), 0);
         }
     }
 }

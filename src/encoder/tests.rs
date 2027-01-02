@@ -1,6 +1,8 @@
 //! Encodes moving pictures and checks that the decoder gets exactly those that the
 //! encoder predicts from.
 
+use std::panic::{self, AssertUnwindSafe};
+
 use super::*;
 use crate::cavlc::LONGEST_PREFIX;
 use crate::nal::annex_b_units;
@@ -560,6 +562,7 @@ fn wrong_settings_and_images() {
         (|s| s.max_bitrate = Some(limit(0, 1)), "max_bitrate"),
         (|s| s.max_bitrate = Some(limit(1, 1)), "frame_rate"),
         (|s| s.lookahead = 251, "lookahead"),
+        (|s| s.threads = 0, "threads"),
         (|s| s.key_frame_interval = 0, "key_frame_interval"),
         (|s| s.reference_frames = 0, "reference_frames"),
         (|s| s.reference_frames = 17, "reference_frames"),
@@ -683,21 +686,117 @@ fn new_scenes_start_with_key_frames() {
 
 #[test]
 fn packets_wait_for_the_lookahead() {
-    let mut settings = Settings::new(16, 16);
-    settings.lookahead = 9;
-    let mut encoder = Encoder::new(settings).unwrap();
-    for number in 0..10 {
-        assert_eq!(encoder.next_packet(), None);
-        let image = picture(16, 16, number, 0);
-        let image = Image::from_i420(&image, 16, 16).unwrap();
-        encoder.encode(&image, number as i64).unwrap();
+    // Other threads get time for the next group of pictures.
+    for (threads, wait) in [(1, 9), (3, 9 + 4)] {
+        let mut settings = Settings::new(16, 16);
+        settings.lookahead = 9;
+        settings.threads = threads;
+        let mut encoder = Encoder::new(settings).unwrap();
+        for number in 0..=wait {
+            assert_eq!(encoder.next_packet(), None);
+            let image = picture(16, 16, number, 0);
+            let image = Image::from_i420(&image, 16, 16).unwrap();
+            encoder.encode(&image, number as i64).unwrap();
+        }
+        assert_eq!(packets(&mut encoder).len(), 1);
+        encoder.flush();
+        assert_eq!(packets(&mut encoder).len(), wait);
+        // Nothing is left that could come twice.
+        encoder.flush();
+        assert_eq!(packets(&mut encoder).len(), 0);
     }
-    assert_eq!(packets(&mut encoder).len(), 1);
-    encoder.flush();
-    assert_eq!(packets(&mut encoder).len(), 9);
-    // Nothing is left that could come twice.
-    encoder.flush();
-    assert_eq!(packets(&mut encoder).len(), 0);
+}
+
+#[test]
+fn the_number_of_threads_changes_nothing() {
+    /// The bit rate for which there are two passes.
+    const TWICE: u32 = 400_000;
+    let check = |(width, height): (usize, usize), change: &dyn Fn(&mut Settings)| {
+        let mut settings = Settings::new(width, height);
+        settings.frame_rate = Some((25, 1));
+        change(&mut settings);
+        let images = || {
+            let moving = (0..11).map(|i| picture(width, height, i, 9));
+            let noise = (0..3).map(|i| picture(width, height, i, 255));
+            moving
+                .chain(noise)
+                .chain((0..9).map(|_| picture(width, height, 3, 0)))
+        };
+        let results = [1, 2, 3, 16].map(|threads| {
+            settings.threads = threads;
+            let encoder = match settings.rate_control {
+                RateControl::Bitrate(TWICE) => {
+                    let analysis = first_pass(&settings, images());
+                    Encoder::with_analysis(settings.clone(), &analysis)
+                }
+                _ => Encoder::new(settings.clone()),
+            };
+            encode(&mut encoder.unwrap(), images())
+        });
+        assert_eq!(results[0].len(), 23);
+        for result in &results[1..] {
+            assert!(*result == results[0], "{settings:?}");
+        }
+    };
+    let changes: [&dyn Fn(&mut Settings); 11] = [
+        &|_| {},
+        &|s| s.speed = 0,
+        &|s| s.speed = Settings::MAX_SPEED,
+        &|s| s.cabac = false,
+        &|s| s.profile = Profile::Baseline,
+        &|s| s.b_frames = 16,
+        &|s| (s.b_frames, s.lookahead) = (0, 3),
+        &|s| s.lookahead = 0,
+        &|s| s.rate_control = RateControl::Quantizer(0),
+        &|s| {
+            s.rate_control = RateControl::Bitrate(900_000);
+            s.max_bitrate = Some(limit(1_000_000, 500_000));
+        },
+        &|s| s.rate_control = RateControl::Bitrate(TWICE),
+    ];
+    for change in changes {
+        check((150, 86), change);
+    }
+    // A single column or row has nothing to do for other threads.
+    for size in [(2, 2), (16, 150), (150, 16), (32, 32)] {
+        check(size, &|_| {});
+    }
+}
+
+/// A failure would be a bug, but it must not make others wait forever.
+#[test]
+fn no_thread_waits_for_one_that_failed() {
+    for threads in [1, 2, 4] {
+        for number in 0..10 {
+            let mut settings = Settings::new(64, 160);
+            settings.threads = threads;
+            settings.lookahead = 0;
+            let mut encoder = Encoder::new(settings).unwrap();
+            // Only some of the macroblocks need one of the others.
+            Arc::get_mut(&mut encoder.quantizers).unwrap().truncate(20);
+            let images = [picture(64, 160, number, 10)];
+            let result = || encode(&mut encoder, images.into_iter());
+            assert!(panic::catch_unwind(AssertUnwindSafe(result)).is_err());
+        }
+    }
+}
+
+#[test]
+fn encoders_can_go_away_at_any_time() {
+    fn is_send<T: Send>(value: T) -> T {
+        value
+    }
+    for count in [0, 1, 7, 30] {
+        let mut settings = Settings::new(150, 86);
+        settings.lookahead = 10;
+        settings.threads = 4;
+        let mut encoder = is_send(Encoder::new(settings).unwrap());
+        for number in 0..count {
+            let image = picture(150, 86, number, 5);
+            let image = Image::from_i420(&image, 150, 86).unwrap();
+            encoder.encode(&image, 0).unwrap();
+        }
+    }
 }
 
 #[test]

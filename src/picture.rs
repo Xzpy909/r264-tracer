@@ -435,13 +435,19 @@ impl Picture {
             return;
         }
         while self.deblocked_rows + 2 * step <= rows {
-            deblock::deblock_rows(self, self.deblocked_rows);
-            self.deblocked_rows += step;
+            self.deblock_next_row();
         }
         // The next row still changes the last lines, three in each field.
         let lines = self.deblocked_rows * 16 - 3 * step;
         self.publisher
             .publish(&self.planes, &self.macroblocks, lines);
+    }
+
+    /// Puts the next row, or the next two if there are pairs, through the deblocking filter.
+    /// Nothing can be predicted from its samples as they were before.
+    pub fn deblock_next_row(&mut self) {
+        deblock::deblock_rows(self, self.deblocked_rows);
+        self.deblocked_rows += 1 + usize::from(self.has_pairs);
     }
 
     /// Does what is left when all slices are decoded. `references` are the
@@ -453,8 +459,8 @@ impl Picture {
             self.mark_damaged();
         }
         let rows = self.macroblocks.len() / self.width_in_mbs;
-        for row in (self.deblocked_rows..rows).step_by(1 + usize::from(self.has_pairs)) {
-            deblock::deblock_rows(&mut self, row);
+        while self.deblocked_rows < rows {
+            self.deblock_next_row();
         }
         conceal::conceal(&mut self, references);
         let planes = std::mem::replace(&mut self.planes, Planes::Eight(Default::default()));

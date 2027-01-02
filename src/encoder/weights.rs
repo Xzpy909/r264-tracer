@@ -78,6 +78,9 @@ pub(super) fn choose_weights<'a>(
             [(0, luma), (1, chroma)].into_iter().zip(denominators)
         {
             let none = (1 << denominator, 0);
+            if weights.iter().all(|weight| *weight == none) {
+                continue;
+            }
             let (mut with, mut without) = (0, 0);
             for (i, &mut weight) in weights.iter_mut().enumerate() {
                 let plane = first + i;

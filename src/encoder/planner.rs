@@ -1,0 +1,302 @@
+//! Decides which pictures are encoded next, and how well. This only depends on the images,
+//! so it can run ahead on other threads.
+
+use std::collections::VecDeque;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use super::in_order::InOrder;
+use super::job::Task;
+use super::lookahead::{Hints, Lookahead, Preview, Role};
+use super::rate::Expected;
+use super::role_offset;
+use super::weights::Brightness;
+use crate::pool::Pool;
+
+/// The place of a picture in the order in which they are shown has to fit into 31
+/// bits, and each one counts twice.
+const LONGEST_INTERVAL: u32 = 1 << 29;
+
+/// An image as it arrives.
+pub(super) struct Arrived {
+    /// In whole macroblocks.
+    pub planes: Arc<[Vec<u8>; 3]>,
+    pub timestamp: i64,
+    /// How many there are before it in the whole video.
+    pub total: usize,
+    /// What it is going to be, if a first pass has decided about that.
+    pub role: Option<Role>,
+}
+
+/// An image that waits for its turn.
+struct Waiting {
+    image: Arrived,
+    brightness: Brightness,
+    /// How many there are before it since the last flush.
+    number: u64,
+}
+
+/// A picture that is next to be encoded.
+pub(super) struct Planned {
+    pub planes: Arc<[Vec<u8>; 3]>,
+    pub brightness: Brightness,
+    pub timestamp: i64,
+    pub role: Role,
+    /// Its place among those that are shown since the last key frame, times two.
+    pub order: i32,
+    /// How much coarser the quantizer of each macroblock should be.
+    pub offsets: Vec<f32>,
+    pub hints: Hints,
+    /// What is known about it, and then about those that are likely to follow it.
+    pub expected: Vec<Expected>,
+}
+
+/// Plans pictures in the order in which they are encoded.
+pub(super) struct Planner {
+    /// The images that are not planned yet. If `has_first` is set, they come after one
+    /// that is.
+    waiting: VecDeque<Waiting>,
+    has_first: bool,
+    /// Has the same images.
+    lookahead: Lookahead,
+    /// How many of them have to wait for others.
+    needed: usize,
+    key_frame_interval: u32,
+    /// How many images there are since the last flush.
+    number: u64,
+    /// The number of the last key frame.
+    key_number: u64,
+}
+
+impl Planner {
+    pub fn new(lookahead: Lookahead, needed: usize, key_frame_interval: u32) -> Planner {
+        Planner {
+            waiting: VecDeque::new(),
+            has_first: false,
+            lookahead,
+            needed,
+            key_frame_interval: key_frame_interval.min(LONGEST_INTERVAL),
+            number: 0,
+            key_number: 0,
+        }
+    }
+
+    /// Adds the next image, and plans pictures as long as more than enough images wait.
+    fn add(&mut self, image: Arrived, preview: Preview, results: &Results) {
+        self.waiting.push_back(Waiting {
+            image,
+            brightness: preview.brightness,
+            number: self.number,
+        });
+        self.number += 1;
+        self.lookahead.push(preview);
+        while self.waiting.len() > self.needed {
+            self.plan_next(results);
+        }
+    }
+
+    /// Plans all that are left. The next image starts with a key frame.
+    fn flush(&mut self, results: &Results) {
+        while !self.waiting.is_empty() {
+            self.plan_next(results);
+        }
+        self.forget_first();
+        self.number = 0;
+    }
+
+    fn forget_first(&mut self) {
+        if std::mem::take(&mut self.has_first) {
+            self.lookahead.drop_first(1);
+        }
+    }
+
+    /// The place in the lookahead of the next key frame after the first image, or the
+    /// number of images if it is not among them.
+    fn next_key_frame(&mut self) -> usize {
+        let coded = usize::from(self.has_first);
+        let last = match self.has_first {
+            true => self.key_number,
+            false => self.waiting[0].number,
+        };
+        let interval = self.key_frame_interval;
+        let end = coded + self.waiting.len();
+        for place in 1..end {
+            let age = self.waiting[place - coded].number - last;
+            let share = age as f64 / f64::from(interval);
+            if age >= interval.into() || self.lookahead.is_new_scene(place, share) {
+                return place;
+            }
+        }
+        end
+    }
+
+    /// Plans the next key frame, or the next P-frame and the B-frames before it. There have
+    /// to be images.
+    fn plan_next(&mut self, results: &Results) {
+        let mut end = self.next_key_frame();
+        if self.has_first && end == 1 {
+            self.forget_first();
+            end = self.next_key_frame();
+        }
+        let coded = usize::from(self.has_first);
+        let mut plan = self.lookahead.plan(end, !self.has_first);
+        let steps = plan.steps.iter().zip(&plan.differences);
+        let expected: Vec<Expected> = steps
+            .map(|(step, &difference)| Expected {
+                number: self.waiting[step.index - coded].image.total,
+                role: step.role,
+                difference: difference * f64::from(-role_offset(step.role) / 6.0).exp2(),
+            })
+            .collect();
+        let mut count = 0;
+        for (i, step) in plan.steps.iter().enumerate() {
+            // A group ends where the next one starts.
+            if i > 0 && matches!(step.role, Role::Key | Role::P) {
+                break;
+            }
+            let waiting = &self.waiting[step.index - coded];
+            if step.role == Role::Key {
+                self.key_number = waiting.number;
+            }
+            // Nobody needs it if the encoder is gone.
+            let _ = results.send(Some(Planned {
+                planes: waiting.image.planes.clone(),
+                brightness: waiting.brightness,
+                timestamp: waiting.image.timestamp,
+                role: step.role,
+                order: 2 * (waiting.number - self.key_number) as i32,
+                offsets: std::mem::take(&mut plan.offsets[step.index]),
+                hints: std::mem::take(&mut plan.hints[i]),
+                expected: expected[i..].to_vec(),
+            }));
+            count += 1;
+        }
+        self.waiting.drain(..count);
+        // The last one of them stays in the lookahead.
+        self.lookahead.drop_first(coded + count - 1);
+        self.has_first = true;
+    }
+}
+
+/// Something that happens to the planner.
+enum Event {
+    /// The preview is missing if that has failed, which would be a bug.
+    Image(Arrived, Option<Box<Preview>>),
+    Flush,
+}
+
+/// Gets the pictures, and then `None` for each event.
+type Results = Sender<Option<Planned>>;
+
+/// Lets other threads plan while pictures are encoded.
+pub(super) struct Background {
+    planner: Arc<InOrder<(Planner, Results), Event>>,
+    results: Receiver<Option<Planned>>,
+    /// How many events there are so far.
+    events: usize,
+    /// How many of them have results that were not used yet.
+    open: usize,
+    /// How many events can stay open, so that the threads have time for them.
+    delay: usize,
+    is_flushed: bool,
+    /// In macroblocks.
+    size: (usize, usize),
+    /// See [`Settings::masking`](super::Settings::masking).
+    masks: bool,
+}
+
+impl Background {
+    /// Pictures come `delay` images later than necessary.
+    pub fn new(planner: Planner, delay: usize, size: (usize, usize), masks: bool) -> Background {
+        let (sender, results) = mpsc::channel();
+        Background {
+            planner: Arc::new(InOrder::endless((planner, sender))),
+            results,
+            events: 0,
+            open: 0,
+            delay,
+            is_flushed: false,
+            size,
+            masks,
+        }
+    }
+
+    /// Adds the next image. Without a delay, this thread does all of it at once.
+    pub fn add(&mut self, image: Arrived, pool: Option<&Pool<Task>>) {
+        let (planner, number) = (self.planner.clone(), self.events);
+        let (size, masks) = (self.size, self.masks);
+        let task = move || {
+            let preview = || Box::new(Preview::new(&image.planes, size, masks, image.role));
+            let preview = panic::catch_unwind(AssertUnwindSafe(preview)).ok();
+            happen(&planner, number, Event::Image(image, preview));
+        };
+        match pool.filter(|_| self.delay > 0) {
+            Some(pool) => pool.submit(Box::new(task)),
+            None => task(),
+        }
+        self.events += 1;
+        self.open += 1;
+        self.is_flushed = false;
+    }
+
+    /// Plans all images that are left. The next one starts with a key frame.
+    pub fn flush(&mut self) {
+        happen(&self.planner, self.events, Event::Flush);
+        self.events += 1;
+        self.open += 1;
+        self.is_flushed = true;
+    }
+
+    /// The next picture to encode, if it is time for one.
+    pub fn next(&mut self) -> Option<Planned> {
+        let delay = if self.is_flushed { 0 } else { self.delay };
+        while self.open > delay {
+            let result = self.results.recv();
+            match result.expect("a thread of the encoder has failed") {
+                Some(picture) => return Some(picture),
+                None => self.open -= 1,
+            }
+        }
+        None
+    }
+}
+
+fn happen(planner: &InOrder<(Planner, Results), Event>, number: usize, event: Event) {
+    planner.add(number, event, |(planner, results), event| {
+        match event {
+            Event::Image(image, preview) => {
+                let preview = preview.expect("there is a preview for each image");
+                planner.add(image, *preview, results);
+            }
+            Event::Flush => planner.flush(results),
+        }
+        let _ = results.send(None);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// See also [`no_thread_waits_for_one_that_failed`](super::super::tests).
+    #[test]
+    #[should_panic(expected = "a thread of the encoder has failed")]
+    fn a_lost_preview_is_noticed() {
+        let lookahead = Lookahead::new((1, 1), 3, 1, true, false);
+        let mut background = Background::new(Planner::new(lookahead, 4, 250), 4, (1, 1), true);
+        let image = Arrived {
+            planes: Arc::new([vec![0; 256], vec![0; 64], vec![0; 64]]),
+            timestamp: 0,
+            total: 0,
+            role: None,
+        };
+        let planner = background.planner.clone();
+        let thread = std::thread::spawn(move || happen(&planner, 0, Event::Image(image, None)));
+        assert!(thread.join().is_err());
+        background.events += 1;
+        background.open += 1;
+        background.flush();
+        background.next();
+    }
+}
